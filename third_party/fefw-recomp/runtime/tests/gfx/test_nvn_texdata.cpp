@@ -32,6 +32,7 @@
 #endif
 #include "tegra_tiling.h"
 #include "test_framework.h"
+#include "os_test_util.h"
 NXTEST_GROUP(gfx_nvn_texdata)
 
 using namespace nxrt;
@@ -49,14 +50,7 @@ void fill_random(std::vector<uint8_t>& v, uint32_t seed) {
 }
 
 // Sets an environment variable; an empty value removes it (both on Windows and POSIX).
-void set_env(const char* name, const char* value) {
-#ifdef _WIN32
-    _putenv_s(name, value);
-#else
-    if (*value) setenv(name, value, 1);
-    else unsetenv(name);
-#endif
-}
+using nxtest::set_env;
 
 // The disk cache off for a test: no file may be written into the tree. A developer's environment setting is removed too.
 void no_cache() {

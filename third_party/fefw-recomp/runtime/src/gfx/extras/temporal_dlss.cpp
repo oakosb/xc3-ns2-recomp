@@ -5,6 +5,9 @@
 // Nothing is linked. Streamline has to see vkCreateInstance / vkCreateDevice / the swapchain calls, so with DLSS or DLAA selected at start-up
 // the Vulkan loader functions come from its vkGetInstanceProcAddr (streamline_preinit, called by vk_device.cpp before volk is initialised).
 // Choosing DLSS later in the F1 page takes effect at the next start.
+// Windows only (Streamline's interposer is a DLL with Win32 dependencies): the other hosts get the stand-ins at the end of the file, which
+// answer that DLSS and DLSS-G are not available (the F1 page then offers the built-in upscalers).
+#if defined(_WIN32)
 #include <windows.h>
 
 #include <atomic>
@@ -463,3 +466,25 @@ TemporalBackend* temporal_dlss(void* gfx_device, bool dlaa) {
 }
 
 }  // namespace nxrt::extras
+#else
+#include <string>
+
+#include "extras/temporal.h"
+
+namespace nxrt::extras {
+
+// NVIDIA Streamline (DLSS / DLSS-G) is not available on this host: the back end answers that it is not there, and the F1 page
+// offers the built-in upscalers. The same answers the Windows build gives when sl.interposer.dll is missing.
+PFN_vkGetInstanceProcAddr streamline_preinit() { return nullptr; }
+bool streamline_framegen_available() { return false; }
+void streamline_check_framegen(VkPhysicalDevice) {}
+void streamline_shutdown() {}
+void* streamline_proc(const char*) { return nullptr; }
+bool temporal_dlss_available() { return false; }
+bool temporal_dlss_started() { return false; }
+void set_dlss_preset_live(const char*) {}
+std::string dlss_preset_current() { return "default"; }
+TemporalBackend* temporal_dlss(void*, bool) { return nullptr; }
+
+}  // namespace nxrt::extras
+#endif  // defined(_WIN32)

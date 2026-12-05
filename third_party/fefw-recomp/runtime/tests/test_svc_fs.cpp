@@ -2,7 +2,8 @@
 // fsp-srv at IPC level: RomFS storage, read-only data file system, save data (create / open / write / commit / drop), SD card, account
 // save API. Request bytes follow Switchbrew "Filesystem services" / libnx fs_service.c layouts.
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
-#include <windows.h>
+#include "nxrt/os.h"
+#include "os_test_util.h"
 
 #include <cctype>
 #include <cstring>
@@ -29,7 +30,7 @@ struct Fixture {
     stdfs::path dir, rom, save;
     nxsvc::Env env;
     Fixture() {
-        dir = stdfs::temp_directory_path() / ("nxrt_svcfs_" + std::to_string(GetCurrentProcessId()));
+        dir = stdfs::temp_directory_path() / ("nxrt_svcfs_" + std::to_string(nxrt::os::process_id()));
         std::error_code ec;
         stdfs::remove_all(dir, ec);
         rom = dir / "romfs";

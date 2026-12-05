@@ -24,7 +24,6 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
-#include <intrin.h>
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
@@ -33,6 +32,7 @@
 #include "nxrt/gauge.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 #include "api_dlss.h"
 #include "nvn_decoded.h"
 #include "nvn_enums.h"
@@ -705,21 +705,29 @@ int64_t rs_every() {
     static const int64_t n = nxrt::config_get_int("nvn", "replay_stats", 0);
     return n;
 }
-// 1-in-16 frame sampling for replay_stats: eliminates 94% of __rdtsc() overhead while reporting exact per-frame averages
+// 1-in-16 frame sampling for replay_stats: eliminates 94% of the cycle-counter overhead while reporting exact per-frame averages
 bool g_rs_active = false;
 uint64_t g_rs_sampled_frames = 0;
 inline bool rs_on() { return g_rs_active; }
-inline void rs_start() { if (rs_on()) g_rs_t = __rdtsc(); }
+// The cycle counter of the replay statistics: the time stamp counter of the CPU where there is one, else the monotonic clock in ns.
+inline uint64_t rs_cycles() {
+#if defined(__x86_64__) || defined(__i386__)
+    return __builtin_ia32_rdtsc();
+#else
+    return static_cast<uint64_t>(nxrt::os::qpc_ns());
+#endif
+}
+inline void rs_start() { if (rs_on()) g_rs_t = rs_cycles(); }
 inline void rs_mark(int zone) {
     if (!rs_on()) return;
-    const uint64_t t = __rdtsc();
+    const uint64_t t = rs_cycles();
     g_rs.cyc[zone] += t - g_rs_t;
     g_rs_t = t;
 }
 struct RsScope {
     int zone; uint64_t t0;
-    explicit RsScope(int z) : zone(z), t0(rs_on() ? __rdtsc() : 0) {}
-    ~RsScope() { if (t0) g_rs.cyc[zone] += __rdtsc() - t0; }
+    explicit RsScope(int z) : zone(z), t0(rs_on() ? rs_cycles() : 0) {}
+    ~RsScope() { if (t0) g_rs.cyc[zone] += rs_cycles() - t0; }
 };
 void rs_report() {
     using clk = std::chrono::steady_clock;
@@ -731,9 +739,9 @@ void rs_report() {
     const bool was_active = g_rs_active;
     if (was_active) ++g_rs_sampled_frames;
     g_rs_active = ((p & 15u) == 0);
-    if (!last_tsc) { last_p = p; last_tsc = __rdtsc(); last_t = clk::now(); g_rs = RStats(); g_rs_sampled_frames = 0; return; }
+    if (!last_tsc) { last_p = p; last_tsc = rs_cycles(); last_t = clk::now(); g_rs = RStats(); g_rs_sampled_frames = 0; return; }
     if (p < last_p + static_cast<uint64_t>(every)) return;
-    const uint64_t tsc = __rdtsc();
+    const uint64_t tsc = rs_cycles();
     const clk::time_point now = clk::now();
     const double sec = std::chrono::duration<double>(now - last_t).count();
     const double us_per_cyc = sec > 0 ? sec * 1e6 / static_cast<double>(tsc - last_tsc) : 0.0;

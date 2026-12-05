@@ -56,9 +56,9 @@ std::vector<HwDecBackend> hwdec_ladder(uint32_t vendor_id) {
 }
 }  // namespace nxrt::media
 
+// The FFmpeg decoders: FFmpeg's own hwaccels (Vulkan Video, CUDA, D3D11VA). Which of them exist depends on the host, not on
+// this file: Vulkan Video needs a Vulkan device, CUDA an NVIDIA driver, D3D11VA Windows.
 #if NXRT_HAVE_FFMPEG
-#include <windows.h>
-
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>

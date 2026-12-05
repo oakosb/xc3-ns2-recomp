@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_framework.h"
 
-#include <windows.h>
+#include "os_test_util.h"
 
 #include <atomic>
 #include <chrono>
@@ -27,10 +27,10 @@ void set_flag_cb(uint64_t, uint64_t, void*) { g_trip_flag.store(true); }
 void count_cb(uint64_t, uint64_t, void*) { g_calls.fetch_add(1); }
 
 // Commits and touches kTouchBytes of private memory; returns the block (null on failure).
-void* commit_and_touch() {
-    void* p = VirtualAlloc(nullptr, kTouchBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (p) std::memset(p, 0xA5, kTouchBytes);
-    return p;
+void* commit_and_touch(nxtest::PageAlloc& mem) {
+    if (!mem.alloc(kTouchBytes)) return nullptr;
+    std::memset(mem.ptr(), 0xA5, kTouchBytes);
+    return mem.ptr();
 }
 
 }  // namespace
@@ -43,15 +43,15 @@ NXTEST(footprint_tracks_private_commit) {
     CHECK(f0 > 0);
 
     const std::size_t kBlock = 4ull << 20;
-    void* p = VirtualAlloc(nullptr, kBlock, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    REQUIRE(p != nullptr);
-    std::memset(p, 0x5A, kBlock);
+    nxtest::PageAlloc block;
+    REQUIRE(block.alloc(kBlock));
+    std::memset(block.ptr(), 0x5A, kBlock);
     const uint64_t f1 = nxrt::memguard_footprint();
     std::printf("    footprint after 4 MiB commit: %llu bytes\n", static_cast<unsigned long long>(f1));
     CHECK(f1 >= f0 + (3ull << 20));
     CHECK(f1 > (1ull << 20));
 
-    VirtualFree(p, 0, MEM_RELEASE);
+    block.release();
 }
 
 NXTEST(limit_gb_parsing) {
@@ -72,7 +72,8 @@ NXTEST(overrun_trips_callback_and_peak) {
     opt.on_exceed = &set_flag_cb;
     nxrt::memguard_start(opt);
 
-    void* p = commit_and_touch();
+    nxtest::PageAlloc mem;
+    void* p = commit_and_touch(mem);
     REQUIRE(p != nullptr);
 
     const auto deadline = Clock::now() + std::chrono::seconds(5);
@@ -81,7 +82,7 @@ NXTEST(overrun_trips_callback_and_peak) {
     CHECK(nxrt::memguard_tripped());
     CHECK(nxrt::memguard_peak() >= limit);
 
-    VirtualFree(p, 0, MEM_RELEASE);
+    mem.release();
     nxrt::memguard_stop();
     CHECK(!nxrt::memguard_running());
 }
@@ -126,7 +127,8 @@ NXTEST(on_exceed_called_exactly_once) {
     opt.on_exceed = &count_cb;
     nxrt::memguard_start(opt);
 
-    void* p = commit_and_touch();
+    nxtest::PageAlloc mem;
+    void* p = commit_and_touch(mem);
     REQUIRE(p != nullptr);
 
     const auto deadline = Clock::now() + std::chrono::seconds(5);
@@ -135,7 +137,7 @@ NXTEST(on_exceed_called_exactly_once) {
     std::this_thread::sleep_for(std::chrono::seconds(1));
     CHECK_EQ(g_calls.load(), 1);
 
-    VirtualFree(p, 0, MEM_RELEASE);
+    mem.release();
     nxrt::memguard_stop();
     CHECK(!nxrt::memguard_running());
 }

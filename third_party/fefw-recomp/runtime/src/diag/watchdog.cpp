@@ -3,8 +3,6 @@
 // Freeze watchdog (declared in nxrt/diag.h): a thread that notices when diag_frame_tick() stops advancing and then dumps
 // every registered thread's host stack and guest registers to the log and a report file. It also honours a
 // "dump_threads" request file next to the exe.
-#include <windows.h>
-
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -23,6 +21,7 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 #include "nxrt/symbols.h"
 #include "stackwalk.h"
 
@@ -64,14 +63,15 @@ void appendf(std::string& out, const char* fmt, ...) {
 
 // Phase one. The registry snapshot and every allocation happen before the first thread is suspended. While a thread is
 // suspended nothing allocates and nothing logs, because the suspended thread may hold the heap or the log lock.
+// A thread the host cannot suspend or read is dumped from the guest context it registered (its host stack is then unknown).
 void collect_threads(std::vector<ThreadDump>& out) {
-    // Private handle duplicates (made under the registry lock): a thread unregistering mid-dump cannot close or recycle ours.
+    // Private handles (made under the registry lock): a thread unregistering mid-dump cannot close or recycle ours.
     std::vector<ThreadRecord> recs = diag_threads_dup();
     struct Release {
         std::vector<ThreadRecord>& v;
-        ~Release() { diag_threads_release(v); }   // runs on every path; CloseHandle does not allocate, and all threads are resumed by then
+        ~Release() { diag_threads_release(v); }   // runs on every path; closing the handles does not allocate, and all threads are resumed by then
     } release{recs};
-    const DWORD self = GetCurrentThreadId();
+    const uint32_t self = os::current_thread_id();
     out.clear();
     out.reserve(recs.size());
     for (ThreadRecord& r : recs) {
@@ -80,23 +80,42 @@ void collect_threads(std::vector<ThreadDump>& out) {
         out.back().rec = r;                // copy: recs keeps the handle so the release above closes it
     }
     for (ThreadDump& d : out) {
-        HANDLE h = static_cast<HANDLE>(d.rec.host_handle);
+        void* h = d.rec.host_handle;
         if (h) {
-            FILETIME created, exited, kernel_t, user_t;
-            if (GetThreadTimes(h, &created, &exited, &kernel_t, &user_t)) {
-                d.cpu_kernel_ms = ((static_cast<uint64_t>(kernel_t.dwHighDateTime) << 32) | kernel_t.dwLowDateTime) / 10000;
-                d.cpu_user_ms = ((static_cast<uint64_t>(user_t.dwHighDateTime) << 32) | user_t.dwLowDateTime) / 10000;
+            int64_t kernel_100ns = 0, user_100ns = 0;
+            if (os::thread_cpu_times_handle_100ns(h, &user_100ns, &kernel_100ns)) {
+                d.cpu_kernel_ms = static_cast<uint64_t>(kernel_100ns) / 10000;
+                d.cpu_user_ms = static_cast<uint64_t>(user_100ns) / 10000;
             }
         }
-        if (h == nullptr || SuspendThread(h) == static_cast<DWORD>(-1)) {
-            d.status = Status::NoSuspend;
+        // The guest context the thread itself saved in the registry: what the dump falls back to when the host will not let
+        // this thread be suspended or read (correct on every host: it is the thread's own record of where its guest code is).
+        // The thread's Ctx is the one its KThread owns (kernel.h) or the one a host thread handed to diag_register_thread: it lives
+        // as long as the thread is registered, and the registry was read under its lock, so the three words can be read here.
+        const ::Ctx* saved = d.rec.ctx;
+        const bool saved_ok = saved != nullptr;
+        uint64_t slr = 0, ssp = 0, sfp = 0;
+        if (saved_ok) {
+            slr = lr(const_cast<::Ctx*>(saved));
+            ssp = sp(const_cast<::Ctx*>(saved));
+            sfp = fp(const_cast<::Ctx*>(saved));
+        }
+        if (h == nullptr || !os::thread_suspend(h)) {
+            if (saved_ok) {   // could not suspend: the saved guest context stands in for the host one
+                d.status = Status::Ok;
+                d.have_guest = true;
+                d.guest_lr = slr;
+                d.guest_sp = ssp;
+                d.guest_fp = sfp;
+            } else {
+                d.status = Status::NoSuspend;
+            }
             continue;  // not suspended, nothing to resume
         }
-        CONTEXT tc{};
-        tc.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        os::ThreadContext tc{};
         uint64_t frames[kMaxFrames];
         size_t n = 0;
-        const bool got = GetThreadContext(h, &tc) != 0;
+        const bool got = os::thread_get_context(h, &tc) != 0;
         if (got) n = detail::capture_stack(&tc, frames, kMaxFrames);
         bool have_guest = false;
         uint64_t glr = 0, gsp = 0, gfp = 0;
@@ -107,9 +126,17 @@ void collect_threads(std::vector<ThreadDump>& out) {
             gfp = fp(c);
             have_guest = true;
         }
-        ResumeThread(h);  // resumed before anything else touches the thread's data
+        os::thread_resume(h);  // resumed before anything else touches the thread's data
         if (!got) {
-            d.status = Status::NoContext;
+            if (saved_ok) {   // suspended but not readable: as above
+                d.status = Status::Ok;
+                d.have_guest = true;
+                d.guest_lr = slr;
+                d.guest_sp = ssp;
+                d.guest_fp = sfp;
+            } else {
+                d.status = Status::NoContext;
+            }
             continue;
         }
         d.status = Status::Ok;
@@ -250,11 +277,7 @@ std::string emit_dump(const std::string& report_path, const std::string& header)
     return text;
 }
 
-std::string exe_path() {
-    char b[4096];
-    const DWORD n = GetModuleFileNameA(nullptr, b, sizeof b);
-    return std::string(b, n);
-}
+std::string exe_path() { return os::executable_path(); }
 
 std::string exe_dir(const std::string& path) {
     const size_t s = path.find_last_of("\\/");
@@ -280,7 +303,7 @@ struct Control {
     double threshold_s = 0;
     uint32_t poll_ms = 250;
     std::string report_path;   // "" = no file
-    std::string request_path;  // <exe dir>\dump_threads
+    std::string request_path;  // <exe dir>/dump_threads
     void (*on_fire)(const char* dump, void* user) = nullptr;
     void* user = nullptr;
 };
@@ -311,11 +334,11 @@ void run_loop(Control* c) {
             last_change = now;
             fired = false;  // a tick (or a progress heartbeat) re-arms the watchdog
         }
-        // <exe dir>\dump_threads (whichever process sees it first) or <exe dir>\dump_threads.<pid> (this process only)
-        const std::string own_request = c->request_path + "." + std::to_string(GetCurrentProcessId());
-        const bool own = GetFileAttributesA(own_request.c_str()) != INVALID_FILE_ATTRIBUTES;
-        if (own || GetFileAttributesA(c->request_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            DeleteFileA(own ? own_request.c_str() : c->request_path.c_str());
+        // <exe dir>/dump_threads (whichever process sees it first) or <exe dir>/dump_threads.<pid> (this process only)
+        const std::string own_request = c->request_path + "." + std::to_string(os::process_id());
+        const bool own = os::file_exists(own_request);
+        if (own || os::file_exists(c->request_path)) {
+            os::file_delete(own ? own_request : c->request_path);
             std::string header;
             appendf(header, "THREAD DUMP REQUESTED (frame count %llu)", static_cast<unsigned long long>(frames));
             emit_dump(c->report_path, header);
@@ -365,7 +388,7 @@ void watchdog_start(const WatchdogOptions& opt) {
     c.threshold_s = secs;
     c.poll_ms = opt.poll_ms ? opt.poll_ms : 1;
     c.report_path = opt.report_path ? std::string(opt.report_path) : default_report_path(exe);
-    c.request_path = exe_dir(exe) + "\\dump_threads";
+    c.request_path = exe_dir(exe) + "/dump_threads";
     c.on_fire = opt.on_fire;
     c.user = opt.user;
     {

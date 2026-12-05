@@ -15,9 +15,7 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
+#include "nxrt/os.h"
 
 namespace nxrt::services::tz {
 namespace {
@@ -226,7 +224,7 @@ int to_posix_impl(const RuleImage& r, const CalendarTime& cal, int64_t out[2]) {
     return count;
 }
 
-// ---- host rule (Windows) ----
+// ---- host rule (the host's zone as os::time_zone_rule reports it, in the Windows layout) ----
 
 struct AbbrMap {
     const char* windows_id;
@@ -235,8 +233,8 @@ struct AbbrMap {
     const char* dst_abbr;
 };
 
-// Windows time zone id -> IANA name and the abbreviations tzdata uses for it today. Zones not listed use the Windows id and
-// numeric abbreviations ("+03", "+0530").
+// Zone name -> IANA name and the abbreviations tzdata uses for it today. On Windows the name is the Windows time zone id, on
+// Linux the IANA id itself. Zones not listed keep their name and get numeric abbreviations ("+03", "+0530").
 constexpr AbbrMap kZoneMap[] = {
     {"UTC", "UTC", "UTC", "UTC"},
     {"GMT Standard Time", "Europe/London", "GMT", "BST"},
@@ -276,9 +274,10 @@ constexpr AbbrMap kZoneMap[] = {
     {"SA Pacific Standard Time", "America/Bogota", "-05", "-05"},
 };
 
+// The zone is known under its Windows id (the Windows backend) or its IANA name (the Linux backend).
 const AbbrMap* find_zone(const std::string& id) {
     for (const AbbrMap& m : kZoneMap) {
-        if (id == m.windows_id) return &m;
+        if (id == m.windows_id || id == m.iana) return &m;
     }
     return nullptr;
 }
@@ -314,38 +313,29 @@ int find_or_add(std::vector<HostType>& types, int32_t utoff, bool isdst, const s
     return static_cast<int>(types.size() - 1);
 }
 
-#ifdef _WIN32
-std::string wide_to_utf8(const wchar_t* w) {
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return {};
-    std::string s(static_cast<size_t>(n - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
-    return s;
-}
-
-// Local wall time of a SYSTEMTIME as seconds since the epoch in that wall clock. A wYear of 0 is a recurring rule:
-// wDay is the n-th wDayOfWeek of the month, 5 meaning the last.
-int64_t resolve_systemtime(const SYSTEMTIME& st, int year) {
-    const int64_t y = st.wYear != 0 ? st.wYear : year;
-    const int64_t first = days_from_civil(y, st.wMonth, 1);
+// Local wall time of a Windows-layout SYSTEMTIME as seconds since the epoch in that wall clock. A year of 0 is a
+// recurring rule: day is the n-th day_of_week of the month, 5 meaning the last.
+int64_t resolve_systemtime(int year_of_rule, int month, int day, int day_of_week, int hour, int minute, int second, int year) {
+    const int64_t y = year_of_rule != 0 ? year_of_rule : year;
+    const int64_t first = days_from_civil(y, month, 1);
     int64_t day_of_month;
-    if (st.wYear != 0) {
-        day_of_month = st.wDay;
+    if (year_of_rule != 0) {
+        day_of_month = day;
     } else {
         const int64_t first_wd = floor_mod(first + 4, 7);
-        day_of_month = 1 + floor_mod(st.wDayOfWeek - first_wd, 7) + 7 * (st.wDay - 1);
-        while (day_of_month > days_in_month(y, st.wMonth)) day_of_month -= 7;
+        day_of_month = 1 + floor_mod(day_of_week - first_wd, 7) + 7 * (day - 1);
+        while (day_of_month > days_in_month(y, month)) day_of_month -= 7;
     }
-    return (first + day_of_month - 1) * kSecondsPerDay + st.wHour * 3600 + st.wMinute * 60 + st.wSecond;
+    return (first + day_of_month - 1) * kSecondsPerDay + hour * 3600 + minute * 60 + second;
 }
 
-// Builds the rule from the host's dynamic zone: for each year 1970..2037 the DST transitions of GetTimeZoneInformationForYear.
-// Returns false when anything cannot be read or does not fit a rule.
+// Builds the rule from the host's zone (os::time_zone_rule): for each year 1970..2037 the DST transitions of the
+// host's rule for that year. Returns false when anything cannot be read or does not fit a rule.
 bool build_host_rule(RuleImage& img, std::string& name) {
-    DYNAMIC_TIME_ZONE_INFORMATION dtzi{};
-    if (GetDynamicTimeZoneInformation(&dtzi) == TIME_ZONE_ID_INVALID) return false;
-    const std::string key = wide_to_utf8(dtzi.TimeZoneKeyName);
-    if (key.empty()) return false;
+    os::TzRule host{};
+    if (!os::time_zone_rule(1970, &host)) return false;
+    if (host.name.empty()) return false;
+    const std::string key = host.name;
     const AbbrMap* map = find_zone(key);
     name = map ? map->iana : key;
 
@@ -358,17 +348,17 @@ bool build_host_rule(RuleImage& img, std::string& name) {
     std::vector<HostTransition> trans;
     int std_1970 = -1;
     for (int year = 1970; year <= 2037; ++year) {
-        TIME_ZONE_INFORMATION tzi{};
-        if (!GetTimeZoneInformationForYear(static_cast<USHORT>(year), &dtzi, &tzi)) return false;
-        const int32_t std_off = -(tzi.Bias + tzi.StandardBias) * 60;
-        const int32_t dst_off = -(tzi.Bias + tzi.DaylightBias) * 60;
+        os::TzRule tz{};
+        if (!os::time_zone_rule(year, &tz)) return false;
+        const int32_t std_off = -tz.bias_minutes * 60;
+        const int32_t dst_off = -(tz.bias_minutes + tz.daylight_bias_minutes) * 60;
         const int std_ty = find_or_add(types, std_off, false, abbr_for(false, std_off));
         if (year == 1970) std_1970 = std_ty;
-        if (tzi.DaylightDate.wMonth == 0 || tzi.StandardDate.wMonth == 0) continue;   // no DST this year
+        if (!tz.has_daylight) continue;   // no DST this year
         const int dst_ty = find_or_add(types, dst_off, true, abbr_for(true, dst_off));
-        // DaylightDate is given in standard wall time, StandardDate in daylight wall time.
-        const int64_t start = resolve_systemtime(tzi.DaylightDate, year) - std_off;
-        const int64_t end = resolve_systemtime(tzi.StandardDate, year) - dst_off;
+        // The daylight start is given in standard wall time, the standard start (the end of daylight time) in daylight wall time.
+        const int64_t start = resolve_systemtime(0, tz.dl_month, tz.dl_week, tz.dl_dow, tz.dl_hour, 0, 0, year) - std_off;
+        const int64_t end = resolve_systemtime(0, tz.st_month, tz.st_week, tz.st_dow, tz.st_hour, 0, 0, year) - dst_off;
         trans.push_back({start, std_ty, dst_ty});
         trans.push_back({end, dst_ty, std_ty});
     }
@@ -376,7 +366,7 @@ bool build_host_rule(RuleImage& img, std::string& name) {
 
     std::sort(trans.begin(), trans.end(), [](const HostTransition& a, const HostTransition& b) { return a.at < b.at; });
 
-    // The type in effect before the first transition is the table's default; it must be type 0.
+    // The type in effect before the first transitions is the table's default; it must be type 0.
     const int default_ty = trans.empty() ? std_1970 : trans[0].before;
     if (types.size() > static_cast<size_t>(kMaxTypes)) return false;
     auto remap = [&](int i) {
@@ -435,7 +425,6 @@ bool build_host_rule(RuleImage& img, std::string& name) {
     img.defaulttype = 0;
     return valid_rule(img);
 }
-#endif
 
 }  // namespace
 
@@ -453,7 +442,6 @@ void make_utc_rule(uint8_t* out) {
 }
 
 bool make_host_rule(uint8_t* out, std::string* name_out) {
-#ifdef _WIN32
     auto img = std::make_unique<RuleImage>();
     std::string name;
     if (build_host_rule(*img, name)) {
@@ -461,7 +449,6 @@ bool make_host_rule(uint8_t* out, std::string* name_out) {
         if (name_out) *name_out = name;
         return true;
     }
-#endif
     make_utc_rule(out);
     if (name_out) *name_out = "UTC";
     return false;

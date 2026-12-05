@@ -1,0 +1,20 @@
+# xc3 hook sites for rtld. Shipped with the repository.
+#
+# Ported from xc2/sites/sites-rtld.txt. XC3's rtld has the same build id as XC2's
+# (D7A368B573CE3DEF3C8EF1ADEBE16D91DC45608F), so the address transfers unchanged; it was checked by disassembling
+# XC3's rtld (see xc3ns2/config.py, extra_entries).
+#
+# rtld+0x1470 is a flag-setting helper. It is the `b.eq` of the prologue-less body of the shrink-wrapped function
+# whose FDE starts at rtld+0x1460 and whose address the module's own pointer table holds (R_AARCH64_RELATIVE at
+# rtld+0x41b8 -> 0x1460); the FDE map has no entry at 0x1470, which is why the game profile roots it as an extra
+# entry. The boot code's hook writes 1 at rtld+0x3000 and returns to its caller.
+#
+# rtld's real PLT0 lazy-resolution stub is rtld+0x2710, not 0x1470. It is reached by `br` from the PLT stubs and is
+# never called, so it needs no hook and no extra entry.
+
+entryhook 7700001470
+
+# Notes
+#  - Every line is an address the lifter turns into a hook; no game bytes are here.
+#  - ASCII only: the lifter reads this file with the locale encoding, and a non-ASCII byte breaks the lift.
+#  - Add your own with "entryhook <address>" (called on entry) or "midhook <address>" (called mid-function).

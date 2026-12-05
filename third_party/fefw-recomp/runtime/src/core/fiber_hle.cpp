@@ -3,8 +3,8 @@
 // context switch (nn::os::detail::DispatchFiberContext) saves and restores the guest stack and registers inside guest
 // code, which a statically recompiled function cannot do (the restored x30 would return into lifted C++ frames).
 //
-// So the four fiber entry points are replaced by host implementations on Windows fibers (ConvertThreadToFiber /
-// CreateFiber / SwitchToFiber). Each guest FiberType* owns one host fiber with its own stack and a saved Ctx; a switch
+// So the four fiber entry points are replaced by host implementations on host fibers (os::fiber_from_thread /
+// os::fiber_create / os::fiber_switch). Each guest FiberType* owns one host fiber with its own stack and a saved Ctx; a switch
 // copies the guest context out of the current fiber and back in when that fiber is resumed. The guest's own stack
 // buffer is used as the SP of the fiber function (the game passes it to InitializeFiber), so guest pushes and calls
 // behave as they would on the console.
@@ -14,8 +14,7 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
-
-#include <windows.h>
+#include "nxrt/os.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -28,7 +27,7 @@ namespace {
 using FiberStart = void* (*)(void*);
 
 struct HostFiber {
-    void* win = nullptr;      // the Windows fiber
+    void* host = nullptr;     // the host fiber (os::fiber_create / os::fiber_from_thread)
     uint64_t guest = 0;       // the guest FiberType* this fiber answers to
     uint64_t fn = 0;          // guest entry (InitializeFiber's function pointer)
     uint64_t arg = 0;
@@ -42,12 +41,13 @@ struct HostFiber {
 std::mutex g_lock;
 std::unordered_map<uint64_t, HostFiber*> g_by_guest;   // guest FiberType* -> host fiber
 thread_local HostFiber* t_current = nullptr;           // the fiber running on this host thread
-thread_local HostFiber* t_root = nullptr;              // the thread's original fiber (SwitchToFiber(nullptr) target)
+thread_local HostFiber* t_root = nullptr;              // the thread's original fiber (the target of a switch to null)
 
-VOID CALLBACK fiber_entry(void* param);
+void fiber_entry(void* param);
 
 HostFiber* create_host_fiber(HostFiber* self) {
-    self->win = ::CreateFiber(0, fiber_entry, self);
+    // The default host fiber stack: the guest's own stack buffer is what the entry runs on.
+    self->host = os::fiber_create(0, fiber_entry, self);
     return self;
 }
 
@@ -56,8 +56,7 @@ HostFiber* create_host_fiber(HostFiber* self) {
 HostFiber* current_or_convert(Ctx* c) {
     if (t_current) return t_current;
     auto* f = new HostFiber();
-    f->win = ::ConvertThreadToFiber(nullptr);
-    if (!f->win) f->win = ::GetCurrentFiber();
+    f->host = os::fiber_from_thread(nullptr);
     f->started = true;
     f->ctx = *c;
     // A fake FiberType object in guest memory, so the pointer the game stores and passes back is a guest address.
@@ -66,7 +65,7 @@ HostFiber* current_or_convert(Ctx* c) {
         *reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(box)) = box;   // self pointer, harmless
         f->guest = box;
     } else {
-        f->guest = 0xF1BE000000000000ull | static_cast<uint64_t>(GetCurrentThreadId() & 0xffff);
+        f->guest = 0xF1BE000000000000ull | static_cast<uint64_t>(os::current_thread_id() & 0xffff);
     }
     {
         std::lock_guard<std::mutex> lk(g_lock);
@@ -77,7 +76,7 @@ HostFiber* current_or_convert(Ctx* c) {
     return f;
 }
 
-VOID CALLBACK fiber_entry(void* param) {
+void fiber_entry(void* param) {
     auto* f = static_cast<HostFiber*>(param);
     t_current = f;
     Ctx* c = kernel::current_ctx();
@@ -102,13 +101,13 @@ VOID CALLBACK fiber_entry(void* param) {
             auto it = g_by_guest.find(next);
             if (it != g_by_guest.end()) tgt = it->second;
         }
-        if (tgt && tgt->win) {
+        if (tgt && tgt->host) {
             tgt->caller = back;
-            ::SwitchToFiber(tgt->win);
+            os::fiber_switch(tgt->host);
         }
     }
-    if (back && back->win) ::SwitchToFiber(back->win);
-    for (;;) ::SwitchToFiber(::GetCurrentFiber());   // nothing left to run here
+    if (back && back->host) os::fiber_switch(back->host);
+    for (;;) os::fiber_switch(os::fiber_current());   // nothing left to run here
 }
 
 // nn::os::InitializeFiber(FiberType* fiber, FiberType* (*fn)(void*), void* arg, void* stack, size_t size, int prio)
@@ -143,7 +142,7 @@ void hle_finalize_fiber(Ctx* c) {
             g_by_guest.erase(it);
         }
     }
-    if (f && f->win && !f->started && f != t_current) ::DeleteFiber(f->win);
+    if (f && f->host && !f->started && f != t_current) os::fiber_delete(f->host);
     c->x[0] = 0;
 }
 
@@ -171,7 +170,7 @@ void hle_switch_to_fiber(Ctx* c) {
     // thinks it is on. Leaving it on the fiber we switched to made every later switch a no-op (the build microthread
     // never ran again, so the launcher never built its applet).
     t_current = tgt;
-    ::SwitchToFiber(tgt->win);
+    if (tgt->host) os::fiber_switch(tgt->host);
     t_current = cur;                 // resumed here: this fiber is current again
     *c = cur->ctx;
     c->x[0] = 0;

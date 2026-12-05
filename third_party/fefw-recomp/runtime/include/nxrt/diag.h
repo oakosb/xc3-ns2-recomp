@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "nxrt/abi.h"
+#include "nxrt/os.h"
 
 namespace nxrt {
 
@@ -17,12 +18,12 @@ namespace nxrt {
 // Ctx and the watchdog can dump its stack. The registry is independent of the kernel's thread objects.
 struct ThreadRecord {
     std::string name;
-    uint32_t host_tid = 0;        // GetCurrentThreadId
-    void* host_handle = nullptr;  // a real HANDLE opened with THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION
+    uint32_t host_tid = 0;        // os::current_thread_id()
+    void* host_handle = nullptr;  // a handle the thread can be suspended and read through (os::thread_handle_current)
     ::Ctx* ctx = nullptr;         // guest registers of the thread (may be null for a host-only thread)
     uint64_t guest_tid = 0;       // kernel thread id (0 = none)
 };
-// Registers the calling thread (duplicates the pseudo handle into a real one). Sets the thread-local "current Ctx" used by
+// Registers the calling thread (with a handle of it that stays valid on other threads). Sets the thread-local "current Ctx" used by
 // the crash handler. Returns the record index (handle for diag_unregister_thread).
 size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid = 0);
 void diag_unregister_thread();                 // the calling thread; closes its handle
@@ -43,13 +44,14 @@ void diag_clear_recent_files();
 // ---- crash handler -------------------------------------------------------------------------------------------------------
 struct CrashOptions {
     const char* report_path = nullptr;   // nullptr: "<exe name>_crash.txt" next to the exe; "" = no file
-    bool terminate = true;               // after reporting: ExitProcess(exit_code) via TerminateProcess; false in tests
+    bool terminate = true;               // after reporting: the process ends with exit_code (os::terminate_process); false in tests
     uint32_t exit_code = 4;
     // Called with the finished report text before termination (tests). May be null.
     void (*on_report)(const char* text, void* user) = nullptr;
     void* user = nullptr;
 };
-// Installs SetUnhandledExceptionFilter (+ a vectored handler for stack overflow and guest traps 0xE0000001/2). Idempotent.
+// Installs the last-chance crash handler (os::set_crash_handler) and a fault handler for stack overflow and guest traps
+// 0xE0000001/2 (os::fault_handler_add). Idempotent.
 void crash_install(const CrashOptions& opt = {});
 void crash_uninstall();
 // Builds the report text for an exception without terminating (also used by the self-test).
@@ -60,11 +62,11 @@ void crash_uninstall();
 //   last guest function entered: f_<hex>             (guest_function_of(rip), else Ctx-based when the ABI has one)
 //   guest registers: x0..x30, sp, pc-ish, tpidr, tpidrro   (from the thread's registered Ctx)
 //   guest frame chain (x29): lr=<hex> <- <hex> ...
-//   host call stack (innermost first): module+0xOFFSET (symbol+0x..)   up to 32 frames, via RtlVirtualUnwind
+//   host call stack (innermost first): module+0xOFFSET (symbol+0x..)   up to 32 frames, from the faulting thread's registers
 //   guest call stack (innermost first): f_<hex> ...        (lifted functions found on the host stack)
 //   threads: one line per registered thread (name, guest tid, lr)
 //   last files opened (oldest first): ...
-std::string crash_build_report(void* exception_pointers /* EXCEPTION_POINTERS* */);
+std::string crash_build_report(const os::FaultInfo& fault);
 // The file the crash report goes to: the path given to crash_install, else "<exe name>_crash.txt" next to the exe ("" = no file). The memory guard
 // writes its report there too.
 std::string crash_report_path();
@@ -80,8 +82,8 @@ void prof_sampler_label(const char* label);
 
 // ---- freeze watchdog ------------------------------------------------------------------------------------------------------
 // A thread checks every poll_ms whether diag_frame_tick() advanced; after `seconds` without a tick it dumps every registered
-// thread's host stack (SuspendThread, capture RIP/stack through RtlVirtualUnwind into a fixed buffer, ResumeThread: no
-// allocation while a thread is suspended), symbolised, plus guest lr / x29 chain, to the log and to the report file, then calls
+// thread's host stack (suspend it, capture its registers and stack into a fixed buffer, resume it: no allocation while a
+// thread is suspended), symbolised, plus guest lr / x29 chain, to the log and to the report file, then calls
 // on_fire. It fires once per freeze (re-arms after the next tick).
 struct WatchdogOptions {
     double seconds = 0;                  // 0 = [diag] watchdog_seconds (env NXRT_DIAG_WATCHDOG_SECONDS), default 10; < 0 = disabled

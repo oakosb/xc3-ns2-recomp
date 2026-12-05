@@ -14,7 +14,9 @@
 //
 // Besides the results, a normal run checks that test_main returned with the callee-saved registers (x19..x29, d8..d15) and SP it was
 // entered with: that is what the unwinder's register restoring has to get right.
-#include <windows.h>
+#include "os_test_util.h"
+
+#include <algorithm>
 
 #include <atomic>
 #include <cstdio>
@@ -115,7 +117,7 @@ void on_terminate(::Ctx* c, const char* why) {
     std::printf("terminate reached (%s); backtrace:\n%s%s\n", why, bt.c_str(), ok ? "TERMINATE-OK" : "TERMINATE-FAILED");
     std::fflush(stdout);
     nxrt::log_flush();
-    ExitProcess(ok ? 0 : 1);
+    nxrt::os::terminate_process(ok ? 0 : 1);
 }
 
 int terminate_hook(::Ctx* c, uint64_t, void*) {
@@ -250,25 +252,22 @@ int run() {
     return ok ? 0 : 1;
 }
 
+// The arguments this process was started with (main stores them): the child runs the same program without the spawn options.
+char** g_argv = nullptr;
+int g_argc = 0;
+
 int spawn() {
-    std::string cmd = std::string("\"") + __argv[0] + "\"";
-    for (int i = 1; i < __argc; i++) {
-        std::string a = __argv[i];
+    std::vector<std::string> args;
+    for (int i = 1; i < g_argc; i++) {
+        std::string a = g_argv[i];
         if (a == "--spawn-expect-exit" || a == "--log-contains") { i++; continue; }
-        cmd += " \"" + a + "\"";
+        args.push_back(a);
     }
-    cmd += " --child";
-    DeleteFileA(g_opt.log.c_str());
-    STARTUPINFOA si{};
-    si.cb = sizeof si;
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { std::fprintf(stderr, "cannot start the child: %lu\n", GetLastError()); return 2; }
-    WaitForSingleObject(pi.hProcess, 120000);
-    DWORD code = 0xdead;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    bool ok = static_cast<int>(code) == g_opt.spawn_exit;
+    args.push_back("--child");
+    nxrt::os::file_delete(g_opt.log);
+    const int code = nxtest::spawn(nxtest::exe_path(), args, 120000);
+    if (code < 0) { std::fprintf(stderr, "cannot start the child (status %d)\n", code); return 2; }
+    bool ok = code == g_opt.spawn_exit;
     if (!ok) std::fprintf(stderr, "child exit code %d, expected %d\n", static_cast<int>(code), g_opt.spawn_exit);
     std::string text;
     if (FILE* f = std::fopen(g_opt.log.c_str(), "rb")) {
@@ -286,6 +285,8 @@ int spawn() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    g_argv = argv;
+    g_argc = argc;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };

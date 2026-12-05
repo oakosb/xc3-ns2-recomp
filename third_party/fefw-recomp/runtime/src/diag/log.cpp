@@ -2,8 +2,7 @@
 #include "nxrt/log.h"
 
 #include "nxrt/config.h"
-
-#include <windows.h>
+#include "nxrt/os.h"
 
 #include <atomic>
 #include <cstdio>
@@ -34,8 +33,7 @@ bool g_to_stderr = true;
 bool g_stderr_all = false;
 uint64_t g_counts[kLevelCount] = {};
 unsigned g_since_flush = 0;
-long long g_freq = 1;
-long long g_t0 = 0;         // QueryPerformanceCounter at log_init
+int64_t g_t0_ns = 0;        // os::qpc_ns() at log_init: the time base of the line prefixes
 
 thread_local char t_name[64] = {};
 
@@ -94,11 +92,7 @@ void apply(const Resolved& r, bool only_if_uninit) {
     std::memset(g_counts, 0, sizeof g_counts);
     g_since_flush = 0;
 
-    LARGE_INTEGER freq{}, now{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&now);
-    g_freq = freq.QuadPart > 0 ? freq.QuadPart : 1;
-    g_t0 = now.QuadPart;
+    g_t0_ns = os::qpc_ns();
 
     if (!r.path.empty()) {
         if (r.keep_previous) rotate_previous(r.path);
@@ -112,11 +106,7 @@ void apply(const Resolved& r, bool only_if_uninit) {
     g_inited.store(true, std::memory_order_release);
 }
 
-double seconds_since_init_locked() {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    return static_cast<double>(now.QuadPart - g_t0) / static_cast<double>(g_freq);
-}
+double seconds_since_init_locked() { return static_cast<double>(os::qpc_ns() - g_t0_ns) / 1e9; }
 
 }  // namespace
 
@@ -227,7 +217,7 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
     std::lock_guard<std::recursive_mutex> g(g_mu);
     char prefix[256];
     std::snprintf(prefix, sizeof prefix, "[%10.6f %c t%lu %s] ", seconds_since_init_locked(), kLevelLetters[li],
-                  static_cast<unsigned long>(GetCurrentThreadId()), t_name[0] ? t_name : "-");
+                  static_cast<unsigned long>(os::current_thread_id()), t_name[0] ? t_name : "-");
     std::string line = prefix;
     line += tag ? tag : "";
     line += ": ";

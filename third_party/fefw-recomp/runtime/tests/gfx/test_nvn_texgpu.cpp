@@ -34,6 +34,7 @@
 #include "nxrt/nvn_backend.h"
 #include "tegra_tiling.h"
 #include "test_framework.h"
+#include "os_test_util.h"
 NXTEST_GROUP(gfx_nvn_texgpu)
 
 namespace nxrt::nvn::be::gpu {
@@ -59,7 +60,7 @@ uint32_t g_next_id = 100;
 // Texture data is cached on disk by prepare_texture: the tests keep the cache off (the env var wins over the config).
 void no_cache() {
 #ifdef _WIN32
-    _putenv_s("NXRT_NVN_BC7_CACHE", "");
+    nxtest::set_env("NXRT_NVN_BC7_CACHE", "");
 #else
     unsetenv("NXRT_NVN_BC7_CACHE");
 #endif
@@ -955,7 +956,7 @@ fs::path new_cache_dir(const char* tag) {
     std::error_code ec;
     fs::create_directories(dir, ec);
 #ifdef _WIN32
-    _putenv_s("NXRT_NVN_BC7_CACHE", dir.string().c_str());
+    nxtest::set_env("NXRT_NVN_BC7_CACHE", dir.string());
 #else
     setenv("NXRT_NVN_BC7_CACHE", dir.string().c_str(), 1);
 #endif

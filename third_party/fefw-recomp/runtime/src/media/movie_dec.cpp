@@ -14,7 +14,6 @@
 #include <mutex>
 #include <vector>
 
-#include <windows.h>
 
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
@@ -72,6 +71,14 @@ struct HostDecoder {
     Dav1dContext* av1 = nullptr;
     Dav1dSettings cfg{};
 #endif
+    // av1 only exists in a dav1d build; this file's log lines mention it unconditionally.
+    bool av1_or_null() const {
+#if NXRT_HAVE_DAV1D
+        return av1 != nullptr;
+#else
+        return false;
+#endif
+    }
 };
 
 HostDecoder* dec_of(uint64_t self) { return self ? reinterpret_cast<HostDecoder*>(rd64(self)) : nullptr; }
@@ -166,7 +173,7 @@ void dec_start(::Ctx* c) {
         if (dav1d_open(&d->av1, &d->cfg) < 0) { d->av1 = nullptr; d->errors++; }
     }
 #endif
-    if (g_log) NXLOG_I(kTag, "Decoder: Start (%s)", d->av1 ? "AV1 on dav1d" : "no AV1 decoder");
+    if (g_log) NXLOG_I(kTag, "Decoder: Start (%s)", d->av1_or_null() ? "AV1 on dav1d" : "no AV1 decoder");
     RET(0);
 }
 void dec_stop(::Ctx* c) {

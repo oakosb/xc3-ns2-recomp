@@ -146,7 +146,7 @@ VkBuffer dummy_buffer();
 constexpr VkDeviceSize kDummyAttrFloatOffset = 65504, kDummyAttrIntOffset = 65520;
 uint64_t pool_imports();          // statistics
 // Called from destroy_pool_gpu on the render thread.
-void pool_gpu_destroy(PoolGpu* p);
+void pool_gpu_destroy(PoolGpu* p, bool allow_defer = true);   // allow_defer false: destroy at once (the backing is about to go)
 void pool_shutdown();             // destroys every imported pool still alive and the dummy buffer (device idle)
 // Device-local copies of pool pages (S38, [nvn] pool_mirror). resolve_read is resolve_buffer for data draws only read (vertex and index
 // buffers, uniform blocks): it gives the device-local copy when every page of the range is current there, else the pool. The replay calls

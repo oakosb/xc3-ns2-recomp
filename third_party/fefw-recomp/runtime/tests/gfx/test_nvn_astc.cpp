@@ -29,6 +29,7 @@
 #endif
 #include "tegra_tiling.h"
 #include "test_framework.h"
+#include "os_test_util.h"
 NXTEST_GROUP(gfx_nvn_astc)
 
 using namespace nxrt;
@@ -140,7 +141,7 @@ bool have_transcoder() {
 }
 
 void no_cache() {
-    _putenv_s("NXRT_NVN_BC7_CACHE", "");
+    nxtest::set_env("NXRT_NVN_BC7_CACHE", "");
     config_set("nvn", "bc7_cache", "");
 }
 

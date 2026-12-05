@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Host audio output for the audio services (S3c). The audio services (audren / audout) produce interleaved 16-bit PCM and
 // hand it to the active AudioSink; the sink is pulled by the host device clock. The default sink discards samples (silence), which
-// is also what runs under tests. src/services/audio_xaudio2.cpp provides the XAudio2 sink (selected with [audio] sink = xaudio2).
+// is also what runs under tests. The device sinks: src/services/audio_xaudio2.cpp (XAudio2, Windows; [audio] sink = xaudio2) and
+// src/services/audio_sdl.cpp (SDL3; [audio] sink = sdl3, the device sink of the other hosts).
 // Options (all under [audio], see docs/CONFIG.md): wav_dump (tee every frame into a WAV file), volume (process-wide master volume)
-// and device (which output endpoint the XAudio2 sink plays on).
+// and device (which output endpoint the device sink plays on).
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -65,11 +66,14 @@ public:
 };
 
 void set_sink(std::shared_ptr<AudioSink> s);          // replaces the active sink (closing the old one)
-// Never null. [audio] sink: auto (default: XAudio2 when it can open the default output device, else the null sink), xaudio2 (the same,
-// but a failure is a warning), paced (a simulated device), null (discard). With [audio] wav_dump set, the chosen sink is wrapped in
-// a WAV tee (make_wav_tee).
+// Never null. [audio] sink: auto (default: the host's device sink, see make_platform_sink, when it can open the default output
+// device, else the null sink), xaudio2 or sdl3 (that device sink; a failure is a warning), paced (a simulated device), null
+// (discard). With [audio] wav_dump set, the chosen sink is wrapped in a WAV tee (make_wav_tee).
 std::shared_ptr<AudioSink> sink();
-std::shared_ptr<AudioSink> make_xaudio2_sink();       // src/services/audio_xaudio2.cpp; nullptr when XAudio2 is unavailable
+std::shared_ptr<AudioSink> make_xaudio2_sink();       // src/services/audio_xaudio2.cpp; nullptr when XAudio2 is unavailable (not Windows)
+std::shared_ptr<AudioSink> make_sdl_sink();           // src/services/audio_sdl.cpp; the SDL3 sink (opens its device in open())
+// The device sink of the host: XAudio2 on Windows, SDL3 elsewhere. Never null; whether a device is there is found out by open().
+std::shared_ptr<AudioSink> make_platform_sink();
 // A simulated device: consumes queued frames at the sample rate (times 1 + skew_ppm / 1e6) on the host clock, counts the times it
 // ran dry and the lowest and highest queue level. No output. [audio] sink = paced ([audio] paced_ppm sets the skew); what the tests and
 // the underrun checks run on when no audio device is present. src/services/audio_paced.cpp.

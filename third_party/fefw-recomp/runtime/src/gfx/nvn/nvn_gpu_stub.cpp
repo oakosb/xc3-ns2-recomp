@@ -29,6 +29,10 @@ void destroy_texture_gpu(TexGpu*) {}
 void destroy_pool_gpu(PoolGpu*) {}
 void release_texture_gpu(Texture*) {}
 void prefetch_pool(MemoryPool*) {}
+void unregister_pool_and_release_imports(MemoryPool* pool) {
+    pool_unregister(pool);
+    pool->dead.store(true);
+}
 void prewarm_program_shaders(const ShaderInfo* const*) {}
 void program_bound(const ShaderInfo* const*) {}
 void mark_texture_cpu_dirty(Texture*) {}

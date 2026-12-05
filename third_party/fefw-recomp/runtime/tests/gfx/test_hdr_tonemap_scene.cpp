@@ -14,6 +14,7 @@
 #include "test_framework.h"
 
 #include "extras/hdr_tonemap_patch.h"
+#include "os_test_util.h"
 
 NXTEST_GROUP(hdr_tonemap_scene)
 
@@ -22,7 +23,15 @@ namespace {
 namespace fs = std::filesystem;
 namespace hdr = nxrt::extras;
 
-const char* kSpirvVal = "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+// spirv-val of the Vulkan SDK: NXRT_SPIRV_VAL names it, else the SDK's install on Windows, else the one on PATH.
+std::string spirv_val_path() {
+    if (const char* e = std::getenv("NXRT_SPIRV_VAL"); e && *e) return e;
+#if defined(_WIN32)
+    return "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+#else
+    return "spirv-val";
+#endif
+}
 const char* kToneMap = "9b73d3e9a467d01a.spv";   // the tone-map pass (LUT grade, clamp at 1)
 const char* kToneMapNoDepth = "bf9de56bc2edcf37.spv";   // the same without the depth write
 const char* kFieldToneMap = "8ebbfb88f749b1c8.spv";     // the field's: two volumes blended by depth
@@ -94,14 +103,13 @@ NXTEST(patches_both_tone_maps_into_valid_modules) {
         CHECK(!hdr::spirv_hdr_tonemap_lut(in, 2.0f, other));
 
         std::error_code ec;
-        if (!fs::is_regular_file(kSpirvVal, ec)) {
+        if (!fs::is_regular_file(spirv_val_path(), ec)) {
             nxtest::skip("spirv-val not present");
             return;
         }
-        const char* temp = std::getenv("TEMP");
-        const fs::path tmp = fs::path(temp ? temp : ".") / "nxrt_hdr_scene.spv";
+        const fs::path tmp = fs::path(nxtest::temp_base()) / "nxrt_hdr_scene.spv";
         CHECK(write_words(tmp, out));
-        const std::string cmd = std::string("\"\"") + kSpirvVal + "\" --target-env vulkan1.3 \"" + tmp.string() + "\"\"";
+        const std::string cmd = nxtest::command_line(spirv_val_path(), {"--target-env", "vulkan1.3", tmp.string()});
         CHECK_EQ(std::system(cmd.c_str()), 0);
         fs::remove(tmp, ec);
     }

@@ -7,7 +7,6 @@
 // with host ones (dm/host/hle_audio.c, "SDK 21's OutputStream"); here each stream is written straight into the runtime's audio
 // sink (nxrt/audio_sink.h, the one audren uses: XAudio2 or the null sink), so the game's 48 kHz float frames are played as 16-bit
 // interleaved blocks.
-#include <windows.h>
 #include <chrono>
 #include <thread>
 

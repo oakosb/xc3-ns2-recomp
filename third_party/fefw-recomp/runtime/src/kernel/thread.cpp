@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Guest threads: one Win32 thread per guest thread, a TLS region per thread (TPIDRRO_EL0) and a static TLS block (TPIDR_EL0).
+// Guest threads: one host thread (os::Thread) per guest thread, a TLS region per thread (TPIDRRO_EL0) and a static TLS block (TPIDR_EL0).
 // Pattern from SuperMarioWonderRecomp runtime/src/kernel.cpp new_thread / thread_main (MIT, Copyright (c) 2026 BelmanteGu) and
 // smo-recomp runtime/os/os_threads.c (thread start with console core model).
-#include <windows.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -19,15 +17,16 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
+#include "nxrt/os.h"
 
 namespace nxrt::kernel {
 namespace {
 
-SRWLOCK g_list_lock = SRWLOCK_INIT;
+os::RWLock g_list_lock{};   // zero-initialised: a valid, unlocked lock
 std::vector<std::shared_ptr<KThread>> g_all;
 std::atomic<uint64_t> g_next_id{0x50};
 thread_local KThread* t_self = nullptr;
-thread_local std::shared_ptr<KThread> t_keepalive;   // released explicitly before ExitThread (which skips destructors)
+thread_local std::shared_ptr<KThread> t_keepalive;   // released explicitly before os::exit_thread (which skips destructors)
 
 // Removes its gauge when the file's statics are torn down (declared after g_all, so it goes first).
 struct GaugeHook {
@@ -38,9 +37,9 @@ struct GaugeHook {
 // Thread objects in the list: live threads plus exited ones that something still refers to (a game handle, a waiter). thread_create drops the
 // exited, unreferenced ones, and kernel_reset() drops all of them.
 GaugeHook gauge_threads("kernel.threads", [] {
-    AcquireSRWLockShared(&g_list_lock);
+    os::lock_shared(&g_list_lock);
     const int64_t n = static_cast<int64_t>(g_all.size());
-    ReleaseSRWLockShared(&g_list_lock);
+    os::unlock_shared(&g_list_lock);
     return n;
 });
 
@@ -52,13 +51,13 @@ void finish_current(KThread& t) {
     t_self = nullptr;
 }
 
-DWORD WINAPI host_thread_main(LPVOID param) {
+uint32_t host_thread_main(void* param) {
     auto* box = static_cast<std::shared_ptr<KThread>*>(param);
     t_keepalive = std::move(*box);
     delete box;
     KThread* t = t_keepalive.get();
     t_self = t;
-    t->host_tid = GetCurrentThreadId();
+    t->host_tid = os::current_thread_id();
     log_set_thread_name(t->name.c_str());
     diag_register_thread(t->name.c_str(), &t->ctx, t->id);
     NXLOG_D("thread", "%s (id 0x%llx) starts at 0x%llx, core mask %llx prio %d", t->name.c_str(), (unsigned long long)t->id,
@@ -76,7 +75,14 @@ DWORD WINAPI host_thread_main(LPVOID param) {
 // so there is nothing to give back. They cost 0x1000 bytes plus the block (at least 0x1000) per thread ever created, a
 // few hundred KiB an hour at the S34 soak rate, against the 4 GiB kernel region.
 KThread::~KThread() {
-    if (host_handle) CloseHandle(static_cast<HANDLE>(host_handle));
+    if (host_thread) {
+        // a thread the runtime started (thread_start): the os::Thread closes its own handle
+        delete static_cast<os::Thread*>(host_thread);
+        host_thread = nullptr;
+    } else if (host_handle) {
+        os::thread_handle_close(host_handle);   // the adopted main thread's handle (main_thread_adopt)
+        host_handle = nullptr;
+    }
 }
 
 KThread* current_thread() { return t_self; }
@@ -125,12 +131,12 @@ uint32_t thread_create(const ThreadParams& p) {
     // The kernel's ThreadLocalRegion current_thread_handle (TLS +0x110): SDK 22's InternalCriticalSection compares a lock's owner with it, so
     // a zero there makes every free mutex look held by its caller (Eden-NS2 k_process.cpp Run, svc_thread.cpp CreateThread write it too).
     *reinterpret_cast<uint32_t*>(t->tls + 0x110) = t->handle;
-    AcquireSRWLockExclusive(&g_list_lock);
+    os::lock_exclusive(&g_list_lock);
     // Thread objects of threads that have exited and that nothing else refers to (the game closed the handle, the host thread dropped its
     // own reference) leave the list. Without this the list grew by every thread the game ever made (S34 soak: 60 an hour).
     g_all.erase(std::remove_if(g_all.begin(), g_all.end(), [](const std::shared_ptr<KThread>& o) { return o->exited && o.use_count() == 1; }), g_all.end());
     g_all.push_back(t);
-    ReleaseSRWLockExclusive(&g_list_lock);
+    os::unlock_exclusive(&g_list_lock);
     return t->handle;
 }
 
@@ -138,28 +144,29 @@ uint32_t thread_start(uint32_t handle) {
     auto t = handle_as<KThread>(handle);
     if (!t) return kInvalidHandle;
     {
-        AcquireSRWLockExclusive(&detail::g_k);
+        os::lock_exclusive(&detail::g_k);
         const bool already = t->started;
         t->started = true;
-        ReleaseSRWLockExclusive(&detail::g_k);
+        os::unlock_exclusive(&detail::g_k);
         if (already) return kInvalidState;
     }
-    SIZE_T stack = 0;
     int64_t mb = config_get_int("threads", "host_stack_mb", 64);
-    stack = static_cast<SIZE_T>((mb < 1 ? 64 : mb) << 20);
+    const size_t stack = static_cast<size_t>((mb < 1 ? 64 : mb) << 20);   // a reservation; pages are committed on demand
     auto* box = new std::shared_ptr<KThread>(t);
-    DWORD tid = 0;
-    HANDLE h = CreateThread(nullptr, stack, host_thread_main, box, CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION, &tid);
-    if (!h) {
-        NXLOG_E("thread", "CreateThread failed for %s (error %lu)", t->name.c_str(), GetLastError());
+    // Started suspended, placed (affinity, priority), then resumed: the console's thread start order.
+    auto* th = new os::Thread();
+    if (!th->start(host_thread_main, box, stack, t->name.c_str())) {
+        NXLOG_E("thread", "CreateThread failed for %s (error %lu)", t->name.c_str(), static_cast<unsigned long>(os::last_error()));
         delete box;
+        delete th;
         t->started = false;
         return kOutOfResource;
     }
-    t->host_handle = h;
-    t->host_tid = tid;
+    t->host_thread = th;
+    t->host_handle = th->native_handle();
+    t->host_tid = th->id();
     sched_apply(*t);
-    ResumeThread(h);
+    th->resume();
     return kOk;
 }
 
@@ -177,7 +184,7 @@ void thread_exit() {
         finish_current(*t);
         t_keepalive.reset();     // the object may die here: t must not be touched again
     }
-    ExitThread(0);
+    os::exit_thread(0);
     for (;;) {}
 }
 
@@ -193,17 +200,15 @@ uint32_t main_thread_adopt(uint64_t stack_size, const char* name) {
     uint32_t h = thread_create(p);
     if (!h) return 0;
     auto t = handle_as<KThread>(h);
-    HANDLE real = nullptr;
-    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &real, THREAD_ALL_ACCESS, FALSE, 0);
-    t->host_handle = real;
-    t->host_tid = GetCurrentThreadId();
+    t->host_handle = os::thread_handle_current();
+    t->host_tid = os::current_thread_id();
     t->started = true;
     t_self = t.get();
     log_set_thread_name(t->name.c_str());
     diag_register_thread(t->name.c_str(), &t->ctx, t->id);
     sched_apply(*t);
     occ_tag_main(*t);
-    NXLOG_I("thread", "host thread %lu is now the guest main thread (stack 0x%llx..0x%llx)", GetCurrentThreadId(), (unsigned long long)stack, (unsigned long long)p.stack_top);
+    NXLOG_I("thread", "host thread %lu is now the guest main thread (stack 0x%llx..0x%llx)", static_cast<unsigned long>(os::current_thread_id()), (unsigned long long)stack, (unsigned long long)p.stack_top);
     return h;
 }
 
@@ -212,18 +217,17 @@ void main_thread_release() {
 }
 
 std::vector<std::shared_ptr<KThread>> threads() {
-    AcquireSRWLockShared(&g_list_lock);
+    os::lock_shared(&g_list_lock);
     auto v = g_all;
-    ReleaseSRWLockShared(&g_list_lock);
+    os::unlock_shared(&g_list_lock);
     return v;
 }
 
 bool thread_join(uint32_t handle, uint32_t timeout_ms) {
     auto t = handle_as<KThread>(handle);
     if (!t || !t->started) return true;
-    HANDLE h = static_cast<HANDLE>(t->host_handle);
-    if (!h) return true;
-    return WaitForSingleObject(h, timeout_ms) == WAIT_OBJECT_0;
+    if (!t->host_handle) return true;
+    return os::wait_one(t->host_handle, timeout_ms) == os::WaitResult::Signaled;
 }
 
 uint64_t thread_count_running() {
@@ -283,12 +287,12 @@ void kernel_reset() {
     std::vector<std::shared_ptr<KThread>> all = threads();
     for (auto& t : all) {
         if (t.get() == t_self || !t->started || t->exited || !t->host_handle) continue;
-        if (WaitForSingleObject(static_cast<HANDLE>(t->host_handle), 5000) != WAIT_OBJECT_0)
+        if (os::wait_one(t->host_handle, 5000) != os::WaitResult::Signaled)
             NXLOG_E("thread", "kernel_reset: %s is still running after 5 s", t->name.c_str());
     }
-    AcquireSRWLockExclusive(&g_list_lock);
+    os::lock_exclusive(&g_list_lock);
     g_all.clear();
-    ReleaseSRWLockExclusive(&g_list_lock);
+    os::unlock_exclusive(&g_list_lock);
     handles_reset();
     detail::sync_reset();
 }

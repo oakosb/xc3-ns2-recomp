@@ -2,10 +2,6 @@
 // Gauges and the soak sampler (declared in nxrt/gauge.h).
 #include "nxrt/gauge.h"
 
-#include <windows.h>
-#include <psapi.h>
-#include <tlhelp32.h>
-
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -18,6 +14,7 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 
 namespace nxrt {
 namespace {
@@ -34,18 +31,11 @@ Registry& reg() {
 // ---- frame times of the window -------------------------------------------------------------------------------------------
 constexpr size_t kRing = 1 << 16;           // frames kept between two samples (enough for 6,500 fps at a 10 s window)
 std::atomic<uint64_t> g_ring_n{0};
-std::atomic<uint64_t> g_film_end{0};   // QPC ticks of the last film end, 0 before the first: the summaries tag themselves with its age
-std::atomic<uint64_t> g_ring[kRing];        // QueryPerformanceCounter ticks of each presented frame
+std::atomic<uint64_t> g_film_end{0};   // host counter ticks of the last film end, 0 before the first: the summaries tag themselves with its age
+std::atomic<uint64_t> g_ring[kRing];        // host counter ticks (os::qpc_ticks) of each presented frame
 
-uint64_t qpc() {
-    LARGE_INTEGER v;
-    QueryPerformanceCounter(&v);
-    return (uint64_t)v.QuadPart;
-}
-double qpc_freq() {
-    static double f = [] { LARGE_INTEGER v; QueryPerformanceFrequency(&v); return (double)v.QuadPart; }();
-    return f;
-}
+uint64_t qpc() { return static_cast<uint64_t>(os::qpc_ticks()); }
+double qpc_freq() { return static_cast<double>(os::qpc_hz()); }
 
 // ---- hitch log -------------------------------------------------------------------------------------------------------------
 constexpr size_t kMaxSources = 32;
@@ -61,11 +51,11 @@ std::atomic<bool> g_hitch_on{false};
 std::atomic<uint64_t> g_hitch_ticks{0};           // a frame longer than this is a hitch
 std::atomic<uint64_t> g_t0_ticks{0};
 
-// phase timers (HitchPhase): QPC ticks summed over all threads
+// phase timers (HitchPhase): host counter ticks summed over all threads
 std::atomic<uint64_t> g_phase[kHpCount];
 uint64_t g_sum_phase[kHpCount] = {};                 // phase totals at the previous 10 s summary: the per-frame split
 uint64_t g_prev_phase[kHpCount];                  // at the previous frame; the presenting thread only
-std::atomic<uint64_t> g_game_present_last{0};     // QPC of the game's latest present call
+std::atomic<uint64_t> g_game_present_last{0};     // host counter of the game's latest present call
 std::atomic<uint64_t> g_game_gap_max{0};          // longest gap between two game present calls since the last presented frame
 thread_local bool t_render_thread = false;
 thread_local bool t_game_present_thread = false;  // this thread has called hitch_note_game_present
@@ -76,7 +66,7 @@ struct HitchEvent {
     double at_s = 0;                              // seconds since the monitor started
     int64_t val[kMaxSources] = {};
     uint64_t phase[kHpCount] = {};                // ticks of each phase inside the frame
-    uint64_t game_gap = 0;                        // ticks: longest gap between the game's present calls
+    uint64_t game_gap = 0;                        // host counter ticks: longest gap between the game's present calls
 };
 std::mutex g_ev_mu;                               // taken by the presenting thread only for a frame over the limit
 std::vector<HitchEvent> g_pending;
@@ -296,17 +286,7 @@ Sampler& smp() {
     return *s;
 }
 
-uint32_t thread_count() {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-    THREADENTRY32 te;
-    te.dwSize = sizeof te;
-    uint32_t n = 0;
-    const DWORD pid = GetCurrentProcessId();
-    if (Thread32First(snap, &te)) do { if (te.th32OwnerProcessID == pid) n++; } while (Thread32Next(snap, &te));
-    CloseHandle(snap);
-    return n;
-}
+uint32_t thread_count() { return os::process_thread_count(); }
 
 void run(double interval_s, double t0) {
     Sampler& s = smp();
@@ -335,22 +315,19 @@ void run(double interval_s, double t0) {
             p99 = dt[std::min(dt.size() - 1, (size_t)(dt.size() * 0.99))];
             mx = dt.back();
         }
-        PROCESS_MEMORY_COUNTERS_EX pm{};
-        pm.cb = sizeof pm;
-        GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm);
-        DWORD handles = 0;
-        GetProcessHandleCount(GetCurrentProcess(), &handles);
-        FILETIME c, e, k, u;
-        GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
-        const double cpu_ms = (((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime)) / 10000.0;
+        os::ProcessMemory pm{};
+        os::process_memory_info(&pm);
+        const uint32_t handles = os::process_handle_count();
+        int64_t k = 0, u = 0;
+        os::process_cpu_times_100ns(&u, &k);
+        const double cpu_ms = static_cast<double>(k + u) / 10000.0;
         char buf[640];
         snprintf(buf, sizeof buf,
                  "{\"t\":%.1f,\"frame\":%llu,\"win_frames\":%llu,\"ft_p50\":%.3f,\"ft_p99\":%.3f,\"ft_max\":%.2f,\"ws\":%llu,\"private\":%llu,\"peak_ws\":%llu,"
                  "\"pagefile\":%llu,\"handles\":%lu,\"threads\":%u,\"gdi\":%lu,\"user\":%lu,\"cpu_ms\":%.0f",
-                 now - t0, (unsigned long long)diag_frame_count(), (unsigned long long)window_frames, p50, p99, mx, (unsigned long long)pm.WorkingSetSize,
-                 (unsigned long long)pm.PrivateUsage, (unsigned long long)pm.PeakWorkingSetSize, (unsigned long long)pm.PagefileUsage, (unsigned long)handles,
-                 thread_count(), (unsigned long)GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), (unsigned long)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS),
-                 cpu_ms);
+                 now - t0, (unsigned long long)diag_frame_count(), (unsigned long long)window_frames, p50, p99, mx, (unsigned long long)pm.working_set,                 (unsigned long long)pm.private_bytes, (unsigned long long)pm.peak_working_set, (unsigned long long)pm.pagefile_usage, (unsigned long)handles,
+                  thread_count(), 0ul, 0ul,
+                  cpu_ms);
         std::string line = buf;
         for (auto& kv : gauge_read_all()) {
             snprintf(buf, sizeof buf, ",\"%s\":%lld", kv.first.c_str(), (long long)kv.second);

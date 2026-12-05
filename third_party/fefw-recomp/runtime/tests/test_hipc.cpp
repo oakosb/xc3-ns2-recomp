@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_framework.h"
 
-#include <windows.h>
+#include "os_test_util.h"
 
 #include <cstdint>
 #include <cstring>
@@ -159,26 +159,19 @@ Message random_message(std::mt19937& rng) {
 class GuardedPages {
 public:
     GuardedPages() {
-        base_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, 2 * kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        if (!base_) return;
-        DWORD old = 0;
-        if (!VirtualProtect(base_ + kPage, kPage, PAGE_NOACCESS, &old)) {
-            VirtualFree(base_, 0, MEM_RELEASE);
-            base_ = nullptr;
-        }
-    }
-    ~GuardedPages() {
-        if (base_) VirtualFree(base_, 0, MEM_RELEASE);
+        if (!mem_.alloc(2 * kPage)) return;
+        uint32_t old = 0;
+        if (!nxrt::os::vm_protect(mem_.addr() + kPage, kPage, nxrt::os::kPageNoAccess, &old)) mem_.release();
     }
     GuardedPages(const GuardedPages&) = delete;
     GuardedPages& operator=(const GuardedPages&) = delete;
 
-    bool ok() const { return base_ != nullptr; }
+    bool ok() const { return mem_.valid(); }
     // First word address of the guard page.
-    uint32_t* guard_words() const { return reinterpret_cast<uint32_t*>(base_ + kPage); }
+    uint32_t* guard_words() const { return reinterpret_cast<uint32_t*>(mem_.ptr() + kPage); }
 
 private:
-    uint8_t* base_ = nullptr;
+    nxtest::PageAlloc mem_;
 };
 
 void expect_parse_fails(const char* what, const uint32_t* w, std::size_t n) {

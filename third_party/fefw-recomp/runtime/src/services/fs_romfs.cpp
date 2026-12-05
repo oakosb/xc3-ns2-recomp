@@ -2,12 +2,7 @@
 // Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later; the table layout, entry sizes, the name hash and the
 // bucket count rule) and ScarletNX src/nx/hle/filesystem/fs.c (GPL-3.0-or-later; the same rules, with unsigned name bytes).
 // The image is laid out in memory: the header, the four tables and a map of segments. File data is read from the host files on demand.
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include "fs_romfs.h"
-
-#include <windows.h>
 
 #include <algorithm>
 #include <array>
@@ -27,6 +22,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
 #include "nxrt/nup.h"
+#include "nxrt/os.h"
 #include "nxrt/write_watch.h"
 
 namespace nxrt::services::fs {
@@ -41,7 +37,7 @@ constexpr uint64_t kFileFixed = 0x20;       // file entry without its name
 constexpr size_t kMaxName = 255;            // bytes of UTF-8 in one name
 constexpr size_t kMaxPath = 0x300;          // SDK FS_MAX_PATH (0x301 with the terminator); the path counts its leading '/'
 constexpr size_t kOpenFiles = 16;           // host files kept open by the cache
-constexpr size_t kLongPath = 240;           // host paths this long or longer get the \\?\ prefix
+constexpr size_t kLongPath = 240;           // Windows host paths this long or longer get the \\?\ prefix
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 uint64_t pad4(size_t n) { return align_up(n, 4); }
@@ -73,27 +69,23 @@ uint64_t bucket_count(uint64_t n) {
     return c;
 }
 
+// Strict UTF-8 <-> UTF-16/UTF-32 at the host edge (os::wide_to_utf8 / os::utf8_to_wide).
 bool to_utf8(const std::wstring& w, std::string& out) {
     out.clear();
     if (w.empty()) return true;
-    const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return false;
-    out.resize(static_cast<size_t>(n));
-    return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr) == n;
+    return os::wide_to_utf8(w, out);
 }
 
 bool to_wide(const std::string& s, std::wstring& out) {
     out.clear();
     if (s.empty()) return false;
-    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return false;
-    out.resize(static_cast<size_t>(n));
-    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), n) == n;
+    return os::utf8_to_wide(s, out);
 }
 
-// Host paths that may exceed MAX_PATH get the extended-length prefix. The input must already use backslashes.
-std::wstring long_path(std::wstring p) {
-    std::replace(p.begin(), p.end(), L'/', L'\\');
+// A host path in the form the host's file API takes (std::filesystem::path::wstring() gives it with the host's own separators). A
+// Windows path that may exceed MAX_PATH gets the extended-length prefix; a POSIX path has no length limit and is taken as it is.
+std::wstring long_path(const std::wstring& p) {
+    if (p.find(L'\\') == std::wstring::npos) return p;   // not a Windows path: nothing to prefix
     if (p.size() < kLongPath || p.compare(0, 4, L"\\\\?\\") == 0) return p;
     if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
     return L"\\\\?\\" + p;
@@ -118,26 +110,18 @@ struct Node {
 };
 
 bool read_whole_host_file(const std::wstring& path, std::vector<uint8_t>& out) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || sz.QuadPart > (128ll << 20)) {
-        CloseHandle(h);
-        return false;
-    }
-    out.resize(static_cast<size_t>(sz.QuadPart));
+    os::File f;
+    if (!f.open(os::narrow(path), 'r')) return false;
+    const uint64_t size = f.size();
+    if (size == os::File::kInvalid || size > (128ull << 20)) return false;
+    out.resize(static_cast<size_t>(size));
     size_t pos = 0;
     while (pos < out.size()) {
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(out.size() - pos, 1u << 24));
-        DWORD got = 0;
-        if (!ReadFile(h, out.data() + pos, chunk, &got, nullptr) || got == 0) {
-            CloseHandle(h);
-            return false;
-        }
+        const size_t chunk = std::min<size_t>(out.size() - pos, 1u << 24);
+        const size_t got = f.read_at(pos, out.data() + pos, chunk);
+        if (got == 0) return false;
         pos += got;
     }
-    CloseHandle(h);
     return true;
 }
 
@@ -199,7 +183,7 @@ std::map<std::string, std::vector<std::string>> read_mod_layers(const std::files
     std::error_code ec;
     const std::filesystem::path p = mods_dir / ".mod_layers.tsv";
     if (!std::filesystem::is_regular_file(p, ec)) return out;
-    std::ifstream in(long_path(p), std::ios::binary);
+    std::ifstream in(p, std::ios::binary);
     if (!in) return out;
     std::string line;
     while (std::getline(in, line)) {
@@ -507,26 +491,27 @@ std::map<std::string, ArhEntryInfo> decode_arh_path_map(const std::vector<uint8_
 }
 
 bool compute_file_adler32(const std::wstring& path, uint32_t* out_adler, uint8_t first4[4]) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    os::File f;
+    if (!f.open(os::narrow(path), 'r')) return false;
     uint32_t s1 = 1, s2 = 0;
     uint8_t buf[65536];
-    DWORD got = 0;
     bool first = true;
     std::memset(first4, 0, 4);
-    while (ReadFile(h, buf, sizeof buf, &got, nullptr) && got > 0) {
+    uint64_t at = 0;
+    size_t got = 0;
+    while ((got = f.read_at(at, buf, sizeof buf)) > 0) {
+        at += got;
         if (first) {
-            std::memcpy(first4, buf, std::min<DWORD>(got, 4));
+            std::memcpy(first4, buf, std::min<size_t>(got, 4));
             first = false;
         }
-        for (DWORD i = 0; i < got; ++i) {
+        for (size_t i = 0; i < got; ++i) {
             s1 += buf[i];
             if (s1 >= 65521u) s1 -= 65521u;
             s2 += s1;
             if (s2 >= 65521u) s2 -= 65521u;
         }
     }
-    CloseHandle(h);
     *out_adler = (s2 << 16) | s1;
     return true;
 }
@@ -1209,13 +1194,10 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
 
 // One host file kept open. The box closes its handle when the last reader and the cache have let go of it.
 struct HandleBox {
-    HANDLE h = INVALID_HANDLE_VALUE;
+    os::File h;   // os::File closes itself
     HandleBox() = default;
     HandleBox(const HandleBox&) = delete;
     HandleBox& operator=(const HandleBox&) = delete;
-    ~HandleBox() {
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    }
 };
 
 struct OpenSlot {
@@ -1253,11 +1235,8 @@ struct RomfsImage::Impl {
             }
         }
         const FileRec& f = l.files[idx];
-        HANDLE h = CreateFileW(f.host.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return nullptr;
         auto box = std::make_shared<HandleBox>();
-        box->h = h;
+        if (!box->h.open(os::narrow(f.host), 'r')) return nullptr;
         if (cache.size() < kOpenFiles) {
             cache.push_back(OpenSlot{idx, ++tick, box});
         } else {
@@ -1268,19 +1247,15 @@ struct RomfsImage::Impl {
         return box;
     }
 
-    // Positioned reads (OVERLAPPED offset), so concurrent readers of one handle need no seek lock.
+    // Positioned reads, so concurrent readers of one handle need no seek lock.
     bool read_host(uint32_t idx, uint64_t ofs, uint8_t* out, uint64_t n) const {
         std::shared_ptr<HandleBox> box = acquire(idx);
         if (!box) return false;
-        const mem::ww::OsWriteScope ws(out, n);   // ReadFile fails on a page the write tracker made read-only
+        const mem::ww::OsWriteScope ws(out, n);   // the host read fails on a page the write tracker made read-only
         while (n > 0) {
-            const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(n, 1ull << 30));
-            OVERLAPPED ov{};
-            ov.Offset = static_cast<DWORD>(ofs & 0xFFFFFFFFull);
-            ov.OffsetHigh = static_cast<DWORD>(ofs >> 32);
-            DWORD got = 0;
+            const uint64_t chunk = std::min<uint64_t>(n, 1ull << 30);
             // A short read means the file shrank since build(): an error, not zeros.
-            if (!ReadFile(box->h, out, chunk, &got, &ov) || got != chunk) return false;
+            if (box->h.read_at(ofs, out, static_cast<size_t>(chunk)) != chunk) return false;
             out += chunk;
             ofs += chunk;
             n -= chunk;
@@ -1318,17 +1293,17 @@ struct RomfsImage::Impl {
         };
         while (len > 0) {
             if (at < 0x30ull) {
-                const uint64_t n = std::min(len, 0x30ull - at);
+                const uint64_t n = std::min<uint64_t>(len, 0x30ull - at);
                 std::memcpy(dst, sl.xbc1_hdr.data() + at, static_cast<size_t>(n));
                 dst += n; at += n; len -= n;
             } else if (at < blocks_start) {
-                const uint64_t n = std::min(len, blocks_start - at);
+                const uint64_t n = std::min<uint64_t>(len, blocks_start - at);
                 std::memcpy(dst, zhdr + (at - 0x30ull), static_cast<size_t>(n));
                 dst += n; at += n; len -= n;
             } else if (at < trailer_start) {
                 const uint64_t rel = at - blocks_start;
                 constexpr uint64_t kFullBlock = 5ull + 65535ull;
-                const uint64_t bi = std::min(rel / kFullBlock, blocks - 1ull);
+                const uint64_t bi = std::min<uint64_t>(rel / kFullBlock, blocks - 1ull);
                 const uint64_t b_start = bi * kFullBlock;
                 const uint64_t raw_off = bi * 65535ull;
                 const uint16_t blen = static_cast<uint16_t>(std::min<uint64_t>(65535ull, sl.raw_size - raw_off));
@@ -1340,7 +1315,7 @@ struct RomfsImage::Impl {
                 };
                 const uint64_t in_b = rel - b_start;
                 if (in_b < 5ull) {
-                    const uint64_t n = std::min(len, 5ull - in_b);
+                    const uint64_t n = std::min<uint64_t>(len, 5ull - in_b);
                     std::memcpy(dst, bhdr + in_b, static_cast<size_t>(n));
                     dst += n; at += n; len -= n;
                 } else {
@@ -1382,25 +1357,14 @@ struct RomfsImage::Impl {
     static constexpr uint64_t kArdHeader = 0x30;
 
     bool read_rec(const std::wstring& path, uint64_t at, uint8_t* dst, uint64_t len, uint64_t* file_size = nullptr) const {
-        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return false;
+        os::File h;
+        if (!h.open(os::narrow(path), 'r')) return false;
         if (file_size) {
-            LARGE_INTEGER sz{};
-            if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
-                CloseHandle(h);
-                return false;
-            }
-            *file_size = static_cast<uint64_t>(sz.QuadPart);
+            const uint64_t size = h.size();
+            if (size == os::File::kInvalid) return false;
+            *file_size = size;
         }
-        LARGE_INTEGER li;
-        li.QuadPart = static_cast<LONGLONG>(at);
-        bool ok = SetFilePointerEx(h, li, nullptr, FILE_BEGIN) != 0;
-        if (ok) {
-            DWORD got = 0;
-            ok = ReadFile(h, dst, static_cast<DWORD>(len), &got, nullptr) != 0 && got == len;
-        }
-        CloseHandle(h);
-        return ok;
+        return h.read_at(at, dst, static_cast<size_t>(len)) == len;
     }
 
     bool serve_ard(uint64_t off, uint8_t* dst, uint64_t len) const {

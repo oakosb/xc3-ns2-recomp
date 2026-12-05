@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "test_framework.h"
+#include "os_test_util.h"
 
 #include "extras/hdr_capture.h"
 #include "extras/hdr_math.h"
@@ -242,8 +243,7 @@ NXTEST(hdr_cap_stats_line_and_bytes_per_pixel) {
 NXTEST(hdr_cap_write_pfm_round_trip) {
     // 2x2 image, top row first in memory: (1,2,3) (4,5,6) / bottom row (7,8,9) (10,11,12). Scale 0.5.
     const std::vector<float> lin = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-    const char* tmp = std::getenv("TEMP");
-    const std::string path = std::string(tmp ? tmp : ".") + "/nxrt_hdr_capture_test.pfm";
+    const std::string path = nxtest::temp_base() + "/nxrt_hdr_capture_test.pfm";
     CHECK(hdr::write_pfm(path, lin, 2, 2, 0.5f));
 
     std::vector<uint8_t> bytes;

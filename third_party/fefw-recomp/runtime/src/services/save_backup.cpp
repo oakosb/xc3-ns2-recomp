@@ -3,8 +3,6 @@
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
 #include "save_backup.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -14,6 +12,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 
 namespace stdfs = std::filesystem;
 
@@ -61,29 +60,56 @@ bool save_changes(const stdfs::path& committed, const stdfs::path& work, const s
     return false;
 }
 
-std::string stamp_of(const SYSTEMTIME& t) {
+std::string stamp_of(int year, int month, int day, int hour, int minute, int second) {
     char b[32];
-    std::snprintf(b, sizeof b, "%04u-%02u-%02u_%02u-%02u-%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    std::snprintf(b, sizeof b, "%04d-%02d-%02d_%02d-%02d-%02d", year, month, day, hour, minute, second);
     return b;
+}
+
+// The local time of a stamp in 100 ns units since 1601 (UTC), or false.
+bool stamp_calendar(uint64_t utc_100ns, int* cal) {
+    uint64_t local = 0;
+    if (!os::filetime_utc_to_local(utc_100ns, &local)) return false;
+    const int64_t since_unix = static_cast<int64_t>((local - 116444736000000000ull) / 10000000ull);
+    const int64_t days = since_unix / 86400;
+    int64_t secs = since_unix - days * 86400;
+    int64_t y = 0;
+    int m = 0, d = 0;
+    // civil_from_days (Howard Hinnant's algorithm, public domain): the calendar day of a count of days since 1970-01-01.
+    int64_t z = days + 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const int64_t doe = z - era * 146097;
+    const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const int64_t mp = (5 * doy + 2) / 153;
+    d = static_cast<int>(doy - (153 * mp + 2) / 5 + 1);
+    m = static_cast<int>(mp < 10 ? mp + 3 : mp - 9);
+    y = yoe + era * 400 + (m <= 2 ? 1 : 0);
+    cal[0] = static_cast<int>(y);
+    cal[1] = m;
+    cal[2] = d;
+    cal[3] = static_cast<int>(secs / 3600);
+    secs -= cal[3] * 3600;
+    cal[4] = static_cast<int>(secs / 60);
+    cal[5] = static_cast<int>(secs % 60);
+    return true;
 }
 
 // Local time of the newest committed file: when this save was made. Now when that cannot be read.
 std::string save_stamp(const stdfs::path& committed) {
     std::error_code ec;
-    FILETIME newest{};
+    uint64_t newest = 0;
     for (stdfs::recursive_directory_iterator it(committed, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code e2;
         if (!it->is_regular_file(e2)) continue;
-        WIN32_FILE_ATTRIBUTE_DATA a{};
-        if (GetFileAttributesExW(it->path().c_str(), GetFileExInfoStandard, &a) && CompareFileTime(&a.ftLastWriteTime, &newest) > 0)
-            newest = a.ftLastWriteTime;
+        const uint64_t mtime = os::file_mtime_100ns(to_u8(it->path()));
+        if (mtime > newest) newest = mtime;
     }
-    SYSTEMTIME utc{}, local{};
-    if ((newest.dwLowDateTime || newest.dwHighDateTime) && FileTimeToSystemTime(&newest, &utc) &&
-        SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local))
-        return stamp_of(local);
-    GetLocalTime(&local);
-    return stamp_of(local);
+    int cal[6] = {};
+    if (newest && stamp_calendar(newest, cal)) return stamp_of(cal[0], cal[1], cal[2], cal[3], cal[4], cal[5]);
+    int ms = 0;
+    os::local_time(&cal[0], &cal[1], &cal[2], &cal[3], &cal[4], &cal[5], &ms);
+    return stamp_of(cal[0], cal[1], cal[2], cal[3], cal[4], cal[5]);
 }
 
 void write_readme(const stdfs::path& backup_root, const stdfs::path& save_root) {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "os_test_util.h"
 #include "test_framework.h"
 #include "project_root.h"
 
@@ -40,7 +41,7 @@ int main(int argc, char** argv) {
 #endif
     // The runtime opens its shader cache only from [nvn] shader_cache / NXRT_NVN_SHADER_CACHE (no work-folder fallback),
     // so the test process points it at the game's cache unless the environment already sets it.
-    if (!std::getenv("NXRT_NVN_SHADER_CACHE") && !project_root().empty()) _putenv_s("NXRT_NVN_SHADER_CACHE", project_path("work/shader_cache/spirv").c_str());
+    if (!std::getenv("NXRT_NVN_SHADER_CACHE") && !project_root().empty()) nxtest::set_env("NXRT_NVN_SHADER_CACHE", project_path("work/shader_cache/spirv"));
     if (argc >= 2 && !std::strcmp(argv[1], "--list")) {
         std::set<std::string> groups;
         for (auto& c : cases()) groups.insert(c.group);

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "os_test_util.h"
 
 #include <cstdint>
 #include <cstring>
@@ -21,12 +18,11 @@ namespace {
 struct MemArena {
     uint8_t* base = nullptr;
     size_t size = 0;
+    nxtest::PageAlloc mem;
     explicit MemArena(size_t sz) : size(sz) {
-        base = static_cast<uint8_t*>(VirtualAlloc(nullptr, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (mem.alloc(sz)) base = mem.ptr();
     }
-    ~MemArena() {
-        if (base) VirtualFree(base, 0, MEM_RELEASE);
-    }
+    ~MemArena() { mem.release(); }
     uint64_t addr() const { return reinterpret_cast<uint64_t>(base); }
     template <typename T>
     void write(size_t off, T v) {

@@ -7,6 +7,8 @@
 //      luminance values and colour space through IDXGIOutput6::GetDesc1.
 // hdr_enabled needs both the CCD advanced-colour flags and the HDR10 colour space: DXGI cannot tell HDR from auto-colour SDR by itself,
 // and the CCD flags alone also cover the SDR wide-colour case.
+// Windows only (GDI, CCD, DXGI): on the other hosts the query answers "not known" (the #else section at the end of the file).
+#if defined(_WIN32)
 #include <windows.h>
 #include <wingdi.h>
 #include <dxgi1_6.h>
@@ -202,3 +204,16 @@ bool query_display_hdr(void* hwnd, DisplayHdrInfo* out) {
 }
 
 }  // namespace nxrt::extras
+#else
+#include "extras/win_display.h"
+
+namespace nxrt::extras {
+
+// No display HDR query on this host: the answer is "not known" (a zeroed record, so no stale value is read).
+bool query_display_hdr(void*, DisplayHdrInfo* out) {
+    if (out) *out = {};
+    return false;
+}
+
+}  // namespace nxrt::extras
+#endif  // defined(_WIN32)

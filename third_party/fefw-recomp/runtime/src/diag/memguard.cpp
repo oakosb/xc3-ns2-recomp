@@ -7,9 +7,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
-
-#include <windows.h>
-#include <psapi.h>
+#include "nxrt/os.h"
 
 #include <atomic>
 #include <chrono>
@@ -62,10 +60,9 @@ void raise_peak(uint64_t f) {
 // The memory-limit report: same file as the crash report. The core of it (reason, footprint, frame times) is written first; the gauges follow
 // once read, on a helper thread because a gauge callback takes the lock of the thing it counts and that lock may be held by a stuck thread.
 void write_limit_report(uint64_t footprint, uint64_t limit) {
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    pmc.cb = sizeof pmc;
-    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc);
-    const uint64_t priv = static_cast<uint64_t>(pmc.PrivateUsage);
+    os::ProcessMemory pm{};
+    os::process_memory_info(&pm);
+    const uint64_t priv = pm.private_bytes;
     char b[512];
     std::string text;
     std::snprintf(b, sizeof b, "MEMORY LIMIT EXCEEDED (reason: memory limit)\n  footprint %.2f GB is over the %.1f GB limit ([memory] limit_gb)\n",
@@ -73,7 +70,7 @@ void write_limit_report(uint64_t footprint, uint64_t limit) {
     text += b;
     std::snprintf(b, sizeof b, "  private commit %.2f GB (the footprint is that minus %.2f GB of video memory), working set %.2f GB, peak working set %.2f GB, peak footprint %.2f GB\n",
                   static_cast<double>(priv) / kBytesPerGb, static_cast<double>(priv > footprint ? priv - footprint : 0) / kBytesPerGb,
-                  static_cast<double>(pmc.WorkingSetSize) / kBytesPerGb, static_cast<double>(pmc.PeakWorkingSetSize) / kBytesPerGb,
+                  static_cast<double>(pm.working_set) / kBytesPerGb, static_cast<double>(pm.peak_working_set) / kBytesPerGb,
                   static_cast<double>(g_peak.load()) / kBytesPerGb);
     text += b;
     std::snprintf(b, sizeof b, "  presented frames: %llu\n", static_cast<unsigned long long>(diag_frame_count()));
@@ -166,7 +163,7 @@ void guard_loop(Settings s) {
                 NXLOG_E("memory", "%.2f GB is over the %.1f GB limit ([memory] limit_gb): stopping", gb, limit_gb);
                 write_limit_report(f, s.limit);
                 std::fflush(nullptr);
-                TerminateProcess(GetCurrentProcess(), 3);
+                os::terminate_process(3);
             }
         }
 
@@ -177,11 +174,9 @@ void guard_loop(Settings s) {
 }  // namespace
 
 uint64_t memguard_footprint() {
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    pmc.cb = sizeof pmc;
-    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc))
-        return 0;
-    return static_cast<uint64_t>(pmc.PrivateUsage);
+    os::ProcessMemory pm{};
+    if (!os::process_memory_info(&pm)) return 0;
+    return pm.private_bytes;
 }
 
 void memguard_set_discount(uint64_t (*gpu_bytes)()) { g_discount.store(gpu_bytes); }

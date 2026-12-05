@@ -28,7 +28,7 @@
 // Fences of a decoder complete in sequence order, so "done" is sequence <= the decoder's last completed sequence; any handle that is not
 // one of ours counts as reached (nxrt has no GPU syncpoints: NVN runs on the host).
 #include "nxrt/diag.h"
-#include <windows.h>
+#include "nxrt/os.h"
 #include <fstream>
 
 #include <algorithm>
@@ -43,6 +43,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1381,7 +1382,7 @@ void worker_loop(Decoder& d) {
     // 2-8 s for the first ~20 s). Keeping the decoders off its way is right for the steady state - but not for the FIRST
     // picture: below normal during loading, the frame arrived 1089 ms after the acquire, the player counted it as late and
     // jumped the film forward (measured 2026-11-21). So: normal priority until a picture exists, below normal after.
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    os::set_thread_priority(0);   // THREAD_PRIORITY_NORMAL
     if (g_hwdec) ffdec_prewarm();
     bool lowered = false;
     std::unique_lock<std::mutex> lk(d.mu);
@@ -1416,7 +1417,7 @@ void worker_loop(Decoder& d) {
         lk.lock();
         if (!lowered && !d.ready.empty()) {
             lowered = true;   // the first picture exists: from here on the worker stays out of the player's way
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            os::set_thread_priority(-1);   // THREAD_PRIORITY_BELOW_NORMAL
         }
         // Pictures go into the buffers waiting in "pend" at once: the client polls those sync handles, so a picture that
         // only moved on the next guest call would look like a stalled film.

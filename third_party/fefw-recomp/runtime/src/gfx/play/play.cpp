@@ -13,7 +13,6 @@
 #include "nxrt/lowlat.h"
 #include "nxrt/play.h"
 
-#include <windows.h>
 
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_keycode.h>
@@ -48,6 +47,7 @@
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn_backend.h"
+#include "nxrt/os.h"
 #include "nxrt/overlay.h"
 #include "nxrt/platform.h"
 #include "nxrt/runtime.h"
@@ -70,7 +70,7 @@ namespace {
 // Keep-alive pump: the window's events are normally pumped at the frame boundary. While the game boots or loads it can go ten seconds and
 // more without one, and Windows then calls the window "Not Responding". busy_pump runs before every SVC (svc_set_busy_hook); on the
 // thread that owns the window it pumps the events when the last pump is 100 ms old. Elsewhere it costs a thread-id compare.
-std::atomic<DWORD> g_pump_tid{0};
+std::atomic<uint32_t> g_pump_tid{0};
 // Set by an external input source that drives the pointer itself (xc2_boot's LiveInput, which turns the counts into
 // right-stick camera movement). While on, play mode neither captures nor releases the mouse and its aim path leaves
 // the deltas alone - otherwise the two would toggle the capture against each other every frame.
@@ -78,7 +78,7 @@ std::atomic<bool> g_external_mouse{false};
 std::atomic<uint64_t> g_last_pump_ms{0};
 void keyboard_service();
 void busy_pump() {
-    if (GetCurrentThreadId() != g_pump_tid.load(std::memory_order_relaxed)) return;
+    if (os::current_thread_id() != g_pump_tid.load(std::memory_order_relaxed)) return;
     keyboard_service();
     const uint64_t t = SDL_GetTicks();
     if (t - g_last_pump_ms.load(std::memory_order_relaxed) < 100) return;
@@ -589,12 +589,12 @@ bool key_sink(const char* name, bool down) {
 bool screenshot_provider(const char* path, void*) {
     G& st = g();
     if (!st.renderer || !path) return false;
-    DeleteFileA(path);
+    os::file_delete(path);
     if (std::strstr(path, "nvntrace_")) nvn::backend_trace_next_frame();   // `@shot nvntrace_<name>`: also trace the frame that is captured
     // The caller is the game's thread at a frame boundary, and the capture happens at the render thread's next end of frame, which
     // needs the game's next frame: waiting here for the file held every shot for the 5 s timeout. Wait only for an earlier request to
     // be taken (one capture path at a time), then return; the file is written on a worker and the test runner waits for it at exit.
-    for (int i = 0; i < 200 && st.renderer->capture_pending(); ++i) Sleep(5);
+    for (int i = 0; i < 200 && st.renderer->capture_pending(); ++i) os::sleep_ms(5);
     st.renderer->request_screenshot(path);
     return true;
 }
@@ -621,8 +621,8 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
     nvn::backend_flush_caches();                    // the pipeline cache; this path does not shut the back end down
     nxrt::log_flush();
     if (tt::enabled() && !tt::finished()) tt::end_run(code, verdict, message);     // writes result.json, then terminates
-    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
-    for (;;) Sleep(1000);
+    os::terminate_process(static_cast<uint32_t>(code));
+    for (;;) os::sleep_ms(1000);
 }
 
 namespace {
@@ -1262,6 +1262,9 @@ void keyboard_service() {
             st.rumble_hi = hi;
             st.last_rumble_ns = now;
         }
+    } else {
+        // Games without a frame-update hook pump input here, including the host pads.
+        poll_pads(now);
     }
 }
 
@@ -1481,7 +1484,7 @@ bool load() {
     st.loaded = true;
     st.path = config_get_str("play", "controls", "controls.ini");
     std::string err;
-    const bool existed = GetFileAttributesA(st.path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const bool existed = os::file_exists(st.path);
     st.load_ok = load_settings(st.path, &st.settings, &err);
     if (!existed) {
         std::string e2;
@@ -1495,7 +1498,7 @@ bool load() {
     // write the upgraded one. CopyFileA with bFailIfExists = TRUE leaves an existing .bak alone.
     if (existed && st.load_ok && st.settings.migrated) {
         const std::string bak = st.path + ".bak";
-        if (CopyFileA(st.path.c_str(), bak.c_str(), TRUE)) NXLOG_I(kTag, "kept the previous %s as %s", st.path.c_str(), bak.c_str());
+        if (os::file_copy(st.path, bak, true)) NXLOG_I(kTag, "kept the previous %s as %s", st.path.c_str(), bak.c_str());
         std::string e3;
         if (save_settings(st.path, st.settings, &e3))
             NXLOG_I(kTag, "controls.ini updated to defaults revision %d (added: %s)", st.settings.defaults_rev,
@@ -1569,7 +1572,7 @@ bool start(const StartOptions& opt) {
     apply_frame_cap(st.settings);                      // the display's refresh rate is known now (vsync cap)
     kernel::sched_set_process_priority(st.window);     // a person is playing: keep the frame out of the background load
     st.pump_thread = std::this_thread::get_id();
-    g_pump_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    g_pump_tid.store(os::current_thread_id(), std::memory_order_relaxed);
     st.engine = std::make_unique<Engine>(st.settings);
     st.engine->set_context(Ctx::Menu, now_ns());
     st.source_owner = std::make_unique<PlaySource>(st.engine.get());
@@ -1584,7 +1587,7 @@ bool start(const StartOptions& opt) {
         if (!st.selftest.parse(script, &err)) {
             NXLOG_E(kTag, "[play] selftest: %s", err.c_str());
             nxrt::log_flush();
-            TerminateProcess(GetCurrentProcess(), 2);
+            os::terminate_process(2);
         }
         NXLOG_I(kTag, "selftest script: %s", script.c_str());
     }
@@ -1625,7 +1628,7 @@ bool start(const StartOptions& opt) {
     // the window keeps answering while the game boots or loads (no frame boundary for seconds), and the on-screen keyboard works while the
     // game waits for it (keyboard_service; also headless with swkbd_prompt = force, which has an overlay and no window)
     if (st.window || st.overlay) svc_set_busy_hook(&busy_pump);
-    kernel::set_blocked_hook(GetCurrentThreadId(), &keyboard_service);
+    kernel::set_blocked_hook(os::current_thread_id(), &keyboard_service);
     if (st.window && st.settings.display.monitor > 0) platform::move_to_display(st.settings.display.monitor);
     if (st.window && st.settings.display.window_mode != "windowed") set_window_mode(st.settings.display.window_mode);
 

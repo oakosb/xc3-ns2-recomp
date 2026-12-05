@@ -14,8 +14,6 @@
 #include <mutex>
 #include <vector>
 
-#include <windows.h>
-
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"

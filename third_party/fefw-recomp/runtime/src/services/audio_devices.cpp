@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Lists the active render endpoints (IMMDeviceEnumerator) for [audio] device and for the start-up log of the XAudio2 sink.
+// The Windows backend; audio_devices_sdl.cpp lists the devices through SDL3 on the other hosts.
+#if defined(_WIN32)
 #include <windows.h>
 #include <objbase.h>
 #include <mmdeviceapi.h>
@@ -87,3 +89,4 @@ std::vector<OutputDevice> list_output_devices() {
 }
 
 }  // namespace nxrt::audio
+#endif  // defined(_WIN32)

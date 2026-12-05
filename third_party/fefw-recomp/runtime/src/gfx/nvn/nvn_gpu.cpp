@@ -4,10 +4,6 @@
 // Design follows smo-recomp (record on game threads, replay on one render thread) and SuperMarioWonderRecomp docs/nvn (a submit
 // is replayed under one lock and never overlaps the next); the code is new.
 #include "nxrt/nvn_backend.h"
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
@@ -30,6 +26,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 #include "nxrt/lowlat.h"
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
@@ -235,20 +232,22 @@ std::atomic<int> g_render_throw_reports{0};
 
 // A C++ exception thrown on the render thread is caught by render_loop, which aborts that job; the first few are logged with
 // the throwing stack (the catch alone cannot say where it came from).
-LONG WINAPI render_throw_report(EXCEPTION_POINTERS* ep) {
-    if (t_render_thread && ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == 0xE06D7363u &&
-        g_render_throw_reports.fetch_add(1) < 3) {
-        MEMORYSTATUSEX ms = {sizeof(ms)};
-        GlobalMemoryStatusEx(&ms);
-        NXLOG_E(kTag, "render thread C++ exception (system commit free %.1f GB of %.1f GB): %s", ms.ullAvailPageFile / 1073741824.0,
-                ms.ullTotalPageFile / 1073741824.0, nxrt::crash_build_report(ep).c_str());
+// The exception code of a C++ throw on Windows (the MSVC and the mingw runtimes); the only host where a throw passes through the
+// fault handlers at all, so elsewhere this handler is simply never asked.
+constexpr uint32_t kCppExceptionCode = 0xE06D7363u;
+os::FaultResult render_throw_report(const os::FaultInfo& fault) {
+    if (t_render_thread && fault.code == kCppExceptionCode && g_render_throw_reports.fetch_add(1) < 3) {
+        os::MemoryStatus ms;
+        os::system_memory_status(&ms);
+        NXLOG_E(kTag, "render thread C++ exception (system commit free %.1f GB of %.1f GB): %s", ms.avail_page_file / 1073741824.0,
+                ms.total_page_file / 1073741824.0, nxrt::crash_build_report(fault).c_str());
     }
-    return EXCEPTION_CONTINUE_SEARCH;
+    return os::FaultResult::ContinueSearch;
 }
 
 void render_loop() {
     t_render_thread = true;
-    static void* veh = AddVectoredExceptionHandler(0, render_throw_report);
+    static void* veh = os::fault_handler_add(render_throw_report, false);
     (void)veh;
     g->tid = std::this_thread::get_id();
     log_set_thread_name("nvn-render");
@@ -1459,8 +1458,8 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     {   // [nvn] submit_batch: auto = frame under Wine (each kernel submission walks the imported pools again, flush_batch), 1 elsewhere.
         // frame: one kernel submission per frame, the present's; N: flush every N submissions and whenever the render thread idles.
         std::string b = nxrt::config_get_str("nvn", "submit_batch", "auto");
-        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
-        const bool wine = nt && GetProcAddress(nt, "wine_get_version");
+        void* nt = os::library_load("ntdll.dll");
+        const bool wine = nt && os::library_symbol(nt, "wine_get_version");
         const std::string how = b == "auto" ? (wine ? "auto, Wine" : "auto, not Wine") : b;
         if (b == "auto") b = wine ? "frame" : "1";
         gp->frame_batch = b == "frame";

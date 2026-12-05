@@ -1,0 +1,27 @@
+# Prepend "Timestamp is <hex>" to an lld map so src/diag/symbols.cpp map_matches_module() accepts it.
+# Reads the TimeDateStamp out of the linked PE image (the map itself does not carry it).
+if(NOT DEFINED NXRT_MAP OR NOT EXISTS "${NXRT_MAP}")
+    message(FATAL_ERROR "mingw_stamp_map: no map at '${NXRT_MAP}'")
+endif()
+if(NOT DEFINED NXRT_EXE OR NOT EXISTS "${NXRT_EXE}")
+    message(STATUS "mingw_stamp_map: NXRT_EXE not given or missing, leaving ${NXRT_MAP} alone")
+    return()
+endif()
+set(_exe "${NXRT_EXE}")
+if(NOT EXISTS "${_exe}")
+    message(STATUS "mingw_stamp_map: ${_exe} not found, leaving ${NXRT_MAP} alone")
+    return()
+endif()
+file(READ "${_exe}" _pe HEX)
+# IMAGE_DOS_HEADER.e_lfanew is at offset 0x3C (little-endian DWORD).
+string(SUBSTRING "${_pe}" 120 8 _lfanew_hex)
+string(REGEX REPLACE "(..)(..)(..)(..)" "\\4\\3\\2\\1" _lfanew_hex "${_lfanew_hex}")
+math(EXPR _lfanew "0x${_lfanew_hex}")
+# IMAGE_NT_HEADERS: Signature(4) + IMAGE_FILE_HEADER.TimeDateStamp at +8 (4 bytes).
+math(EXPR _ts_off "(${_lfanew} + 8) * 2")
+string(SUBSTRING "${_pe}" ${_ts_off} 8 _ts_hex)
+string(REGEX REPLACE "(..)(..)(..)(..)" "\\4\\3\\2\\1" _ts_hex "${_ts_hex}")
+string(TOLOWER "${_ts_hex}" _ts_hex)
+message(STATUS "mingw_stamp_map: ${NXRT_MAP} timestamp ${_ts_hex}")
+file(READ "${NXRT_MAP}" _map)
+file(WRITE "${NXRT_MAP}" "Timestamp is ${_ts_hex}\n${_map}")

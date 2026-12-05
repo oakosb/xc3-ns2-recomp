@@ -17,6 +17,10 @@
 //     +0x18 ReadAt(handle, offset, buf, n) -> bytes, +0x20 Close(handle), +0x28 GetSize(handle, int64*)
 // Results: 0 ok, 0x2000 end of data (GetTrackIndexForAvailableData / GetSampleTime / Read), 0x1011 no input buffer, 0x100e no output
 // buffer, 0x100b bad argument, 0x1000 failure.
+// Media Foundation is a Windows API: on the other hosts this file answers the three functions of include/nxrt/movie.h with
+// "no movie:: here" (install_movie_hle answers false, as it does without Media Foundation) and the rest of the runtime decodes
+// films through nn::movie / nn::codec on the host (src/media/video_codec.cpp, src/media/movie_vdec.cpp).
+#if defined(_WIN32)
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -26,6 +30,11 @@
 #include <mfreadwrite.h>
 #include <shlwapi.h>
 #include <wrl/client.h>
+// mingw-w64 declares MFCreateMFByteStreamOnStream in neither mfapi.h nor mfidl.h, but mfplat.dll exports it and llvm-mingw's
+// libmfplat.a has it. Declare it here; the definition comes from the import library (-lmfplat).
+#if defined(__MINGW32__) && !defined(MFCreateMFByteStreamOnStream)
+extern "C" HRESULT WINAPI MFCreateMFByteStreamOnStream(IStream* pStream, IMFByteStream** ppByteStream);
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1536,3 +1545,28 @@ MovieStats movie_stats() {
 }
 
 }  // namespace nxrt::media
+#else
+#include "nxrt/log.h"
+#include "nxrt/movie.h"
+
+namespace nxrt::media {
+
+// The names of the imports this build cannot answer: none (an empty list, and a null count pointer stays a null count pointer).
+const char* const* movie_import_names(size_t* count) {
+    if (count) *count = 0;
+    return nullptr;
+}
+
+bool install_movie_hle() {
+    static bool told = false;
+    if (!told) {
+        told = true;
+        NXLOG_I("movie", "movie:: is not handled on the host here (Media Foundation is a Windows API): the lifted library runs on its own");
+    }
+    return false;
+}
+
+MovieStats movie_stats() { return {}; }
+
+}  // namespace nxrt::media
+#endif  // defined(_WIN32)

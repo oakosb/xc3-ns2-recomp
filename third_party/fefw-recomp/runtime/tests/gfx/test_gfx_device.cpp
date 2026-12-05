@@ -8,6 +8,7 @@
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
 #include "test_framework.h"
+#include "os_test_util.h"
 NXTEST_GROUP(gfx_device)
 
 using namespace nxrt::gfx;
@@ -33,8 +34,8 @@ bool has_type(const Device& d, int type) {
 
 struct EnvOverride {
     std::string name;
-    EnvOverride(const char* n, const char* v) : name(n) { _putenv_s(n, v); }
-    ~EnvOverride() { _putenv_s(name.c_str(), ""); }
+    EnvOverride(const char* n, const char* v) : name(n) { nxtest::set_env(n, v); }
+    ~EnvOverride() { nxtest::set_env(name, ""); }
 };
 
 }  // namespace

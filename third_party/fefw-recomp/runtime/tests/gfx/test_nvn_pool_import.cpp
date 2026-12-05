@@ -7,14 +7,7 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <cstdlib>
-#endif
+#include "nxrt/os.h"
 
 #include "nvn_core.h"
 #include "nvn_enums.h"
@@ -78,25 +71,28 @@ void teardown(Rig& r) {
     r.dev.reset();
 }
 
-void* alloc_page_aligned(size_t bytes) {
-#ifdef _WIN32
-    return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-#else
-    void* p = nullptr;
-    if (posix_memalign(&p, 4096, bytes) != 0) return nullptr;
-    std::memset(p, 0, bytes);
-    return p;
-#endif
-}
-
-void free_page_aligned(void* p) {
-    if (!p) return;
-#ifdef _WIN32
-    VirtualFree(p, 0, MEM_RELEASE);
-#else
-    std::free(p);
-#endif
-}
+// Page-aligned host memory that the GPU imports (VK_EXT_external_memory_host): private pages, reserved and committed.
+struct PageBlock {
+    nxrt::os::Section section;
+    uint64_t addr = 0;
+    bool alloc(size_t bytes) {
+        const size_t n = (bytes + 0xfff) & ~size_t(0xfff);
+        if (!nxrt::os::section_create(&section, n)) return false;
+        addr = nxrt::os::section_view(&section, 0, n, 0, nxrt::os::kPageReadWrite, true);
+        if (!addr) {
+            nxrt::os::section_close(&section);
+            return false;
+        }
+        std::memset(reinterpret_cast<void*>(addr), 0, n);
+        return true;
+    }
+    void release() {
+        if (addr) nxrt::os::section_unmap(addr);
+        nxrt::os::section_close(&section);
+        addr = 0;
+    }
+    void* ptr() const { return reinterpret_cast<void*>(addr); }
+};
 
 }  // namespace
 
@@ -203,14 +199,15 @@ NXTEST(same_host_va_pool_reimport_succeeds_without_dummy_fallback) {
     }
 
     constexpr size_t kBytes = 64 * 1024;
-    void* mem = alloc_page_aligned(kBytes);
-    CHECK(mem != nullptr);
-    if (!mem) {
+    PageBlock block;
+    CHECK(block.alloc(kBytes));
+    if (!block.ptr()) {
         teardown(r);
         return;
     }
+    void* mem = block.ptr();
 
-    const uint64_t addr = reinterpret_cast<uint64_t>(mem);
+    const uint64_t addr = block.addr;
     for (int iter = 0; iter < 3; ++iter) {
         Ref<MemoryPool> p(new MemoryPool());
         p->base = static_cast<uint8_t*>(mem);
@@ -239,5 +236,5 @@ NXTEST(same_host_va_pool_reimport_succeeds_without_dummy_fallback) {
     }
 
     teardown(r);
-    free_page_aligned(mem);
+    block.release();
 }

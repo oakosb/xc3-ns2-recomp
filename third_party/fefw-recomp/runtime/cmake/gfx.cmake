@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Graphics shell (S4b): SDL3 platform + input queue, Vulkan 1.3 device layer, NVN front end, ImGui overlay.
 # Built as the static library nxrt_gfx (links nxrt) and the test executable nxrt_gfx_tests (CTest groups gfx_*).
-include(${CMAKE_CURRENT_LIST_DIR}/gfx_deps.cmake)
+# The third-party pins (gfx_deps.cmake: SDL3, Vulkan headers, volk, VMA, imgui, zstd and their targets) are included by the top-level
+# CMakeLists.txt before this file: the core runtime itself needs SDL3, with or without the graphics shell.
 
 # The offline tiling library of the tools repository is compiled in as source (tools/tiling, tegra_tiling.h): found at
 # ../tools or, from a worktree under runtime-wt/<name>, at ../../tools.
@@ -20,7 +21,15 @@ target_include_directories(nxrt_tiling PUBLIC "${NXRT_TOOLS_DIR}/tiling/include"
 # and the decoder DLLs that astc2bc7 loads at run time (copied next to every executable that links nxrt_gfx). Without that build it is
 # compiled here from source: bc7e translated to C++ and the astcenc decoder linked in (tools/textures/cmake/a2b_cpp.cmake; no ISPC, no DLLs).
 # NXRT_ASTC2BC7=OFF builds without it (src/gfx/nvn/nvn_a2b_off.cpp): for a machine without tools/textures/third_party; ASTC textures then fail.
-option(NXRT_ASTC2BC7 "Link the ASTC -> BC7 transcoder of tools/textures (OFF: ASTC textures are not prepared)" ON)
+# KNOWN LIMITATION: the from-source build needs tools/textures/third_party/astc-encoder, which only tools/textures/scripts/fetch_third_party.ps1
+# (Windows, PowerShell) fetches. On a tree without that folder the default is OFF (mingw and Linux cross builds); set -DNXRT_ASTC2BC7=ON only
+# when the folder is there.
+if(NOT MSVC)
+    set(_nxrt_a2b_default OFF)
+else()
+    set(_nxrt_a2b_default ON)
+endif()
+option(NXRT_ASTC2BC7 "Link the ASTC -> BC7 transcoder of tools/textures (OFF: ASTC textures are not prepared)" ${_nxrt_a2b_default})
 set(NXRT_A2B_DIR "${NXRT_TOOLS_DIR}/textures/build/release" CACHE PATH "Build folder of tools/textures (astc2bc7.lib, bc7e_ispc.lib, astcdec-*.dll)")
 set(NXRT_A2B_DLLS "")
 if(NXRT_ASTC2BC7)
@@ -62,6 +71,11 @@ if(GIT_FOUND)
     endif()
 endif()
 target_include_directories(nxrt_gfx PUBLIC include src/gfx/nvn/third_party PRIVATE src/gfx src/gfx/nvn)
+if(MINGW)
+    # <Softpub.h> casing: third_party/nvidia_streamline/include/sl_security.h includes it with the Windows spelling on a case-sensitive
+    # file system (cmake/mingw_compat.cmake).
+    target_include_directories(nxrt_gfx SYSTEM PRIVATE "${NXRT_MINGW_SHIM_DIR}")
+endif()
 target_link_libraries(nxrt_gfx PUBLIC nxrt nxrt_volk nxrt_vma nxrt_imgui nxrt_tiling nxrt_astc2bc7 nxrt_zstd SDL3::SDL3-static)
 # The core calls into the graphics shell (src/core/switch2.cpp: the HDR layer luminance; src/testtools: the screenshot wait), so whatever
 # links nxrt (nxrt_tests, the liftrun_* tests) links nxrt_gfx too, as the game exe does. Static libraries may depend on each other.
@@ -70,7 +84,7 @@ target_compile_definitions(nxrt_gfx PUBLIC VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYN
 
 add_executable(nxrt_gfx_demo apps/gfx_demo.cpp)
 target_link_libraries(nxrt_gfx_demo PRIVATE nxrt_gfx)
-target_link_options(nxrt_gfx_demo PRIVATE /MAP /DEBUG /STACK:8388608)
+nxrt_link_options(nxrt_gfx_demo)   # defined in CMakeLists.txt: /MAP ... or the mingw / Linux equivalents
 foreach(dll ${NXRT_A2B_DLLS})
     add_custom_command(TARGET nxrt_gfx_demo POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:nxrt_gfx_demo>")
 endforeach()
@@ -97,13 +111,22 @@ if(NXRT_BUILD_TESTS)
         target_include_directories(nxrt_gfx_tests PRIVATE "${NXRT_BC7_REF_DIR}")
         target_compile_definitions(nxrt_gfx_tests PRIVATE NXRT_HAVE_BC7_REF=1)
     endif()
-    target_link_options(nxrt_gfx_tests PRIVATE /MAP /STACK:8388608 /DEBUG)
+    nxrt_link_options(nxrt_gfx_tests)   # 8 MiB stack: these tests do not host guest threads
     foreach(dll ${NXRT_A2B_DLLS})
         add_custom_command(TARGET nxrt_gfx_tests POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:nxrt_gfx_tests>")
     endforeach()
 
     set(NXRT_GFX_GROUPS "")
     foreach(src ${NXRT_GFX_TEST_SOURCES})
+        if(NOT WIN32)
+            # A test source that is one whole-file `#if defined(_WIN32)` (tests/gfx/test_win_display.cpp: the Windows display modes) has
+            # no cases on another host, and `nxrt_gfx_tests <group>` would answer "no test matches" (exit 2): its group is not registered.
+            file(STRINGS "${src}" _nxrt_code REGEX "^[ \t]*[#a-zA-Z]")
+            list(GET _nxrt_code 0 _nxrt_first)
+            if(_nxrt_first MATCHES "^[ \t]*#[ \t]*if[ \t]+defined\\(_WIN32\\)")
+                continue()
+            endif()
+        endif()
         file(STRINGS "${src}" lines REGEX "^NXTEST_GROUP[(]")
         foreach(l ${lines})
             string(REGEX REPLACE "^NXTEST_GROUP[(]([a-z0-9_]+)[)].*$" "\\1" g "${l}")
@@ -127,5 +150,9 @@ if(NXRT_BUILD_TESTS)
     message(STATUS "nxrt gfx test groups: ${NXRT_GFX_GROUPS}")
 endif()
 
-# The launcher (apps/launcher).
-include(${CMAKE_CURRENT_LIST_DIR}/launcher.cmake)
+# The launcher (apps/launcher): the Win32 GUI launcher. Linux uses the Tauri launcher at the repository root instead, so this is a
+# Windows build only (option NXRT_BUILD_LAUNCHER, default ${WIN32}).
+option(NXRT_BUILD_LAUNCHER "Build the Win32 launcher (apps/launcher)" ${WIN32})
+if(NXRT_BUILD_LAUNCHER)
+    include(${CMAKE_CURRENT_LIST_DIR}/launcher.cmake)
+endif()

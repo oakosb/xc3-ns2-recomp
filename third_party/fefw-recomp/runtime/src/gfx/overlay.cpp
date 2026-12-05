@@ -5,9 +5,21 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
-#include <windows.h>
-#include <psapi.h>
-#include <intrin.h>
+// The vendor telemetry libraries of the performance HUD (ADL on AMD, NVML on NVIDIA) are loaded by name through the platform
+// layer. Their entry points use the host's C calling convention: on Windows it is spelled out in the function pointer types
+// (the libraries are built for it; __cdecl is a keyword only on Windows), everywhere else the C convention is the compiler's own.
+#if defined(_WIN32)
+#define NXRT_CDECL __cdecl
+#else
+#define NXRT_CDECL
+#endif
+// A function pointer type with the host's C convention: NxrtCdeclFn(int, (void*)) is int (__cdecl*)(void*) on Windows.
+#define NxrtCdeclFn(ret, args) ret (*NXRT_CDECL) args
+#if defined(_MSC_VER) || defined(__clang__) && defined(_WIN32)
+#include <intrin.h>   // __cpuid
+#else
+#include <cpuid.h>    // __get_cpuid
+#endif
 
 #include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_keyboard.h>
@@ -35,6 +47,7 @@
 #include "nxrt/gauge.h"
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 #include "nxrt/nvn.h"
 #include "nxrt/nvn_backend.h"
 #include "nxrt/platform.h"
@@ -426,11 +439,11 @@ struct Overlay::Impl {
         int graph_count = 0;
         // Hardware telemetry (sampled at <= 2 Hz)
         double hw_last_s = -1e9;
-        uint64_t prev_sys_idle = 0, prev_sys_kernel = 0, prev_sys_user = 0;
-        uint64_t prev_proc_kernel = 0, prev_proc_user = 0;
+        uint64_t prev_sys_idle = 0, prev_sys_kernel = 0, prev_sys_user = 0;   // the machine's CPU times at the last sample (100 ns units)
+        uint64_t prev_proc_kernel = 0, prev_proc_user = 0;                    // this process's
         bool have_cpu_prev = false;
-        int cpu_total_pct = -1;
-        int cpu_game_pct = -1;
+        int cpu_total_pct = -1;                              // every processor's busy share of the machine's CPU time since the last sample
+        int cpu_game_pct = -1;                               // this process's share of the machine's CPU time
         double ram_used_gb = 0.0, ram_total_gb = 0.0, ram_game_gb = 0.0;
         double vram_used_gb = 0.0, vram_total_gb = 0.0;
         int gpu_util_pct = -1;
@@ -439,20 +452,22 @@ struct Overlay::Impl {
         int gpu_clock_mhz = -1;
         // Dynamic vendor telemetry handles (loaded lazily on first detailed HUD sample)
         bool vendor_init = false;
-        HMODULE adl_dll = nullptr;
+        // The vendor libraries' functions use the C calling convention of the host (on Windows the library's own, hence the
+        // explicit convention in the typedefs there; __cdecl is the only C convention everywhere else).
+        void* adl_dll = nullptr;
         void* adl_ctx = nullptr;
         int adl_adapter = -1;
-        using AdlDestroyFn = int(__cdecl*)(void*);
-        using AdlPmLogFn = int(__cdecl*)(void*, int, void*);
+        using AdlDestroyFn = NxrtCdeclFn(int, (void*));
+        using AdlPmLogFn = NxrtCdeclFn(int, (void*, int, void*));
         AdlDestroyFn adl_destroy = nullptr;
         AdlPmLogFn adl_pmlog = nullptr;
-        HMODULE nvml_dll = nullptr;
+        void* nvml_dll = nullptr;
         void* nvml_dev = nullptr;
-        using NvmlShutdownFn = int(__cdecl*)();
-        using NvmlUtilFn = int(__cdecl*)(void*, void*);
-        using NvmlTempFn = int(__cdecl*)(void*, unsigned int, unsigned int*);
-        using NvmlPowerFn = int(__cdecl*)(void*, unsigned int*);
-        using NvmlClockFn = int(__cdecl*)(void*, unsigned int, unsigned int*);
+        using NvmlShutdownFn = NxrtCdeclFn(int, ());
+        using NvmlUtilFn = NxrtCdeclFn(int, (void*, void*));
+        using NvmlTempFn = NxrtCdeclFn(int, (void*, unsigned int, unsigned int*));
+        using NvmlPowerFn = NxrtCdeclFn(int, (void*, unsigned int*));
+        using NvmlClockFn = NxrtCdeclFn(int, (void*, unsigned int, unsigned int*));
         NvmlShutdownFn nvml_shutdown = nullptr;
         NvmlUtilFn nvml_util = nullptr;
         NvmlTempFn nvml_temp = nullptr;
@@ -781,10 +796,8 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
         // under assets/fonts.
         static const char* const kBundledFont = "SourceHanSansSC-Regular.otf";
         const auto exe_dir_for_fonts = [] {
-            char b[MAX_PATH];
-            const DWORD n = GetModuleFileNameA(nullptr, b, MAX_PATH);
-            if (!n || n >= MAX_PATH) return std::filesystem::path();
-            return std::filesystem::path(std::string(b, n)).parent_path();
+            const std::string exe = os::executable_path();
+            return exe.empty() ? std::filesystem::path() : std::filesystem::path(exe).parent_path();
         };
         std::vector<std::filesystem::path> bundled;
         if (const std::filesystem::path ex = exe_dir_for_fonts(); !ex.empty()) {
@@ -1444,17 +1457,42 @@ void Overlay::Impl::refresh_counter_text(double now_s) {
 
 namespace {
 
-uint64_t ft_to_u64(const FILETIME& ft) {
-    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
+// CPUID of leaf `leaf` (the brand string of the system page).
+inline void cpuid(uint32_t leaf, uint32_t out[4]) {
+#if defined(_MSC_VER) || defined(__clang__) && defined(_WIN32)
+    int regs[4] = {};
+    __cpuid(regs, static_cast<int>(leaf));
+    for (int i = 0; i < 4; ++i) out[i] = static_cast<uint32_t>(regs[i]);
+#else
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    __get_cpuid(leaf, &a, &b, &c, &d);
+    out[0] = a; out[1] = b; out[2] = c; out[3] = d;
+#endif
 }
 
+// A library symbol as a function pointer (a direct cast between a data and a function pointer is not allowed in C++; this goes
+// through a function pointer type first).
+template <typename Fn>
+Fn symbol_as(void* lib, const char* name) {
+    return reinterpret_cast<Fn>(reinterpret_cast<void (*)()>(os::library_symbol(lib, name)));
+}
+// The first of the names a vendor library has on this host that loads (Windows: "nvml.dll"; Linux: "libnvidia-ml.so.1"), or null.
+void* load_first(const char* const* names) {
+    for (const char* const* n = names; *n; ++n) {
+        if (void* lib = os::library_load(*n)) return lib;
+    }
+    return nullptr;
+}
+constexpr const char* const kAdlNames[] = {"atiadlxx.dll", "libatiadlxx.so", nullptr};
+constexpr const char* const kNvmlNames[] = {"nvml.dll", "libnvidia-ml.so.1", "libnvidia-ml.so", nullptr};
+
 std::string query_cpu_brand_string() {
-    int regs[4] = {};
-    __cpuid(regs, static_cast<int>(0x80000000u));
-    if (static_cast<uint32_t>(regs[0]) < 0x80000004u) return "CPU";
+    uint32_t regs[4] = {};
+    cpuid(0x80000000u, regs);
+    if (regs[0] < 0x80000004u) return "CPU";
     char brand[49] = {};
-    for (int i = 0; i < 3; ++i) {
-        __cpuid(regs, static_cast<int>(0x80000002u + i));
+    for (uint32_t i = 0; i < 3; ++i) {
+        cpuid(0x80000002u + i, regs);
         std::memcpy(brand + i * 16, regs, 16);
     }
     brand[48] = '\0';
@@ -1464,7 +1502,7 @@ std::string query_cpu_brand_string() {
     return s.empty() ? "CPU" : s;
 }
 
-void* __cdecl adl_alloc_cb(int sz) {
+void* NXRT_CDECL adl_alloc_cb(int sz) {
     return std::malloc(static_cast<size_t>(sz > 0 ? sz : 1));
 }
 
@@ -1489,7 +1527,7 @@ void Overlay::Impl::shutdown_perf_hud() {
         perf.adl_ctx = nullptr;
     }
     if (perf.adl_dll) {
-        FreeLibrary(perf.adl_dll);
+        os::library_free(perf.adl_dll);
         perf.adl_dll = nullptr;
     }
     if (perf.nvml_dev && perf.nvml_shutdown) {
@@ -1497,7 +1535,7 @@ void Overlay::Impl::shutdown_perf_hud() {
         perf.nvml_dev = nullptr;
     }
     if (perf.nvml_dll) {
-        FreeLibrary(perf.nvml_dll);
+        os::library_free(perf.nvml_dll);
         perf.nvml_dll = nullptr;
     }
     perf.vendor_init = false;
@@ -1541,12 +1579,13 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
     if (now_s - perf.hw_last_s < 0.50) return;
     perf.hw_last_s = now_s;
 
-    // 1. CPU utilization (total & this game process)
-    FILETIME s_idle{}, s_kern{}, s_user{}, p_create{}, p_exit{}, p_kern{}, p_user{};
-    if (GetSystemTimes(&s_idle, &s_kern, &s_user) &&
-        GetProcessTimes(GetCurrentProcess(), &p_create, &p_exit, &p_kern, &p_user)) {
-        const uint64_t si = ft_to_u64(s_idle), sk = ft_to_u64(s_kern), su = ft_to_u64(s_user);
-        const uint64_t pk = ft_to_u64(p_kern), pu = ft_to_u64(p_user);
+    // 1. CPU utilization (total & this game process): the machine's idle/kernel/user time (os::system_cpu_times_100ns) and the
+    //    process's kernel/user time over the same stretch.
+    int64_t s_idle = 0, s_kernel = 0, s_user = 0, p_user = 0, p_kernel = 0;
+    if (os::system_cpu_times_100ns(&s_idle, &s_kernel, &s_user) &&
+        os::process_cpu_times_100ns(&p_user, &p_kernel)) {
+        const uint64_t si = static_cast<uint64_t>(s_idle), sk = static_cast<uint64_t>(s_kernel), su = static_cast<uint64_t>(s_user);
+        const uint64_t pk = static_cast<uint64_t>(p_kernel), pu = static_cast<uint64_t>(p_user);
         if (perf.have_cpu_prev) {
             const uint64_t di = si - perf.prev_sys_idle;
             const uint64_t dsys = (sk - perf.prev_sys_kernel) + (su - perf.prev_sys_user);
@@ -1566,17 +1605,16 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
     }
 
     // 2. RAM (system used/total + game process working set)
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof(ms);
-    if (GlobalMemoryStatusEx(&ms)) {
+    os::MemoryStatus ms;
+    if (os::system_memory_status(&ms)) {
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-        perf.ram_total_gb = static_cast<double>(ms.ullTotalPhys) / kGiB;
-        perf.ram_used_gb = static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / kGiB;
+        perf.ram_total_gb = static_cast<double>(ms.total_phys) / kGiB;
+        perf.ram_used_gb = static_cast<double>(ms.total_phys - ms.avail_phys) / kGiB;
     }
-    PROCESS_MEMORY_COUNTERS pmc{};
-    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+    os::ProcessMemory pmc;
+    if (os::process_memory_info(&pmc)) {
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-        perf.ram_game_gb = static_cast<double>(pmc.WorkingSetSize) / kGiB;
+        perf.ram_game_gb = static_cast<double>(pmc.working_set) / kGiB;
     }
 
     // 3. VRAM via Vulkan VK_EXT_memory_budget (fallback: device vram_bytes)
@@ -1609,14 +1647,16 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
     if (!perf.vendor_init) {
         perf.vendor_init = true;
         if (vid == 0x1002) {
-            perf.adl_dll = LoadLibraryA("atiadlxx.dll");
+            // AMD's display library: atiadlxx.dll on Windows, libatiadlxx.so on Linux.
+            perf.adl_dll = load_first(kAdlNames);
             if (perf.adl_dll) {
-                using CreateFn = int(__cdecl*)(void*(__cdecl*)(int), int, void**);
-                using NumFn = int(__cdecl*)(void*, int*);
-                auto fn_create = reinterpret_cast<CreateFn>(GetProcAddress(perf.adl_dll, "ADL2_Main_Control_Create"));
-                auto fn_num = reinterpret_cast<NumFn>(GetProcAddress(perf.adl_dll, "ADL2_Adapter_NumberOfAdapters_Get"));
-                perf.adl_destroy = reinterpret_cast<PerfHudState::AdlDestroyFn>(GetProcAddress(perf.adl_dll, "ADL2_Main_Control_Destroy"));
-                perf.adl_pmlog = reinterpret_cast<PerfHudState::AdlPmLogFn>(GetProcAddress(perf.adl_dll, "ADL2_New_QueryPMLogData_Get"));
+                using AllocFn = NxrtCdeclFn(void*, (int));
+                using CreateFn = NxrtCdeclFn(int, (AllocFn, int, void**));
+                using NumFn = NxrtCdeclFn(int, (void*, int*));
+                auto fn_create = symbol_as<CreateFn>(perf.adl_dll, "ADL2_Main_Control_Create");
+                auto fn_num = symbol_as<NumFn>(perf.adl_dll, "ADL2_Adapter_NumberOfAdapters_Get");
+                perf.adl_destroy = symbol_as<PerfHudState::AdlDestroyFn>(perf.adl_dll, "ADL2_Main_Control_Destroy");
+                perf.adl_pmlog = symbol_as<PerfHudState::AdlPmLogFn>(perf.adl_dll, "ADL2_New_QueryPMLogData_Get");
                 if (fn_create && fn_num && perf.adl_destroy && perf.adl_pmlog && fn_create(&adl_alloc_cb, 1, &perf.adl_ctx) == 0 && perf.adl_ctx) {
                     int n = 0;
                     if (fn_num(perf.adl_ctx, &n) == 0 && n > 0) {
@@ -1633,17 +1673,18 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
                 }
             }
         } else if (vid == 0x10DE) {
-            perf.nvml_dll = LoadLibraryA("nvml.dll");
+            // NVIDIA's management library: nvml.dll on Windows, libnvidia-ml.so on Linux.
+            perf.nvml_dll = load_first(kNvmlNames);
             if (perf.nvml_dll) {
-                using InitFn = int(__cdecl*)();
-                using GetHandleFn = int(__cdecl*)(unsigned int, void**);
-                auto fn_init = reinterpret_cast<InitFn>(GetProcAddress(perf.nvml_dll, "nvmlInit_v2"));
-                auto fn_handle = reinterpret_cast<GetHandleFn>(GetProcAddress(perf.nvml_dll, "nvmlDeviceGetHandleByIndex_v2"));
-                perf.nvml_shutdown = reinterpret_cast<PerfHudState::NvmlShutdownFn>(GetProcAddress(perf.nvml_dll, "nvmlShutdown"));
-                perf.nvml_util = reinterpret_cast<PerfHudState::NvmlUtilFn>(GetProcAddress(perf.nvml_dll, "nvmlDeviceGetUtilizationRates"));
-                perf.nvml_temp = reinterpret_cast<PerfHudState::NvmlTempFn>(GetProcAddress(perf.nvml_dll, "nvmlDeviceGetTemperature"));
-                perf.nvml_power = reinterpret_cast<PerfHudState::NvmlPowerFn>(GetProcAddress(perf.nvml_dll, "nvmlDeviceGetPowerUsage"));
-                perf.nvml_clock = reinterpret_cast<PerfHudState::NvmlClockFn>(GetProcAddress(perf.nvml_dll, "nvmlDeviceGetClockInfo"));
+                using InitFn = NxrtCdeclFn(int, ());
+                using GetHandleFn = NxrtCdeclFn(int, (unsigned int, void**));
+                auto fn_init = symbol_as<InitFn>(perf.nvml_dll, "nvmlInit_v2");
+                auto fn_handle = symbol_as<GetHandleFn>(perf.nvml_dll, "nvmlDeviceGetHandleByIndex_v2");
+                perf.nvml_shutdown = symbol_as<PerfHudState::NvmlShutdownFn>(perf.nvml_dll, "nvmlShutdown");
+                perf.nvml_util = symbol_as<PerfHudState::NvmlUtilFn>(perf.nvml_dll, "nvmlDeviceGetUtilizationRates");
+                perf.nvml_temp = symbol_as<PerfHudState::NvmlTempFn>(perf.nvml_dll, "nvmlDeviceGetTemperature");
+                perf.nvml_power = symbol_as<PerfHudState::NvmlPowerFn>(perf.nvml_dll, "nvmlDeviceGetPowerUsage");
+                perf.nvml_clock = symbol_as<PerfHudState::NvmlClockFn>(perf.nvml_dll, "nvmlDeviceGetClockInfo");
                 if (fn_init && fn_handle && fn_init() == 0) {
                     if (fn_handle(0, &perf.nvml_dev) != 0) perf.nvml_dev = nullptr;
                 }

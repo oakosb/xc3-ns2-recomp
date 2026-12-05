@@ -6,6 +6,8 @@
 // device already holds kMaxQueued buffers, or the pool is empty, write() drops the rest and reports how many frames it accepted, so
 // the caller never blocks. The voice callback also counts underruns (OnVoiceProcessingPassStart with nothing queued). The source
 // voice carries the process master volume ([audio] volume), re-applied whenever it changes.
+// The Windows device sink; audio_sdl.cpp is the device sink of the other hosts (make_platform_sink picks).
+#if defined(_WIN32)
 #include <windows.h>
 #include <objbase.h>
 #include <mmreg.h>
@@ -446,3 +448,14 @@ std::shared_ptr<AudioSink> make_xaudio2_sink() {
 }
 
 }  // namespace nxrt::audio
+#else
+#include <memory>
+
+#include "nxrt/audio_sink.h"
+
+namespace nxrt::audio {
+// XAudio2 is a Windows API: [audio] sink = xaudio2 has no sink to give anywhere else (the config then falls to the null sink,
+// as it does on Windows without the XAudio2 DLL).
+std::shared_ptr<AudioSink> make_xaudio2_sink() { return nullptr; }
+}  // namespace nxrt::audio
+#endif  // defined(_WIN32)

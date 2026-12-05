@@ -2,11 +2,14 @@
 // RomFS image builder (services/fs_romfs). The images are checked by a small parser written in this file from the RomFS layout
 // (header, directory and file entries with their child and sibling chains, the two hash tables), not by the builder's own code.
 // Only the public RomfsImage interface is used. Host trees are created under the temp directory and removed at the end.
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "nxrt/os.h"
+
+#include "os_test_util.h"
+
+#if defined(_WIN32)
+#include <windows.h>   // the sparse-file flag of the 5 GiB test file (FSCTL_SET_SPARSE); POSIX files are sparse by themselves
 #include <winioctl.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -70,24 +73,30 @@ std::string utf8(const std::filesystem::path& p) {
     return std::string(reinterpret_cast<const char*>(u.data()), u.size());
 }
 
-// Host paths of 240 characters or more get the extended-length prefix.
+// Host paths of 240 characters or more get the extended-length prefix (Windows; other hosts have no such limit).
 std::filesystem::path long_path(const std::filesystem::path& p) {
+#if defined(_WIN32)
     const std::wstring w = p.wstring();
-    if (w.size() < 240 || w.compare(0, 4, L"\\\\?\\") == 0) return p;
-    if (w.compare(0, 2, L"\\\\") == 0) return std::filesystem::path(L"\\\\?\\UNC\\" + w.substr(2));
-    return std::filesystem::path(L"\\\\?\\" + w);
+    // (the extended-length prefix is a backslash, a question mark and a backslash; written as a raw string so that no
+    // escape sequence can be read into it)
+    constexpr const wchar_t* kLongPrefix = LR"(\\?\)";
+    constexpr const wchar_t* kLongUncPrefix = LR"(\\?\UNC\)";
+    if (w.size() < 240 || w.compare(0, 4, kLongPrefix) == 0) return p;
+    if (w.compare(0, 2, LR"(\\)") == 0) return std::filesystem::path(kLongUncPrefix + w.substr(2));
+    return std::filesystem::path(kLongPrefix + w);
+#else
+    return p;
+#endif
 }
 
-// The temp folder for one test, always in extended-length form so that 255-character names fit.
+// The temp folder for one test, always in extended-length form (Windows) so that 255-character names fit.
 struct TempTree {
     std::filesystem::path root;
     TempTree() {
         static std::atomic<unsigned> seq{0};
         std::error_code ec;
-        std::wstring base = std::filesystem::temp_directory_path(ec).wstring();
-        while (!base.empty() && base.back() == L'\\') base.pop_back();   // the temp path ends with a separator
-        root = std::filesystem::path(L"\\\\?\\" + base + L"\\nxrt_romfs_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
-                                     std::to_wstring(seq++));
+        std::string base = nxtest::temp_base();
+        root = std::filesystem::path(base + "/nxrt_romfs_" + std::to_string(nxrt::os::process_id()) + "_" + std::to_string(seq++));
         std::filesystem::create_directories(root, ec);
     }
     ~TempTree() {
@@ -611,29 +620,28 @@ NXTEST(romfs_file_over_4gib) {
     TempTree t;
     const uint64_t kBig = 5ull << 30;
     const auto big = t.root / "a_big.bin";
-    HANDLE h = CreateFileW(big.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
+    nxrt::os::File h;
+    if (!h.open(utf8(big), 'w')) {
         nxtest::skip("cannot create the 5 GiB test file");
         return;
     }
     // sparse, so that the 5 GiB take no disk space; without sparse support the test is skipped rather than filling the volume
+#if defined(_WIN32)
     DWORD ret = 0;
-    const bool sparse = DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &ret, nullptr) != 0;
-    LARGE_INTEGER len{};
-    len.QuadPart = static_cast<LONGLONG>(kBig);
-    const bool sized = sparse && SetFilePointerEx(h, len, nullptr, FILE_BEGIN) && SetEndOfFile(h);
+    const bool sparse = DeviceIoControl(reinterpret_cast<HANDLE>(h.handle()), FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &ret, nullptr) != 0;
+#else
+    const bool sparse = true;   // a POSIX file grown by truncation is sparse where the file system supports it
+#endif
+    const bool sized = sparse && h.resize(kBig);
     if (!sized) {
-        CloseHandle(h);
+        h.close();
         nxtest::skip("the volume does not take a sparse 5 GiB file");
         return;
     }
     // markers around the 4 GiB point of the file: image offset 0x100000000 is file offset 0xFFFFFE00
     const std::vector<uint8_t> marker = pattern(64, 99);
-    LARGE_INTEGER at{};
-    at.QuadPart = 0xFFFFFF00ll;
-    DWORD wrote = 0;
-    bool ok = SetFilePointerEx(h, at, nullptr, FILE_BEGIN) && WriteFile(h, marker.data(), 64, &wrote, nullptr) && wrote == 64;
-    CloseHandle(h);
+    const bool ok = h.write_at(0xFFFFFF00ull, marker.data(), 64) == 64;
+    h.close();
     CHECK(ok);
     const std::vector<uint8_t> after = pattern(4100, 5);
     {

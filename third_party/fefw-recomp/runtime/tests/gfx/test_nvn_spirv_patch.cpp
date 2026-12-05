@@ -17,6 +17,7 @@
 #include "nvn_spirv_patch.h"
 #include "test_framework.h"
 #include "project_root.h"
+#include "os_test_util.h"
 NXTEST_GROUP(gfx_nvn_spirv_patch)
 
 using namespace nxrt::nvn::be;
@@ -27,7 +28,15 @@ namespace {
 
 const std::string kSpvDirStr = nxtest::project_path("work/shader_cache/spirv");
 const char* kSpvDir = kSpvDirStr.c_str();
-const char* kSpirvVal = "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+// spirv-val of the Vulkan SDK: NXRT_SPIRV_VAL names it, else the SDK's install on Windows, else the one on PATH.
+std::string spirv_val_path() {
+    if (const char* e = std::getenv("NXRT_SPIRV_VAL"); e && *e) return e;
+#if defined(_WIN32)
+    return "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+#else
+    return "spirv-val";
+#endif
+}
 const char* kVertexHash = "a656883b0cdb8ebc";      // position only, no varyings
 const char* kConstFragHash = "062cfa5657f5388d";   // constant colour fragment shader, no Location 1 output
 
@@ -40,7 +49,7 @@ const char* absent_input() {
     std::error_code ec;
     if (!fs::exists(fs::path(kSpvDir) / (std::string(kVertexHash) + ".spv"), ec))
         return "shader cache absent (a656883b0cdb8ebc.spv not under work/shader_cache/spirv)";
-    if (!fs::exists(kSpirvVal, ec)) return "spirv-val not found at C:\\VulkanSDK\\1.4.363.0\\Bin";
+    if (!fs::exists(spirv_val_path(), ec)) return "spirv-val not found at C:\\VulkanSDK\\1.4.363.0\\Bin";
     return nullptr;
 }
 
@@ -68,7 +77,7 @@ bool write_words(const std::string& path, const std::vector<uint32_t>& w) {
 int run_spirv_val(const std::vector<uint32_t>& w, const std::string& tag, std::string& log) {
     const std::string spv = tag + ".spv", txt = tag + ".log";
     if (!write_words(spv, w)) return -1;
-    const std::string cmd = std::string(kSpirvVal) + " --target-env vulkan1.3 " + spv + " > " + txt + " 2>&1";
+    const std::string cmd = nxtest::command_line(spirv_val_path(), {"--target-env", "vulkan1.3", spv}) + " > " + nxtest::shell_quote(txt) + " 2>&1";
     const int rc = std::system(cmd.c_str());
     std::ifstream f(txt);
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -621,7 +630,7 @@ NXTEST(uint_samplers_rewrites_float_sampler_to_uint_with_bitcast) {
     CHECK(b128->image.component == ScalarType::Float);
     CHECK(b129->image.component == ScalarType::Uint);
     std::error_code ec;
-    if (fs::exists(kSpirvVal, ec)) {
+    if (fs::exists(spirv_val_path(), ec)) {
         std::string log;
         CHECK_MSG(run_spirv_val(out, "uint_sampler_test", log) == 0, log);
     }
@@ -668,7 +677,7 @@ NXTEST(uint_samplers_rewrites_opimage_fetch_pattern) {
     REQUIRE(refl.bindings.size() == 1);
     CHECK(refl.bindings[0].image.component == ScalarType::Uint);
     std::error_code ec;
-    if (fs::exists(kSpirvVal, ec)) {
+    if (fs::exists(spirv_val_path(), ec)) {
         std::string log;
         CHECK_MSG(run_spirv_val(out, "uint_opimage_fetch_test", log) == 0, log);
     }

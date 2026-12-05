@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "nxrt/os.h"
 #include "nxrt/cheats.h"
-
-#include <windows.h>
 
 #include <algorithm>
 #include <array>
@@ -114,28 +113,24 @@ uint64_t width_mask(uint32_t w) {
     }
 }
 
-bool page_prot_allows_write(DWORD protect) {
-    const DWORD base = protect & 0xFF;
-    return base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
-           base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
-}
+// The base protection flags (what kind of access), without the modifier flags (guard, write-combine).
+constexpr uint32_t kBaseMask = 0xff;
+constexpr uint32_t kWritable = os::kPageReadWrite | os::kPageExecuteReadWrite;
+constexpr uint32_t kReadable = os::kPageReadonly | os::kPageReadWrite | os::kPageExecuteRead | os::kPageExecuteReadWrite;
 
-bool page_prot_allows_read(DWORD protect) {
-    const DWORD base = protect & 0xFF;
-    return base == PAGE_READONLY || base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
-           base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
-}
+bool page_prot_allows_write(uint32_t protect) { return (protect & kBaseMask & kWritable) != 0; }
+bool page_prot_allows_read(uint32_t protect) { return (protect & kBaseMask & kReadable) != 0; }
 
 bool safe_read(uint64_t addr, uint32_t width, uint64_t& out) {
     out = 0;
     if (!valid_width(width) || addr < 0x10000) return false;
     if (addr > UINT64_MAX - width) return false;
     if (!nxrt::mem::is_mapped(addr, width)) {
-        // VirtualQuery fallback for standalone tests using regular heap/stack/VirtualAlloc buffers outside nxrt::mem sections.
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi) != sizeof mbi) return false;
-        const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) || !page_prot_allows_read(mbi.Protect) || addr + width > end) {
+        // Host query fallback for standalone tests using regular heap/stack buffers outside nxrt::mem sections.
+        os::MemoryInfo mbi{};
+        if (!os::vm_query(addr, &mbi)) return false;
+        const uint64_t end = mbi.base_address + mbi.region_size;
+        if (mbi.state != os::kMemCommit || (mbi.protect & os::kPageGuard) || !page_prot_allows_read(mbi.protect) || addr + width > end) {
             return false;
         }
     }
@@ -147,15 +142,15 @@ bool safe_read(uint64_t addr, uint32_t width, uint64_t& out) {
 
 bool safe_write(uint64_t addr, uint32_t width, uint64_t val, bool& warned) {
     if (!valid_width(width) || addr < 0x10000 || addr > UINT64_MAX - width) return false;
-    // Commit lazy heap pages first if inside nxrt heap view, then verify VirtualQuery write protection.
+    // Commit lazy heap pages first if inside nxrt heap view, then verify the host's write protection.
     (void)nxrt::mem::is_mapped(addr, width);
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi) != sizeof mbi) {
+    os::MemoryInfo mbi{};
+    if (!os::vm_query(addr, &mbi)) {
         if (!warned) { warned = true; NXLOG_W(kTag, "cheat write skipped unmapped address 0x%llx", static_cast<unsigned long long>(addr)); }
         return false;
     }
-    const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) || !page_prot_allows_write(mbi.Protect) || addr + width > end) {
+    const uint64_t end = mbi.base_address + mbi.region_size;
+    if (mbi.state != os::kMemCommit || (mbi.protect & os::kPageGuard) || !page_prot_allows_write(mbi.protect) || addr + width > end) {
         if (!warned) { warned = true; NXLOG_W(kTag, "cheat write skipped read-only/oob address 0x%llx", static_cast<unsigned long long>(addr)); }
         return false;
     }

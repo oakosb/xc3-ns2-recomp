@@ -301,9 +301,13 @@ struct CmdBufPool {
         free_list.clear();
     }
 };
+// The pool is never destroyed: CmdBytes::release() runs from the destructors of other statics (the command list
+// registry), and the order in which statics of different translation units are destroyed is unspecified. A pool that
+// was destroyed first turned every later release() into a free() of a pointer on a dead free list ("free(): invalid
+// size" at exit on glibc). Leaking a bounded pool of command buffers at process exit is the correct behaviour here.
 CmdBufPool& cmd_buf_pool() {
-    static CmdBufPool p;
-    return p;
+    static CmdBufPool* p = new CmdBufPool();
+    return *p;
 }
 }  // namespace
 

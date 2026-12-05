@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // S34: gauges, the soak sampler, and the per-thread cache of the indirect-call dispatch.
-#include <windows.h>
+#include "nxrt/os.h"
+
+#include "os_test_util.h"
 
 #include <atomic>
 #include <chrono>
@@ -30,15 +32,32 @@ int64_t find_gauge(const char* name, bool* found = nullptr) {
     return -1;
 }
 
-// SEH helper (no C++ objects in the frame): the exception code a guest call to `addr` raises, or 0 when it returns.
-DWORD call_and_catch(uint64_t addr) {
+// The exception code a guest call to `addr` raises (a guest trap 0xE0000001 or an access violation), or 0 when it returns.
+// A fault handler registered before the guarded run records the code and passes the fault on: os::guarded_run then leaves the
+// body and returns false (the __except filter of the Windows build).
+uint32_t g_caught_code = 0;
+nxrt::os::FaultResult record_fault(const nxrt::os::FaultInfo& f) {
+    g_caught_code = f.code;
+    return nxrt::os::FaultResult::ContinueSearch;
+}
+struct CallArg {
+    uint64_t addr;
+    bool returned = false;
+};
+bool call_body(void* p) {
+    auto* a = static_cast<CallArg*>(p);
     ::Ctx c{};
-    __try {
-        nxrt::dispatch_call(&c, addr);
-    } __except (GetExceptionCode() == 0xE0000001u || GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return GetExceptionCode();
-    }
-    return 0;
+    nxrt::dispatch_call(&c, a->addr);
+    a->returned = true;
+    return true;
+}
+uint32_t call_and_catch(uint64_t addr) {
+    static void* token = nxrt::os::fault_handler_add(record_fault, false);
+    (void)token;
+    CallArg a{addr, false};
+    g_caught_code = 0;
+    if (nxrt::os::guarded_run(call_body, &a)) return 0;   // the call returned
+    return g_caught_code;
 }
 
 std::atomic<int> g_a_calls{0}, g_b_calls{0};
@@ -78,9 +97,7 @@ NXTEST(gauge_register_again_replaces) {
 }
 
 NXTEST(soak_sampler_writes_json_lines) {
-    char tmp[MAX_PATH];
-    GetTempPathA(sizeof tmp, tmp);
-    const std::string path = std::string(tmp) + "nxrt_soak_test_" + std::to_string(GetCurrentProcessId()) + ".jsonl";
+    const std::string path = nxtest::temp_path("soak_test") + ".jsonl";
     std::remove(path.c_str());
     nxrt::config_set("diag", "soak_csv", path.c_str());
     nxrt::config_set("diag", "soak_interval_s", "0.5");
@@ -160,9 +177,7 @@ NXTEST(dispatch_cache_colliding_addresses) {
 }
 
 NXTEST(sampling_profiler_writes_folded_stacks) {
-    char tmp[MAX_PATH];
-    GetTempPathA(sizeof tmp, tmp);
-    const std::string path = std::string(tmp) + "nxrt_prof_test_" + std::to_string(GetCurrentProcessId()) + ".folded";
+    const std::string path = nxtest::temp_path("prof_test") + ".folded";
     std::remove(path.c_str());
     nxrt::config_set("prof", "sample_hz", "200");
     nxrt::config_set("prof", "sample_out", path.c_str());
@@ -222,7 +237,7 @@ NXTEST(diag_threads_dup_handles_survive_unregister) {
         if (r.name == "dup-test") {
             found = true;
             CHECK(r.host_handle != nullptr);
-            CHECK_EQ(GetThreadId(static_cast<HANDLE>(r.host_handle)), r.host_tid);   // still a valid handle to that thread
+            CHECK_EQ(nxrt::os::thread_handle_id(r.host_handle), r.host_tid);   // still a valid handle to that thread
         }
     CHECK(found);
     nxrt::diag_threads_release(recs);

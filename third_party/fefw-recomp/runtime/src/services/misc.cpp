@@ -31,14 +31,10 @@
 
 #include "nxrt/config.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 #include "nxrt/tt.h"
 #include "amiibo.h"
 #include "services_internal.h"
-
-#include <windows.h>
-#include <bcrypt.h>
-
-#pragma comment(lib, "bcrypt")
 
 namespace nxrt::services {
 
@@ -107,7 +103,7 @@ MiscEvents& events() {
 }
 
 // ---- csrng ----------------------------------------------------------------------------------------------------------------------
-// GenerateRandomBytes(buffer<u8, 6> data): fills the output buffer from the Windows CSPRNG.
+// GenerateRandomBytes(buffer<u8, 6> data): fills the output buffer from the host's cryptographic random source.
 std::shared_ptr<Service> make_csrng() {
     return make_iface("csrng", [](Service& s) {
         s.add_cmd(0, "GenerateRandomBytes", [](Request& req, Response&) -> uint32_t {
@@ -119,9 +115,8 @@ std::shared_ptr<Service> make_csrng() {
             }
             while (off < b.size) {
                 const uint64_t n = std::min<uint64_t>(b.size - off, 0x10000000ull);
-                const NTSTATUS st = BCryptGenRandom(nullptr, buf_mut(b) + off, static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-                if (!BCRYPT_SUCCESS(st)) {
-                    NXLOG_E("csrng", "BCryptGenRandom failed: 0x%lX", static_cast<unsigned long>(st));
+                if (!os::random_bytes(buf_mut(b) + off, static_cast<size_t>(n))) {
+                    NXLOG_E("csrng", "BCryptGenRandom failed: 0x%lX", static_cast<unsigned long>(os::last_error()));
                     return kNotSupported;
                 }
                 off += n;
@@ -384,20 +379,12 @@ static std::string aoc_romfs_of_id(uint64_t id) {
     return aoc_romfs_dir() + "/" + name + "/romfs";
 }
 
+// A host path: UTF-8 (strict) first; a byte string that is not UTF-8 is taken as the host's own encoding (Win32's CP_ACP reading).
 static std::filesystem::path aoc_path_from_str(const std::string& p) {
     if (p.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p.data(), static_cast<int>(p.size()), nullptr, 0);
-    UINT cp = CP_UTF8;
-    DWORD flags = MB_ERR_INVALID_CHARS;
-    if (n <= 0) {
-        cp = CP_ACP;
-        flags = 0;
-        n = MultiByteToWideChar(cp, flags, p.data(), static_cast<int>(p.size()), nullptr, 0);
-    }
-    if (n <= 0) return {};
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(cp, flags, p.data(), static_cast<int>(p.size()), w.data(), n);
-    return std::filesystem::path(std::move(w));
+    std::wstring w;
+    if (os::utf8_to_wide(p, w)) return std::filesystem::path(std::move(w));
+    return std::filesystem::path(p);
 }
 
 static bool aoc_is_dir(const std::string& p) {
@@ -485,7 +472,9 @@ static const std::vector<uint32_t>& aoc_indices() {
                 if (ec) { ec.clear(); continue; }
                 std::error_code dec;
                 if (!e.is_directory(dec) || dec) continue;
-                const auto& name = e.path().filename().native();
+                // A copy, not a reference: filename() returns a temporary path and native() points into it. The native string
+                // type is the host's (UTF-16 on Windows, bytes elsewhere), so the type is deduced.
+                const auto name = e.path().filename().native();
                 if (name.size() != 16) continue;
                 uint64_t id = 0;
                 bool hex = true;

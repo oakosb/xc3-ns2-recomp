@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -16,12 +17,9 @@
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/os.h"
 #include "nxrt/services.h"
 #include "services_internal.h"
-
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
 
 namespace nxrt::services {
 
@@ -185,27 +183,34 @@ int parse_region(const std::string& s, int def) {
     return def;
 }
 
-// The Windows display language as the closest Switch language, or false when Windows uses a language the Switch has none for.
+// The host's UI language as the closest Switch language (os::user_ui_language answers a Win32 LANGID on every platform), or false when
+// the host uses a language the Switch has none for. The identifiers are Win32's (winnt.h): a primary language and, in the high ten bits,
+// a sublanguage.
+constexpr uint16_t kLangJapanese = 0x11, kLangEnglish = 0x09, kLangFrench = 0x0c, kLangGerman = 0x07, kLangItalian = 0x10,
+                   kLangSpanish = 0x0a, kLangKorean = 0x12, kLangDutch = 0x13, kLangPortuguese = 0x16, kLangRussian = 0x19,
+                   kLangChinese = 0x04;
+constexpr uint16_t kSubEnglishUs = 1, kSubEnglishCan = 6, kSubFrenchCanadian = 3, kSubSpanish = 1, kSubSpanishModern = 2,
+                   kSubPortugueseBrazilian = 1, kSubChineseTraditional = 1, kSubChineseHongkong = 3, kSubChineseMacau = 2;
 bool windows_language(Language& out) {
-    const LANGID id = GetUserDefaultUILanguage();
-    const WORD sub = SUBLANGID(id);
-    switch (PRIMARYLANGID(id)) {
-    case LANG_JAPANESE: out = Language::Japanese; return true;
-    case LANG_ENGLISH:
-        out = (sub == SUBLANG_ENGLISH_US || sub == SUBLANG_ENGLISH_CAN) ? Language::AmericanEnglish : Language::BritishEnglish;
+    const uint16_t id = os::user_ui_language();
+    const uint16_t sub = static_cast<uint16_t>(id >> 10);
+    switch (id & 0x3ff) {
+    case kLangJapanese: out = Language::Japanese; return true;
+    case kLangEnglish:
+        out = (sub == kSubEnglishUs || sub == kSubEnglishCan) ? Language::AmericanEnglish : Language::BritishEnglish;
         return true;
-    case LANG_FRENCH: out = sub == SUBLANG_FRENCH_CANADIAN ? Language::CanadianFrench : Language::French; return true;
-    case LANG_GERMAN: out = Language::German; return true;
-    case LANG_ITALIAN: out = Language::Italian; return true;
-    case LANG_SPANISH:
-        out = (sub == SUBLANG_SPANISH || sub == SUBLANG_SPANISH_MODERN) ? Language::Spanish : Language::LatinAmericanSpanish;
+    case kLangFrench: out = sub == kSubFrenchCanadian ? Language::CanadianFrench : Language::French; return true;
+    case kLangGerman: out = Language::German; return true;
+    case kLangItalian: out = Language::Italian; return true;
+    case kLangSpanish:
+        out = (sub == kSubSpanish || sub == kSubSpanishModern) ? Language::Spanish : Language::LatinAmericanSpanish;
         return true;
-    case LANG_KOREAN: out = Language::Korean; return true;
-    case LANG_DUTCH: out = Language::Dutch; return true;
-    case LANG_PORTUGUESE: out = sub == SUBLANG_PORTUGUESE_BRAZILIAN ? Language::BrazilianPortuguese : Language::Portuguese; return true;
-    case LANG_RUSSIAN: out = Language::Russian; return true;
-    case LANG_CHINESE:
-        out = (sub == SUBLANG_CHINESE_TRADITIONAL || sub == SUBLANG_CHINESE_HONGKONG || sub == SUBLANG_CHINESE_MACAU)
+    case kLangKorean: out = Language::Korean; return true;
+    case kLangDutch: out = Language::Dutch; return true;
+    case kLangPortuguese: out = sub == kSubPortugueseBrazilian ? Language::BrazilianPortuguese : Language::Portuguese; return true;
+    case kLangRussian: out = Language::Russian; return true;
+    case kLangChinese:
+        out = (sub == kSubChineseTraditional || sub == kSubChineseHongkong || sub == kSubChineseMacau)
                   ? Language::TraditionalChinese : Language::SimplifiedChinese;
         return true;
     default: return false;
@@ -237,15 +242,42 @@ bool supported_or_sibling(Language want, uint32_t mask, Language& out) {
     return false;
 }
 
+// GetPrivateProfileString's reading of an ini: the value of `key` in `section`, keys and section names compared case-insensitively,
+// the blanks around the value dropped.
+std::string ini_string(const std::string& text, const char* section, const char* key) {
+    const std::string want_section = lower(section), want_key = lower(key);
+    bool in_section = false;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        const std::string line = trim(text.substr(pos, eol - pos));
+        pos = eol + 1;
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        if (line.front() == '[') {
+            const size_t close = line.find(']');
+            in_section = close != std::string::npos && lower(trim(line.substr(1, close - 1))) == want_section;
+            continue;
+        }
+        if (!in_section) continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        if (lower(trim(line.substr(0, eq))) != want_key) continue;
+        return trim(line.substr(eq + 1));
+    }
+    return {};
+}
+
 // The player's pick in the play-mode settings file ([tweaks] language of controls.ini, set from the launcher), or "" when there is none. Read
 // here with the plain ini reader so the language is known before the play-mode settings are loaded.
 std::string controls_language() {
     const std::string rel = config_get_str("play", "controls", "controls.ini");
-    char full[MAX_PATH];
-    if (!GetFullPathNameA(rel.c_str(), MAX_PATH, full, nullptr)) return {};
-    char buf[64] = {};
-    GetPrivateProfileStringA("tweaks", "language", "", buf, sizeof buf, full);
-    return trim(buf);
+    const std::string full = os::full_path(rel);
+    if (full.empty()) return {};
+    std::ifstream in(full, std::ios::binary);
+    if (!in) return {};
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return ini_string(text, "tweaks", "language");
 }
 
 uint32_t parse_language_mask(const std::string& s, uint32_t def) {
@@ -303,7 +335,7 @@ TitleProfile load_profile() {
     p.main_thread_core = static_cast<int>(config_get_int("title", "main_thread_core", p.main_thread_core));
     p.system_resource_size = static_cast<uint64_t>(config_get_int("title", "system_resource_size", static_cast<int64_t>(p.system_resource_size)));
 
-    // Language: [system] language of the game ini, else the player's pick in controls.ini, else the Windows display language; "auto" or empty
+    // Language: [system] language of the game ini, else the player's pick in controls.ini, else the host's UI language; "auto" or empty
     // passes to the next. A language the title lacks falls to its nearest sibling, else American English.
     {
         std::string from = "[system] language";
@@ -311,7 +343,7 @@ TitleProfile load_profile() {
         if (want.empty() || lower(want) == "auto") want = controls_language(), from = "controls.ini [tweaks] language";
         Language l = Language::AmericanEnglish, pick;
         bool named = !want.empty() && lower(want) != "auto" && parse_language(want, l);
-        if (!named) from = windows_language(l) ? "Windows" : "default";
+        if (!named) from = windows_language(l) ? "the host UI language" : "default";
         if (supported_or_sibling(l, p.supported_languages, pick)) p.language = pick;
         else p.language = Language::AmericanEnglish;
         if (!named && !want.empty() && lower(want) != "auto") NXLOG_W("services", "language '%s' is not a language name; using %s", want.c_str(), from.c_str());
@@ -374,9 +406,16 @@ std::string romfs_dir() { return config_get_str("fs", "romfs", "game/romfs"); }
 std::string save_dir() {
     std::string d = config_get_str("fs", "save_dir", "");
     if (!d.empty()) return d;
-    const char* appdata = std::getenv("APPDATA");
     const char* folder = game::info().save_folder;
-    return std::string(appdata && *appdata ? appdata : ".") + "\\" + (folder && *folder ? folder : "nxrt") + "\\save";
+    const std::string leaf = std::string(folder && *folder ? folder : "nxrt") + "/save";
+    const char* appdata = std::getenv("APPDATA");
+    if (appdata && *appdata) return std::string(appdata) + "/" + leaf;
+    // Without %APPDATA% (POSIX): $XDG_DATA_HOME, else ~/.local/share, else the folder next to the program.
+    const char* xdg = std::getenv("XDG_DATA_HOME");
+    const char* home = std::getenv("HOME");
+    if (xdg && *xdg) return std::string(xdg) + "/" + leaf;
+    if (home && *home) return std::string(home) + "/.local/share/" + leaf;
+    return os::executable_dir() + "/" + leaf;
 }
 
 // [fs] tag_textures: the last file name a **guest thread** read (HANDOVER 87). The NVN layer copies it into the textures that thread

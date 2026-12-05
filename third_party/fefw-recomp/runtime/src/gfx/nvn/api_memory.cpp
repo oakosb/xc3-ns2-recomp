@@ -77,8 +77,9 @@ void retire_pool(MemoryPool* p) {
     g_memory_pools.sub(1);
     g_memory_pool_bytes.sub(static_cast<int64_t>(p->size));
     handles_release_pool(p);
-    pool_unregister(p);
-    p->dead.store(true);
+    // The guest may unmap this pool as soon as Finalize returns: the back end drains its replay work and releases the
+    // Vulkan imports while the backing is still mapped (nvn_gpu_pool.cpp); without a back end this only unregisters it.
+    gpu::unregister_pool_and_release_imports(p);
 }
 
 // The guest pointer of the memory pool a texture or sampler pool was initialised with (byte 16 of the guest object).

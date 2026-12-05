@@ -1,3 +1,4 @@
+#if defined(_WIN32)
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Windows display HDR query (win_display.h) on this machine: the call does not crash and reports something, the numbers are in range
 // when it is valid, and repeated calls leak no handles. Does not assert hdr_enabled either way, since the monitor's setting decides it.
@@ -56,3 +57,10 @@ NXTEST(repeated_queries_leak_no_handles) {
                 static_cast<unsigned long>(after), grown);
     CHECK_MSG(grown < 20, "handle count grew by 20 or more over 50 queries");
 }
+
+#else
+// The Windows display HDR query (extras/win_display.cpp) is a Win32-only source; this group exists on Windows only.
+namespace {
+[[maybe_unused]] constexpr int kWinDisplayIsWindowsOnly = 0;
+}
+#endif

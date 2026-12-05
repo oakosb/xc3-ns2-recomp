@@ -25,6 +25,7 @@
 #include "nvn_shaders.h"
 #include "nxrt/config.h"
 #include "shaderint_spirv.inc"
+#include "os_test_util.h"
 NXTEST_GROUP(gfx_nvn_shaderint)
 
 using namespace nxrt::nvn;
@@ -159,7 +160,7 @@ bool cache_ready() {
     std::ofstream(dir / "results.tsv", std::ios::binary) << tsv;
     if (!fs::exists(dir / "results.tsv")) return false;
     const std::string d = dir.generic_string();
-    _putenv_s("NXRT_NVN_SHADER_CACHE", d.c_str());       // over test_main's work-folder default (the environment wins over the config)
+    nxtest::set_env("NXRT_NVN_SHADER_CACHE", d);       // over test_main's work-folder default (the environment wins over the config)
     nxrt::config_set("nvn", "shader_cache", d.c_str());
     nxrt::config_set("nvn", "shader_order", "");      // no boot preload order file in the test's folder
     nxrt::config_set("nvn", "shader_pack", "false");

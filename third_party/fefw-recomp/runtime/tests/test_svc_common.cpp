@@ -63,16 +63,19 @@ NXTEST(common_profile_defaults) {
     // the registered game's title defaults (game::Info::title_defaults), not one game's numbers
     services::TitleProfile want;
     if (game::info().title_defaults) game::info().title_defaults(want);
-    // This test links no game module, so title_defaults is empty and the profile's own fallback applies: a title that
-    // declares no languages still answers en-US rather than nothing (common.cpp, profile_reload).
+    // A title that declares no languages still answers en-US rather than nothing (common.cpp, profile_reload).
     if (want.supported_languages == 0) want.supported_languages = 1u << static_cast<uint32_t>(services::Language::AmericanEnglish);
     CHECK_EQ(p.program_id, game::info().program_id);
     CHECK_EQ(p.account_save_size, want.account_save_size);
     CHECK_EQ(p.account_save_journal, want.account_save_journal);
-    CHECK_EQ(static_cast<uint32_t>(p.language), static_cast<uint32_t>(services::Language::AmericanEnglish));
+    // The language is the host's UI language when the title supports it, else the title's (or the fallback's) first one:
+    // an English host with a title that lists British English answers en-GB, one that lists only en-US answers en-US.
+    const services::Language want_language = default_language_for(want.supported_languages);
+    CHECK_EQ(static_cast<uint32_t>(p.language), static_cast<uint32_t>(want_language));
     CHECK(p.docked);
     CHECK_EQ(p.supported_languages, want.supported_languages);   // control.nacp SupportedLanguage
     CHECK_EQ(services::language_code_u64(services::Language::AmericanEnglish), 0x53552d6e65ull);   // "en-US"
+    CHECK_EQ(services::language_code_u64(want_language) != 0, true);
 }
 
 NXTEST(common_profile_overrides) {

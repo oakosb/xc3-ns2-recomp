@@ -4,11 +4,6 @@
 // jobs, default 192).
 #include "nvn_texup.h"
 
-#ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#endif
-
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -20,6 +15,7 @@
 
 #include <nxrt/config.h>
 #include <nxrt/log.h>
+#include <nxrt/os.h>
 
 namespace nxrt::nvn::be::texup {
 namespace {
@@ -60,9 +56,7 @@ void log_totals_locked(State& s, const char* what) {
 
 void worker_main(int index) {
     log_set_thread_name("nvn-texup");
-#ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#endif
+    os::set_thread_priority(os::kPriorityBelowNormal);
     (void)index;
     State& s = S();
     std::unique_lock<std::mutex> lk(s.mu);

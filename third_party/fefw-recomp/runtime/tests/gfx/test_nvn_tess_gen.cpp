@@ -13,6 +13,7 @@
 
 #include "nvn_tess_gen.h"
 #include "test_framework.h"
+#include "os_test_util.h"
 NXTEST_GROUP(gfx_nvn_tess_gen)
 
 using namespace nxrt::nvn::be;
@@ -32,7 +33,7 @@ int run_val(const std::vector<uint32_t>& w, const std::string& tag, std::string&
         f.write(reinterpret_cast<const char*>(w.data()), std::streamsize(w.size() * 4));
         if (!f) return -1;
     }
-    const std::string cmd = "\"\"" + spirv_val() + "\" --target-env vulkan1.3 " + spv + " > " + txt + " 2>&1\"";
+    const std::string cmd = nxtest::command_line(spirv_val(), {"--target-env", "vulkan1.3", spv}) + " > " + nxtest::shell_quote(txt) + " 2>&1";
     const int rc = std::system(cmd.c_str());
     std::ifstream f(txt);
     log.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());

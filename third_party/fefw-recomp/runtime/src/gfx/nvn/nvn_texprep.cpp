@@ -2,8 +2,6 @@
 // Background preparation of texture upload data. See nvn_texprep.h for the design and the correctness argument.
 #include "nvn_texprep.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -18,6 +16,7 @@
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
+#include "nxrt/os.h"
 #include "nxrt/log.h"
 #include "nvn_gpu_internal.h"
 
@@ -83,26 +82,45 @@ const bool g_hitch_registered = (nxrt::hitch_add_counter("texprep_staged_kb", []
 
 State& S() { return *g_state; }
 
+struct PrepareReq {
+    const Texture* t;
+    const TexCaps* caps;
+    PreparedTexture* out;
+    bool ok;
+};
+bool prepare_body(void* p) {
+    PrepareReq& q = *static_cast<PrepareReq*>(p);
+    q.ok = prepare_texture(*q.t, *q.caps, *q.out);
+    return true;
+}
 bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out, bool& crashed) {
-    __try {
-        return prepare_texture(t, caps, out);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    PrepareReq q{&t, &caps, &out, false};
+    if (!os::guarded_run(prepare_body, &q)) {   // the body faulted on a page the game unmapped meanwhile
         crashed = true;
         return false;
     }
+    return q.ok;
 }
 
-// Reads the storage under SEH: a page the game unmapped must not take the process down.
-bool hash_guarded(const Texture& t, uint64_t& h) {
-    __try {
-        if (t.mem) {
-            h = hash_bytes(t.mem, static_cast<size_t>(t.storage_size));
-            return true;
-        }
-        return texture_hash_virtual(t, h);       // a sparse texture: the mapped tiles, hashed where they are
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+// Reads the storage guarded: a page the game unmapped must not take the process down.
+struct HashReq {
+    const Texture* t;
+    uint64_t* h;
+    bool ok;
+};
+bool hash_body(void* p) {
+    HashReq& q = *static_cast<HashReq*>(p);
+    if (q.t->mem) {
+        *q.h = hash_bytes(q.t->mem, static_cast<size_t>(q.t->storage_size));
+        q.ok = true;
+    } else {
+        q.ok = texture_hash_virtual(*q.t, *q.h);   // a sparse texture: the mapped tiles, hashed where they are
     }
+    return true;
+}
+bool hash_guarded(const Texture& t, uint64_t& h) {
+    HashReq q{&t, &h, false};
+    return os::guarded_run(hash_body, &q) && q.ok;
 }
 
 uint64_t now_ns() { return ft::now_ns(); }
@@ -194,7 +212,7 @@ void debounce_locked(Texture* t) {
 
 void worker_main() {
     log_set_thread_name("nvn-texprep");
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    os::set_thread_priority(os::kPriorityBelowNormal);
     State& s = S();
     std::unique_lock<std::mutex> lk(s.mu);
     for (;;) {

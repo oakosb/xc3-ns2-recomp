@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// The Windows backend of amiibo.h: SetupAPI discovery and overlapped HID reads. The Linux backend (hidraw) is amiibo_posix.cpp.
+#if defined(_WIN32)
 #include "amiibo.h"
 
 #include <algorithm>
@@ -291,3 +293,4 @@ std::optional<Tag> scan(const std::wstring& path, std::stop_token stop) {
 }
 
 } // namespace nxrt::services::amiibo
+#endif  // defined(_WIN32)

@@ -1,0 +1,19 @@
+# xc3 hook sites for sdk. Shipped with the repository.
+#
+# Ported from xc2/sites/sites-sdk.txt. XC3's sdk has the same build id as XC2's (41D4DE4A3B78214AD20C896960DF0E5EA0ED595F,
+# NintendoSDK 21.4.4 "Ounce"), and both addresses below were checked in XC3's own sdk: each is the exact start of the
+# named symbol in XC3's .dynsym, so these two transfer unchanged.
+#
+# These two are not diagnostics: the thread manager and VAMM initialisers read state that the console's boot
+# loader would have set up. The launcher's XC2_301_BOOTPARAM=1 and XC2_301_VAMM=1 do the same job at run time,
+# so a build without these hooks still boots - but with the hooks the values come from the game, not from us.
+
+entryhook 7500170030   # nn::os::detail::ThreadManagerImplByHorizon ctor: reads the boot parameter block's thread handle
+entryhook 750016dcc0   # nn::os::detail::VammManager::AllocateAddressRegion: initialize the manager before the first use
+
+# Notes
+#  - Every line is an address the lifter turns into a hook; no game bytes are here.
+#  - ASCII only: the lifter reads this file with the locale encoding, and a non-ASCII byte breaks the lift.
+#  - Add your own with "entryhook <address>" (called on entry) or "midhook <address>" (called mid-function).
+#    XC3's main has almost no symbols (27 sized FUNC entries in .text), so tools\analysis\symat.py cannot name an
+#    address in main; disassemble around a candidate instead.

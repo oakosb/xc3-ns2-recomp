@@ -7,7 +7,7 @@
 // cross-check the command ids and struct sizes. The Switchbrew "Services API" page was used for the list of time services.
 //
 // Model (one process-wide state, guarded by one mutex):
-//   * posix time of a clock = host UTC (GetSystemTimePreciseAsFileTime) + that clock's offset. The user and the local clock share the
+//   * posix time of a clock = host UTC (os::wall_filetime_100ns) + that clock's offset. The user and the local clock share the
 //     local offset (on the console the user clock is the local clock); the network and the ephemeral network clock have their own.
 //   * steady clock: ticks since start-up (kernel::system_tick, 19.2 MHz, 1 tick = 625/12 ns) + a fixed epoch of 3600 s + the internal
 //     offset + the test offset (both in ns, TimeSpanType). Seconds are the floor of that sum; the sequence is monotonic.
@@ -31,18 +31,9 @@
 #include <string>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 #include "nxrt/config.h"
 #include "nxrt/kernel.h"
+#include "nxrt/os.h"
 #include "nxrt/tt.h"
 #include "services_internal.h"
 #include "timezone.h"
@@ -145,12 +136,9 @@ uint64_t raw_ticks_ns() {
 }
 
 int64_t host_unix_now() {
-#if defined(_WIN32)
-    const uint64_t t = tt::wall_filetime();   // 100 ns ticks since 1601-01-01 (the host clock; a fixed epoch + virtual time in deterministic test mode)
+    // 100 ns ticks since 1601-01-01: the host clock (os::wall_filetime_100ns), or a fixed epoch + virtual time in deterministic test mode.
+    const uint64_t t = tt::deterministic() ? tt::wall_filetime() : os::wall_filetime_100ns();
     return static_cast<int64_t>((t - 116444736000000000ull) / 10000000ull);
-#else
-    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-#endif
 }
 
 int64_t steady_total_ns(const State& s) {

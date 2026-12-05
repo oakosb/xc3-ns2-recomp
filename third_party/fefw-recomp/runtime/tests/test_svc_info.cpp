@@ -12,6 +12,7 @@
 #include "nxrt/game.h"
 #include "nxrt/kernel.h"
 #include "nxrt/memory.h"
+#include "nxrt/services.h"
 #include "nxrt/svc.h"
 NXTEST_GROUP(svc_info)
 
@@ -142,9 +143,12 @@ NXTEST(info_aslr_and_stack_regions) {
 }
 
 NXTEST(info_system_resource_and_program_id_override) {
+    // GetInfo 16 answers the title profile's SystemResourceSize (main.npdm META): 0 for a title that declares none, 0x1e000000
+    // for the registered game when it needs the system resource (XC3), so the expected value is the profile's, not a literal.
+    const uint64_t system_resource = nxrt::services::profile().system_resource_size;
     Result r = call(kSvcGetInfo, 16);
     CHECK_EQ(r.rc, 0u);
-    CHECK_EQ(r.x1, 0u);
+    CHECK_EQ(r.x1, system_resource);
     r = call(kSvcGetInfo, 17);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(r.x1, 0u);

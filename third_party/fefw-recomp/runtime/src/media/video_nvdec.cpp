@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NVDEC (nvcuvid) decoding: see video_nvdec.h. One parser per decoder, fed one temporal unit at a time; the pictures the
-// parser shows are copied out as NV12, which is what the movie library's pool wants.
-#include <windows.h>
-
+// parser shows are copied out as NV12, which is what the movie library's pool wants. The driver API is loaded at run time
+// through ffnvcodec's loader (LoadLibrary on Windows, dlopen elsewhere).
 #include <cstring>
 #include <string>
 #include <vector>

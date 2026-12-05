@@ -45,6 +45,8 @@ float display_refresh_hz();                   // refresh rate of the display the
 
 // Displays (monitors), numbered 1.. in the system's order. display_name is "Name (1920x1080 @ 144 Hz)"-style text for menus, empty for a bad number.
 int display_count();
+// The desktop size (pixels) of display `number` (1..; 0 = the primary display). False when there is no such display.
+bool display_size(int number, int* w, int* h);
 bool display_name(int number, char* out, int cap);
 int window_display();                         // the number of the display the window is on, 0 if unknown
 // Moves the window to the centre of that display, keeping its mode (a fullscreen window leaves fullscreen, moves and goes back).

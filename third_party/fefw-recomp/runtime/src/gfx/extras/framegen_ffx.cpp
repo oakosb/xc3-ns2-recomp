@@ -2,8 +2,6 @@
 // FSR 3 frame generation through the FidelityFX API 1.1.4 (framegen_ffx.h).
 #include "extras/framegen_ffx.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -18,6 +16,7 @@
 #include "nxrt/config.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 
 #include "../../../third_party/amd_ffx_api_fg/ffx_api.h"
 #include "../../../third_party/amd_ffx_api_fg/ffx_api_types.h"
@@ -29,30 +28,27 @@ namespace {
 
 constexpr const char* kTag = "framegen";
 
-std::wstring widen(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
-bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+bool exists(const std::string& p) { return os::file_exists(p); }
 
-// [dlss] frame_gen_dll, else upscalers\fsr3\amd_fidelityfx_vk.dll next to the executable, else the executable's folder
-std::wstring find_dll() {
+// The names the FidelityFX SDK frame generation library has on this host: amd_fidelityfx_vk.dll on Windows,
+// libamd_fidelityfx_vk.so on Linux. A path that names the other host's file is taken as it is.
+constexpr const char* const kFrameGenNames[] = {"amd_fidelityfx_vk.dll", "libamd_fidelityfx_vk.so"};
+
+// [dlss] frame_gen_dll, else upscalers/fsr3/<the library> next to the executable, else the executable's folder. UTF-8, '/' separators.
+std::string find_dll() {
     const std::string cfg = config_get_str("dlss", "frame_gen_dll", "");
-    if (!cfg.empty()) return exists(widen(cfg)) ? widen(cfg) : std::wstring();
-    wchar_t buf[MAX_PATH];
-    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    std::wstring exe(buf, n);
-    exe = exe.substr(0, exe.find_last_of(L"\\/") + 1);
-    for (const std::wstring& p : {exe + L"upscalers\\fsr3\\amd_fidelityfx_vk.dll", exe + L"amd_fidelityfx_vk.dll"})
-        if (exists(p)) return p;
+    if (!cfg.empty()) return exists(cfg) ? cfg : std::string();
+    const std::string exe = os::executable_dir();
+    if (exe.empty()) return {};
+    for (const char* name : kFrameGenNames) {
+        for (const std::string& p : {exe + "/upscalers/fsr3/" + name, exe + "/" + name})
+            if (exists(p)) return p;
+    }
     return {};
 }
 
 struct Ffx {
-    HMODULE mod = nullptr;
+    void* mod = nullptr;              // the loaded library
     PfnFfxCreateContext create = nullptr;
     PfnFfxDestroyContext destroy = nullptr;
     PfnFfxConfigure configure = nullptr;
@@ -106,21 +102,23 @@ void step(const char* what) {
 bool load() {
     Ffx& f = g();
     if (f.mod) return true;
-    const std::wstring path = find_dll();
+    const std::string path = find_dll();
     if (path.empty()) return false;
-    f.mod = LoadLibraryW(path.c_str());
+    f.mod = os::library_load(path.c_str());
     if (!f.mod) {
-        NXLOG_E(kTag, "FSR 3 frame generation: LoadLibrary of amd_fidelityfx_vk.dll failed (error %lu)", GetLastError());
+        NXLOG_E(kTag, "FSR 3 frame generation: LoadLibrary of amd_fidelityfx_vk.dll failed (error %lu)", static_cast<unsigned long>(os::last_error()));
         return false;
     }
-    f.create = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(f.mod, "ffxCreateContext"));
-    f.destroy = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(f.mod, "ffxDestroyContext"));
-    f.configure = reinterpret_cast<PfnFfxConfigure>(GetProcAddress(f.mod, "ffxConfigure"));
-    f.query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(f.mod, "ffxQuery"));
-    f.dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(f.mod, "ffxDispatch"));
+    // The SDK's entry points (a data pointer from the library becomes a function pointer).
+    auto symbol = [](void* lib, const char* name) { return reinterpret_cast<void (*)()>(os::library_symbol(lib, name)); };
+    f.create = reinterpret_cast<PfnFfxCreateContext>(symbol(f.mod, "ffxCreateContext"));
+    f.destroy = reinterpret_cast<PfnFfxDestroyContext>(symbol(f.mod, "ffxDestroyContext"));
+    f.configure = reinterpret_cast<PfnFfxConfigure>(symbol(f.mod, "ffxConfigure"));
+    f.query = reinterpret_cast<PfnFfxQuery>(symbol(f.mod, "ffxQuery"));
+    f.dispatch = reinterpret_cast<PfnFfxDispatch>(symbol(f.mod, "ffxDispatch"));
     if (!f.create || !f.destroy || !f.configure || !f.query || !f.dispatch) {
         NXLOG_E(kTag, "amd_fidelityfx_vk.dll lacks the FidelityFX API");
-        FreeLibrary(f.mod);
+        os::library_free(f.mod);
         f.mod = nullptr;
         return false;
     }
@@ -241,8 +239,10 @@ VKAPI_ATTR void VKAPI_CALL hook_hdr(VkDevice d, uint32_t n, const VkSwapchainKHR
 }
 
 void on_message(uint32_t type, const wchar_t* msg) {
-    char buf[512];
-    WideCharToMultiByte(CP_UTF8, 0, msg ? msg : L"", -1, buf, sizeof buf, nullptr, nullptr);
+    // The SDK's message is UTF-16 on Windows and UTF-32 elsewhere (wchar_t); the log takes UTF-8.
+    std::string text = msg ? os::narrow(msg) : std::string();
+    if (text.size() >= 511) text.resize(511);
+    const char* buf = text.c_str();
     if (type == FFX_API_MESSAGE_TYPE_ERROR) NXLOG_E(kTag, "FidelityFX: %s", buf);
     else NXLOG_W(kTag, "FidelityFX: %s", buf);
 }

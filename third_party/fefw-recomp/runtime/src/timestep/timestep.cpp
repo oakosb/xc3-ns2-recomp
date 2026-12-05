@@ -6,8 +6,6 @@
 #include "nxrt/kernel.h"
 #include "nxrt/timestep.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -22,6 +20,7 @@
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
 #include "nxrt/movie.h"
+#include "nxrt/os.h"
 #include "nxrt/tt.h"
 
 namespace nxrt::timestep {
@@ -120,14 +119,7 @@ namespace {
 constexpr const char* kTag = "timestep";
 
 double qpc_seconds() {
-    static const double inv = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return 1.0 / static_cast<double>(f.QuadPart);
-    }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<double>(t.QuadPart) * inv;
+    return static_cast<double>(os::qpc_ns()) * 1e-9;
 }
 
 struct G {
@@ -187,27 +179,26 @@ double clock_now() {
 }
 
 // Waits until the clock reaches target (seconds): a high-resolution timer for the bulk, a spin for the last part.
+// The waitable timer of the first caller (the main thread); a high-resolution one where the host has it.
+void* wait_timer() {
+    static void* timer = os::timer_create();
+    return timer;
+}
+
 void wait_until(double target) {
-    static HANDLE timer = [] {
-        HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        return h;
-    }();
     for (;;) {
         const double r = target - clock_now();
         if (r <= 0) return;
         if (r > 0.0012) {
             const double sleep_s = r - 0.0008;
-            if (timer) {
-                LARGE_INTEGER due;
-                due.QuadPart = -static_cast<LONGLONG>(sleep_s * 1e7);
-                if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-                    WaitForSingleObject(timer, 100);
-                    continue;
-                }
+            void* timer = wait_timer();
+            if (timer && os::timer_set(timer, -static_cast<int64_t>(sleep_s * 1e7), 0)) {
+                os::wait_one(timer, 100);
+                continue;
             }
-            Sleep(static_cast<DWORD>(std::max(1.0, sleep_s * 1000.0)));
+            os::sleep_ms(static_cast<uint32_t>(std::max(1.0, sleep_s * 1000.0)));
         } else {
-            YieldProcessor();
+            os::cpu_relax();
         }
     }
 }

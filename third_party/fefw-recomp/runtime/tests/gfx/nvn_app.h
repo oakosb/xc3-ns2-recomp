@@ -6,7 +6,7 @@
 // buffers. Scene tests build on it (tests/gfx/test_nvn_scene_*.cpp). Nothing here is game data: shaders and textures of the real
 // game are read at run time from work/ (shader_cache/corpus_code and survey/textures), never committed.
 #pragma once
-#include <windows.h>
+#include "nxrt/os.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -67,21 +67,21 @@ inline bool real_data_available() {
 
 // Host memory for pools: a pagefile-backed section viewed twice, like the runtime's heap (the back end imports the second view).
 struct HostMem {
-    HANDLE section = nullptr;
-    uint8_t* view = nullptr;
+    nxrt::os::Section section;
+    uint64_t view = 0;
     size_t size = 0;
     bool alloc(size_t n) {
         size = (n + 0xfff) & ~size_t(0xfff);
-        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, static_cast<DWORD>(static_cast<uint64_t>(size) >> 32), static_cast<DWORD>(size), nullptr);
-        if (!section) return false;
-        view = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size));
-        return view != nullptr;
+        if (!nxrt::os::section_create(&section, size)) return false;
+        // a view of the whole section, committed read-write
+        view = nxrt::os::section_view(&section, 0, size, 0, nxrt::os::kPageReadWrite, true);
+        return view != 0;
     }
     void release() {
-        if (view) UnmapViewOfFile(view);
-        if (section) CloseHandle(section);
-        view = nullptr;
-        section = nullptr;
+        if (view) nxrt::os::section_unmap(view);
+        nxrt::os::section_close(&section);
+        view = 0;
+        section = nxrt::os::Section{};
     }
 };
 
@@ -89,7 +89,7 @@ struct Pool {
     std::unique_ptr<NVNmemoryPool> obj;
     HostMem mem;
     size_t bump = 0;
-    uint8_t* base() const { return mem.view; }
+    uint8_t* base() const { return reinterpret_cast<uint8_t*>(mem.view); }
     size_t size() const { return mem.size; }
     // Bump allocation inside the pool: offset aligned to `align`.
     size_t take(size_t n, size_t align = 256) {
@@ -226,7 +226,7 @@ public:
         NVNmemoryPoolBuilder b;
         api.nvnMemoryPoolBuilderSetDevice(&b, device.get());
         api.nvnMemoryPoolBuilderSetDefaults(&b);
-        api.nvnMemoryPoolBuilderSetStorage(&b, p->mem.view, p->mem.size);
+        api.nvnMemoryPoolBuilderSetStorage(&b, reinterpret_cast<uint8_t*>(p->mem.view), p->mem.size);
         api.nvnMemoryPoolBuilderSetFlags(&b, flags);
         if (!api.nvnMemoryPoolInitialize(p->obj.get(), &b)) return nullptr;
         return p;

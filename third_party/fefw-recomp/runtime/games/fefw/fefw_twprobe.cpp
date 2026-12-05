@@ -3,6 +3,10 @@
 // starts> (0 = off): at that time the guest heap is searched for nn::ui2d::TextBox and ui::control::TextBoxEx objects (by vtable), then
 // their first 0x400 bytes are sampled every 2 ms for [fefw] tw_probe_ms (default 4000). Words that change step by step in one direction
 // while a line types are logged with their object, offset, values and change times.
+// Windows only: the watch mode records every write to a page through the vectored exception handler and the processor's trap flag
+// (a single step after each faulting write re-protects the page), which the platform layer does not offer elsewhere. On the other hosts
+// twprobe_start() answers that the probe is not available (the #else section at the end of the file).
+#if defined(_WIN32)
 #include <windows.h>
 
 #include <chrono>
@@ -479,3 +483,17 @@ void twprobe_start(uint64_t base) {
 }
 
 }  // namespace nxrt::games::fefw
+#else
+#include "nxrt/config.h"
+#include "nxrt/log.h"
+
+namespace nxrt::games::fefw {
+
+// The typewriter probe's watch mode needs the Windows debugger facilities (the vectored exception handler and the trap flag).
+void twprobe_start(uint64_t) {
+    if (config_get_double("fefw", "tw_probe", 0.0) > 0 || config_get_int("fefw", "tw_hooks", 0) != 0)
+        NXLOG_I("fefw.twprobe", "the typewriter probe is a Windows-only debug tool: [fefw] tw_probe and tw_hooks are ignored here");
+}
+
+}  // namespace nxrt::games::fefw
+#endif  // defined(_WIN32)

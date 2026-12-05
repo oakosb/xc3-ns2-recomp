@@ -5,7 +5,17 @@
 
 #include "nxrt/symbols.h"
 
-#include <windows.h>
+#include "nxrt/os.h"
+#include "os_test_util.h"
+
+#if !defined(_WIN32)
+#include <dlfcn.h>   // dladdr: the load base of the executable and of the C library (GetModuleHandleA on Windows)
+#endif
+
+// A second module of this process with a known function: kernel32 on Windows, the C library on Linux.
+void* other_module();
+const void* other_module_function();
+const char* other_module_name();   // the name symbols_lookup reports for it
 
 #include <algorithm>
 #include <atomic>
@@ -19,7 +29,7 @@
 NXTEST_GROUP(symbols)
 
 // Marker resolved by the real-map case. extern "C" keeps its name undecorated in the map.
-extern "C" __declspec(noinline) int nxrt_symtest_marker(volatile int* p) {
+extern "C" NXRT_NOINLINE int nxrt_symtest_marker(volatile int* p) {
     *p += 1;
     return *p;
 }
@@ -27,13 +37,18 @@ extern "C" __declspec(noinline) int nxrt_symtest_marker(volatile int* p) {
 namespace {
 
 // Distinct bodies, so ICF cannot fold them into one address.
-__declspec(noinline) int symtest_f0(volatile int* p) { *p += 2; return *p; }
-__declspec(noinline) int symtest_f1(volatile int* p) { *p += 3; return *p; }
-__declspec(noinline) int symtest_f2(volatile int* p) { *p += 5; return *p; }
-__declspec(noinline) int symtest_f3(volatile int* p) { *p += 7; return *p; }
-__declspec(noinline) int symtest_f4(volatile int* p) { *p += 9; return *p; }
+NXRT_NOINLINE int symtest_f0(volatile int* p) { *p += 2; return *p; }
+NXRT_NOINLINE int symtest_f1(volatile int* p) { *p += 3; return *p; }
+NXRT_NOINLINE int symtest_f2(volatile int* p) { *p += 5; return *p; }
+NXRT_NOINLINE int symtest_f3(volatile int* p) { *p += 7; return *p; }
+NXRT_NOINLINE int symtest_f4(volatile int* p) { *p += 9; return *p; }
 
 constexpr uint64_t kPreferred = 0x140000000ull;
+// A map file that exists on no host.
+const char* missing_map_path() {
+    static const std::string p = nxtest::temp_path("no-such-dir") + "/nope.map";
+    return p.c_str();
+}
 constexpr const char* kFailMangled =
     "?fail@nxtest@@YAXPEBDH0AEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z";
 
@@ -42,15 +57,22 @@ uint64_t fn_addr(F* f) {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f));
 }
 
-uint64_t exe_base() {
-    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)));
+// The load base of the module that holds `addr` (the executable's for a function of this file).
+inline uint64_t module_base_of(const void* addr) {
+#if defined(_WIN32)
+    HMODULE h = nullptr;
+    return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              reinterpret_cast<const char*>(addr), &h)
+               ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h))
+               : 0ull;
+#else
+    Dl_info info{};
+    return dladdr(addr, &info) ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info.dli_fbase)) : 0ull;
+#endif
 }
+uint64_t exe_base() { return module_base_of(reinterpret_cast<const void*>(&nxrt_symtest_marker)); }
 
-std::string exe_path() {
-    char b[1024];
-    DWORD n = GetModuleFileNameA(nullptr, b, sizeof b);
-    return std::string(b, n);
-}
+std::string exe_path() { return nxtest::exe_path(); }
 
 std::string exe_name() {
     std::string p = exe_path();
@@ -111,6 +133,31 @@ std::string make_map(const std::vector<Sym>& publics, const std::vector<Sym>& st
 
 }  // namespace
 
+// kernel32 on Windows (a real module at a real address, loaded by the loader); the C library on Linux, loaded here the way the
+// runtime loads a library (os::library_load). Either stays loaded for the rest of the run: a module base must not be reused.
+void* other_module() {
+#if defined(_WIN32)
+    return GetModuleHandleA("kernel32.dll");
+#else
+    static void* lib = nxrt::os::library_load("libc.so.6");
+    return lib;
+#endif
+}
+const void* other_module_function() {
+#if defined(_WIN32)
+    return reinterpret_cast<const void*>(GetProcAddress(static_cast<HMODULE>(other_module()), "Sleep"));
+#else
+    return static_cast<const void*>(nxrt::os::library_symbol(other_module(), "strcmp"));
+#endif
+}
+const char* other_module_name() {
+#if defined(_WIN32)
+    return "kernel32.dll";
+#else
+    return "libc.so.6";
+#endif
+}
+
 NXTEST(fabricated_map_counts_and_exact_lookups) {
     const uint64_t f0 = fn_addr(&symtest_f0), f1 = fn_addr(&symtest_f1), f2 = fn_addr(&symtest_f2);
     const uint64_t f3 = fn_addr(&symtest_f3), f4 = fn_addr(&symtest_f4);
@@ -151,7 +198,7 @@ NXTEST(undecorates_msvc_names) {
 }
 
 NXTEST(real_map_resolves_marker) {
-    if (GetFileAttributesA(map_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!nxtest::file_exists(map_path())) {
         nxtest::skip("no map");
         return;
     }
@@ -173,16 +220,23 @@ NXTEST(real_map_resolves_marker) {
     CHECK_EQ(in.sym_offset, 4u);
 }
 
-NXTEST(kernel32_address_reports_module_without_symbol) {
-    HMODULE k = GetModuleHandleA("kernel32.dll");
+NXTEST(other_module_address_reports_the_module) {
+    void* k = other_module();
     REQUIRE(k != nullptr);
-    FARPROC p = GetProcAddress(k, "Sleep");
+    const void* p = other_module_function();
     REQUIRE(p != nullptr);
     auto s = nxrt::symbols_lookup(fn_addr(p));
     const std::string m = lower(s.module);
-    CHECK(m == "kernel32.dll" || m == "kernelbase.dll");
-    CHECK(s.symbol.empty());
+    CHECK(m == lower(other_module_name()));
+    // No map is loaded for the module, so nothing comes from a map. Windows names nothing without one; Linux's dladdr
+    // resolves exported symbols from the module's own table, so it may name the function.
     CHECK(!s.from_map);
+#if defined(_WIN32)
+    CHECK(s.symbol.empty());
+#else
+    CHECK(s.symbol.empty() || s.symbol == "strcmp");
+#endif
+    CHECK_EQ(s.offset, fn_addr(p) - module_base_of(p));
 }
 
 NXTEST(null_and_top_addresses_report_unknown_module) {
@@ -195,7 +249,7 @@ NXTEST(null_and_top_addresses_report_unknown_module) {
 }
 
 NXTEST(missing_map_file_gives_zero_and_module_offset_only) {
-    CHECK_EQ(nxrt::symbols_load_map("Z:\\nxrt-no-such-dir\\nope.map"), 0u);
+    CHECK_EQ(nxrt::symbols_load_map(missing_map_path()), 0u);
     CHECK_EQ(nxrt::symbols_count(), 0u);
     const uint64_t a = fn_addr(&nxrt_symtest_marker);
     auto s = nxrt::symbols_lookup(a);
@@ -280,11 +334,12 @@ NXTEST(guest_names_rename_the_maps_lifted_entries) {
 // a real module at a real address, with a map a test can fabricate.
 
 NXTEST(image_map_names_frames_in_another_module) {
-    HMODULE k = GetModuleHandleA("kernel32.dll");
+    void* k = other_module();
     REQUIRE(k != nullptr);
-    FARPROC p = GetProcAddress(k, "Sleep");
+    const void* p = other_module_function();
     REQUIRE(p != nullptr);
-    const uint64_t base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k));
+    const uint64_t base = module_base_of(p);
+    REQUIRE(base != 0);
     const uint64_t addr = fn_addr(p);
     // The map assumes the base Windows actually used, which is what a DLL map written for its preferred base looks like
     // once the loader has placed it somewhere else: only the Rva+Base column matters, and it is relative to that base.
@@ -296,7 +351,7 @@ NXTEST(image_map_names_frames_in_another_module) {
     CHECK(s.from_map);
     CHECK_EQ(s.sym_offset, 0u);
     CHECK_EQ(s.offset, addr - base);
-    CHECK(lower(s.module) == "kernel32.dll");
+    CHECK(lower(s.module) == lower(other_module_name()));
     auto in = nxrt::symbols_lookup(addr + 4);
     CHECK_EQ(in.symbol, std::string("sleep_marker"));
     CHECK_EQ(in.sym_offset, 4u);
@@ -313,11 +368,12 @@ NXTEST(image_map_names_frames_in_another_module) {
 NXTEST(image_map_leaves_the_exe_table_alone) {
     const uint64_t a = fn_addr(&nxrt_symtest_marker);
     nxrt::symbols_load_map_text(make_map({{"nxrt_symtest_marker", a}}));
-    HMODULE k = GetModuleHandleA("kernel32.dll");
+    void* k = other_module();
     REQUIRE(k != nullptr);
-    FARPROC p = GetProcAddress(k, "Sleep");
+    const void* p = other_module_function();
     REQUIRE(p != nullptr);
-    const uint64_t base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k));
+    const uint64_t base = module_base_of(p);
+    REQUIRE(base != 0);
     CHECK_EQ(nxrt::symbols_load_image_map_text(k, make_map_at({{"sleep_marker", fn_addr(p)}}, {}, base, base)), 1u);
 
     CHECK_EQ(nxrt::symbols_lookup(a).symbol, std::string("nxrt_symtest_marker"));
@@ -325,7 +381,7 @@ NXTEST(image_map_leaves_the_exe_table_alone) {
     // The report names the maps, one entry per module: the start-up log line is built from it. The module name comes
     // from GetModuleFileNameA, which reports the on-disk casing (KERNEL32.DLL), so the comparison is case-folded.
     const std::string report = lower(nxrt::symbols_maps_report());
-    CHECK(report.find("kernel32.dll: 1 symbols from (map text)") != std::string::npos);
+    CHECK(report.find(lower(std::string(other_module_name()) + ": 1 symbols from (map text)")) != std::string::npos);
     CHECK(report.find(lower(exe_name()) + ": 1 symbols from") != std::string::npos);
 
     nxrt::symbols_load_image_map_text(k, std::string());
@@ -333,9 +389,9 @@ NXTEST(image_map_leaves_the_exe_table_alone) {
 }
 
 NXTEST(image_map_of_another_build_is_refused) {
-    HMODULE k = GetModuleHandleA("kernel32.dll");
+    void* k = other_module();
     REQUIRE(k != nullptr);
-    if (GetFileAttributesA(map_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!nxtest::file_exists(map_path())) {
         nxtest::skip("no map");
         return;
     }
@@ -343,15 +399,15 @@ NXTEST(image_map_of_another_build_is_refused) {
     // that names the wrong image is worse than an offset (a five-day-old xc2_rt.map beside a fresh DLL, 2026-12-01).
     CHECK_EQ(nxrt::symbols_load_image_map(k, map_path().c_str()), 0u);
     CHECK_EQ(nxrt::symbols_image_count(), 0u);
-    FARPROC p = GetProcAddress(k, "Sleep");
+    const void* p = other_module_function();
     REQUIRE(p != nullptr);
     CHECK(nxrt::symbols_lookup(fn_addr(p)).symbol.empty());
 }
 
 NXTEST(image_map_missing_file_leaves_module_unnamed) {
-    HMODULE k = GetModuleHandleA("kernel32.dll");
+    void* k = other_module();
     REQUIRE(k != nullptr);
-    CHECK_EQ(nxrt::symbols_load_image_map(k, "Z:\\nxrt-no-such-dir\\nope.map"), 0u);
+    CHECK_EQ(nxrt::symbols_load_image_map(k, missing_map_path()), 0u);
     CHECK_EQ(nxrt::symbols_image_count(), 0u);
 }
 

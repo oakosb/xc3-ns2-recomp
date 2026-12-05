@@ -4,8 +4,6 @@
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
 #include "fs_volume.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -16,6 +14,7 @@
 #include <sstream>
 
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 #include "nxrt/write_watch.h"
 #include "save_backup.h"
 
@@ -40,30 +39,20 @@ std::string parent_of(const std::string& path) {
     return i == 0 || i == std::string::npos ? std::string("/") : path.substr(0, i);
 }
 
-// Positioned I/O on a Win32 handle (several threads may call it at once).
+// Positioned I/O on a host file (several threads may call it at once).
 class HostFile final : public VFile {
 public:
-    HostFile(HANDLE h, uint32_t mode) : h_(h), mode_(mode) {}
-    ~HostFile() override {
-        if (h_ != INVALID_HANDLE_VALUE) CloseHandle(h_);
-    }
+    HostFile(os::File&& h, uint32_t mode) : h_(std::move(h)), mode_(mode) {}
     uint32_t read(int64_t offset, void* dst, uint64_t size, uint64_t* got) override {
         *got = 0;
         if (offset < 0) return rc::kOutOfRange;
         if (!(mode_ & kModeRead)) return rc::kReadNotPermitted;
         uint8_t* d = static_cast<uint8_t*>(dst);
-        const mem::ww::OsWriteScope ws(d, size);   // ReadFile fails on a page the write tracker made read-only
+        const mem::ww::OsWriteScope ws(d, size);   // the host read fails on a page the write tracker made read-only
         while (size) {
-            const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(size, 0x40000000));
-            OVERLAPPED ov{};
-            ov.Offset = static_cast<DWORD>(static_cast<uint64_t>(offset) & 0xFFFFFFFFu);
-            ov.OffsetHigh = static_cast<DWORD>(static_cast<uint64_t>(offset) >> 32);
-            DWORD n = 0;
-            if (!ReadFile(h_, d, chunk, &n, &ov)) {
-                if (GetLastError() == ERROR_HANDLE_EOF) break;
-                return rc::kGenericFailure;
-            }
-            if (n == 0) break;
+            const size_t chunk = static_cast<size_t>(std::min<uint64_t>(size, 0x40000000));
+            const size_t n = h_.read_at(static_cast<uint64_t>(offset), d, chunk);
+            if (n == 0) break;   // the end of the file (a short read is the same)
             *got += n;
             d += n;
             offset += n;
@@ -79,75 +68,63 @@ public:
         get_size(&cur);
         if (static_cast<uint64_t>(offset) + size > static_cast<uint64_t>(cur) && !(mode_ & kModeAppend)) return rc::kNoAppend;
         const uint8_t* s = static_cast<const uint8_t*>(src);
-        const mem::ww::OsReadScope rs(s, size);   // WriteFile fails on a page the write tracker guarded (a deferred GPU result)
+        const mem::ww::OsReadScope rs(s, size);   // the host write fails on a page the write tracker guarded (a deferred GPU result)
         while (size) {
-            const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(size, 0x40000000));
-            OVERLAPPED ov{};
-            ov.Offset = static_cast<DWORD>(static_cast<uint64_t>(offset) & 0xFFFFFFFFu);
-            ov.OffsetHigh = static_cast<DWORD>(static_cast<uint64_t>(offset) >> 32);
-            DWORD n = 0;
-            if (!WriteFile(h_, s, chunk, &n, &ov) || n == 0) return rc::kGenericFailure;
+            const size_t chunk = static_cast<size_t>(std::min<uint64_t>(size, 0x40000000));
+            const size_t n = h_.write_at(static_cast<uint64_t>(offset), s, chunk);
+            if (n == 0) return rc::kGenericFailure;
             s += n;
             offset += n;
             size -= n;
         }
         return 0;
     }
-    uint32_t flush() override { return (mode_ & kModeWrite) ? (FlushFileBuffers(h_) ? 0 : rc::kGenericFailure) : 0; }
+    uint32_t flush() override { return (mode_ & kModeWrite) ? (h_.flush() ? 0 : rc::kGenericFailure) : 0; }
     uint32_t set_size(int64_t size) override {
         if (!(mode_ & kModeWrite)) return rc::kWriteNotPermitted;
         if (size < 0) return rc::kOutOfRange;
         std::lock_guard<std::mutex> lk(size_mu_);
-        LARGE_INTEGER li;
-        li.QuadPart = size;
-        if (!SetFilePointerEx(h_, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h_)) return rc::kGenericFailure;
-        return 0;
+        return h_.resize(static_cast<uint64_t>(size)) ? 0 : rc::kGenericFailure;
     }
     uint32_t get_size(int64_t* size) override {
-        LARGE_INTEGER li;
-        if (!GetFileSizeEx(h_, &li)) return rc::kGenericFailure;
-        *size = li.QuadPart;
+        const uint64_t n = h_.size();
+        if (n == os::File::kInvalid) return rc::kGenericFailure;
+        *size = static_cast<int64_t>(n);
         return 0;
     }
 
 private:
-    HANDLE h_;
+    os::File h_;
     uint32_t mode_;
     std::mutex size_mu_;
 };
 
-HANDLE open_host(const stdfs::path& p, bool write, DWORD disposition) {
-    return CreateFileW(p.c_str(), write ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                       nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+// Opens a host file: read-only, or read+write without creating it (it must exist).
+bool open_host(os::File* out, const stdfs::path& p, bool write) {
+    return out->open(to_u8(p), write ? 'o' : 'r');
 }
 
-bool pid_alive(DWORD pid) {
-    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    if (!p) return GetLastError() == ERROR_ACCESS_DENIED;
-    const bool alive = WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
-    CloseHandle(p);
-    return alive;
-}
+bool pid_alive(uint32_t pid) { return os::process_alive(pid); }
 
 // A mutex shared by every process that opens the same save folder: commit and recovery do not interleave.
 class RootLock {
 public:
     explicit RootLock(const std::string& root) {
-        size_t h = std::hash<std::string>{}(root);
-        wchar_t name[64];
-        std::swprintf(name, 64, L"nxrt_save_%016llx", static_cast<unsigned long long>(h));
-        m_ = CreateMutexW(nullptr, FALSE, name);
-        if (m_) WaitForSingleObject(m_, INFINITE);
+        const size_t h = std::hash<std::string>{}(root);
+        char name[64];
+        std::snprintf(name, sizeof name, "nxrt_save_%016llx", static_cast<unsigned long long>(h));
+        m_ = os::mutex_create(false, name);
+        if (m_) os::mutex_wait(m_, os::kInfinite);
     }
     ~RootLock() {
         if (m_) {
-            ReleaseMutex(m_);
-            CloseHandle(m_);
+            os::mutex_release(m_);
+            os::wait_close(m_);
         }
     }
 
 private:
-    HANDLE m_ = nullptr;
+    void* m_ = nullptr;
 };
 
 // Applies a decided commit. Marker lines: "W <work folder>", "R <committed folder>", then "D rel" (delete), "M rel" (make folder),
@@ -380,8 +357,8 @@ Volume::Volume(const std::string& root, bool journal, bool read_only, uint64_t c
         stdfs::create_directories(s.root, ec);
         recover(root);
         s.marker = stdfs::path(s.root.string() + ".commit");
-        s.work = stdfs::path(s.root.string() + ".work." + std::to_string(GetCurrentProcessId()));
-        s.journal_file = stdfs::path(s.root.string() + ".journal." + std::to_string(GetCurrentProcessId()));
+        s.work = stdfs::path(s.root.string() + ".work." + std::to_string(os::process_id()));
+        s.journal_file = stdfs::path(s.root.string() + ".journal." + std::to_string(os::process_id()));
         stdfs::remove_all(s.work, ec);   // a second open in this process starts from the committed state
         stdfs::create_directories(s.work, ec);
         s.ok = stdfs::is_directory(s.root, ec) && stdfs::is_directory(s.work, ec);
@@ -429,8 +406,8 @@ void Volume::recover(const std::string& root_s) {
         const std::string tail = name.substr(stem.size());
         const bool is_work = tail.rfind(".work.", 0) == 0, is_journal = tail.rfind(".journal.", 0) == 0;
         if (!is_work && !is_journal) continue;
-        const DWORD pid = static_cast<DWORD>(std::strtoul(tail.c_str() + (is_work ? 6 : 9), nullptr, 10));
-        if (!pid || pid == GetCurrentProcessId() || pid_alive(pid)) continue;
+        const uint32_t pid = static_cast<uint32_t>(std::strtoul(tail.c_str() + (is_work ? 6 : 9), nullptr, 10));
+        if (!pid || pid == os::process_id() || pid_alive(pid)) continue;
         std::error_code e2;
         stdfs::remove_all(it->path(), e2);
         NXLOG_I("fs", "uncommitted %s of process %lu discarded (%s)", is_work ? "work folder" : "journal", static_cast<unsigned long>(pid), name.c_str());
@@ -444,15 +421,18 @@ uint32_t Volume::create_file(const std::string& path, int64_t size) {
     if (path == "/") return rc::kPathAlreadyExists;
     if (p_->lookup(path).exists) return rc::kPathAlreadyExists;
     if (const uint32_t r = p_->ensure_parents(path)) return r;
-    HANDLE h = open_host(p_->wpath(path), true, CREATE_NEW);
-    if (h == INVALID_HANDLE_VALUE) return rc::kGenericFailure;
+    // CREATE_NEW: the file must not exist before it is made (the lookup above said so; a file that appeared meanwhile is an error).
+    // os::File has no create-only-if-absent mode, so the existence check and the open are two steps here where Win32 made them one.
+    // Within a process they cannot interleave (p_->mu is held); two processes creating the same path at once in one save folder are
+    // not excluded by this (the commit lock, RootLock, is not taken on this path).
+    os::File h;
+    const std::string host_path = to_u8(p_->wpath(path));
+    if (os::file_exists(host_path) || !h.open(host_path, 'a')) return rc::kGenericFailure;
     uint32_t r = 0;
     if (size) {
-        LARGE_INTEGER li;
-        li.QuadPart = size;
-        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) r = rc::kGenericFailure;
+        if (!h.resize(static_cast<uint64_t>(size))) r = rc::kGenericFailure;
     }
-    CloseHandle(h);
+    h.close();
     p_->tomb.erase(path);   // harmless when absent; a re-created path is served from the work layer
     return r;
 }
@@ -573,9 +553,9 @@ uint32_t Volume::open_file(const std::string& path, uint32_t mode, std::shared_p
         if (const uint32_t r = p_->materialize_file(path)) return r;
         host = p_->wpath(path);
     }
-    HANDLE h = open_host(host, write, OPEN_EXISTING);
-    if (h == INVALID_HANDLE_VALUE) return rc::kPathNotFound;
-    *out = std::make_shared<HostFile>(h, mode);
+    os::File h;
+    if (!open_host(&h, host, write)) return rc::kPathNotFound;
+    *out = std::make_shared<HostFile>(std::move(h), mode);
     return 0;
 }
 
@@ -588,15 +568,12 @@ uint32_t Volume::file_times(const std::string& path, FileTimes* out) {
     std::lock_guard<std::mutex> lk(p_->mu);
     const Impl::Found f = p_->lookup(path);
     if (!f.exists) return rc::kPathNotFound;
-    WIN32_FILE_ATTRIBUTE_DATA d;
-    if (!GetFileAttributesExW(f.host.c_str(), GetFileExInfoStandard, &d)) return rc::kGenericFailure;
-    auto posix = [](const FILETIME& ft) {
-        const uint64_t t = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-        return static_cast<int64_t>(t / 10000000ull) - 11644473600ll;
-    };
-    out->created = posix(d.ftCreationTime);
-    out->modified = posix(d.ftLastWriteTime);
-    out->accessed = posix(d.ftLastAccessTime);
+    uint64_t created = 0, accessed = 0, modified = 0;   // 100 ns since 1601
+    if (!os::file_times_100ns(to_u8(f.host), &created, &accessed, &modified)) return rc::kGenericFailure;
+    auto posix = [](uint64_t t) { return static_cast<int64_t>(t / 10000000ull) - 11644473600ll; };
+    out->created = posix(created);
+    out->modified = posix(modified);
+    out->accessed = posix(accessed);
     out->valid = true;
     return 0;
 }
@@ -628,10 +605,10 @@ uint32_t Volume::commit() {
             dirs.push_back(g);
         } else {
             files.push_back(g);
-            HANDLE h = CreateFileW(it->path().c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
-                FlushFileBuffers(h);
-                CloseHandle(h);
+            os::File h;
+            if (h.open(to_u8(it->path()), 'o')) {
+                h.flush();
+                h.close();
             }
         }
     }
@@ -655,13 +632,13 @@ uint32_t Volume::commit() {
         if (!j) return rc::kGenericFailure;
     }
     {
-        HANDLE h = CreateFileW(s.journal_file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            FlushFileBuffers(h);
-            CloseHandle(h);
+        os::File h;
+        if (h.open(to_u8(s.journal_file), 'o')) {
+            h.flush();
+            h.close();
         }
     }
-    if (!MoveFileExW(s.journal_file.c_str(), s.marker.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return rc::kGenericFailure;
+    if (!os::file_move_replace(to_u8(s.journal_file), to_u8(s.marker))) return rc::kGenericFailure;
     if (g_crash_point == 1) return rc::kGenericFailure;   // decided, nothing applied
 
     // Phase 2: apply. A crash in here is repaired by the next recover().

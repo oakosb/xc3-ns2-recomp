@@ -779,11 +779,14 @@ void setup_hid(ipc::Service& svc) {
         st().touch_active = true;
         return 0;
     });
-    svc.add_cmd(21, "ActivateMouse", [](ipc::Request&, ipc::Response&) -> uint32_t {
+    const auto activate_mouse = [](ipc::Request&, ipc::Response&) -> uint32_t {
         std::lock_guard<std::mutex> lk(st().mu);
         st().mouse_active = true;
         return 0;
-    });
+    };
+    svc.add_cmd(21, "ActivateMouse", activate_mouse);
+    // The Switch 2 SDK's nn::hid::InitializeMouse uses the same mouse sampling path.
+    svc.add_cmd(3150, "InitializeMouse", activate_mouse);
     svc.add_cmd(31, "ActivateKeyboard", [](ipc::Request&, ipc::Response&) -> uint32_t {
         std::lock_guard<std::mutex> lk(st().mu);
         st().keyboard_active = true;

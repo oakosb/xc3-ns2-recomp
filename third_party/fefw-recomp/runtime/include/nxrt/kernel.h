@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "nxrt/abi.h"
+#include "nxrt/os.h"
 
 namespace nxrt::kernel {
 
@@ -97,20 +98,22 @@ struct KThread : KObject {
     int prio = 44;                      // HOS priority 0 (highest) .. 63; applications use 28..59 (nn::os 0..31 = prio - 28)
     int ideal_core = 0;                 // console core 0..2 the thread prefers (-1 none)
     uint64_t core_mask = 1;             // console cores the thread may run on (bit n = core n)
-    void* host_handle = nullptr;        // Win32 thread handle (owned by the thread object)
-    uint32_t host_tid = 0;
+    void* host_handle = nullptr;        // host thread handle (os::Thread::native_handle or os::thread_handle_current) for placement, waits and suspension
+    void* host_thread = nullptr;        // the os::Thread that runs this thread when the runtime started it (thread.cpp owns it); null for the adopted main thread
+    uint32_t host_tid = 0;              // os::current_thread_id()
     bool started = false, cancel_sync = false;
     std::atomic<bool> exited{false};    // written under the kernel lock (thread_mark_exited), read under the thread-list lock and elsewhere
     std::atomic<bool> aged{false};      // starvation guard (starvation_guard.cpp): the host leaves this thread ready, so its yields keep the processor
     std::atomic<uint64_t> host_affinity{0};   // the host affinity mask sched_apply (or a starvation boost) last gave the host thread
     std::atomic<int> last_proc{-1};     // host processor the thread was on at its last SVC (svc_dispatch), for the starvation line
+    std::atomic<uint32_t> kernel_waits{0};   // > 0 while the thread sleeps in a kernel wait (kernel_sync.cpp); read without the kernel lock by the starvation guard
     int occ_group = 0;                  // [kernel] occupancy (occupancy.cpp): 0 none, 1 main, 2.. a named game pool; set before the thread starts
     // wait state, protected by the kernel lock (kernel_sync.cpp)
     bool wake = false;
     uint32_t wait_result = 0;
     uint64_t wait_mutex = 0, wait_key = 0, wait_addr = 0;
     uint32_t wait_tag = 0;
-    void* cv_storage[1] = {nullptr};    // CONDITION_VARIABLE is pointer sized: this thread's own wake-up (kernel_sync.cpp)
+    os::CondVar cv_storage{};          // this thread's own wake-up (kernel_sync.cpp); zero-initialised storage is a valid condition variable
     std::weak_ptr<KThread> self;
     ~KThread() override;                // closes host_handle
     ObjType type() const override { return ObjType::Thread; }
@@ -157,7 +160,7 @@ struct SchedInfo {
     int slot = -1;                       // processor slot taken (-1: shared / explicit mask)
 };
 SchedInfo sched_info();                  // initialises on first use
-int sched_host_priority(int hos_prio);   // THREAD_PRIORITY_* for a HOS priority under the model (nn::os prio = hos - 28)
+int sched_host_priority(int hos_prio);   // a host thread priority on the os::scale (-15 idle .. 15 time critical) for a HOS priority under the model (nn::os prio = hos - 28)
 // Which console core the calling thread is on right now: the core of its host processor (strict), or its ideal core (soft, or off-model processor).
 int sched_current_core();
 // Process priority class. [sched] priority_class = auto | high | above_normal | normal (default auto: high when `interactive`, i.e. a person
@@ -176,7 +179,7 @@ void install_busy_mutex_hle();           // nn::os::LockBusyMutex as host code t
 void sched_reset_for_tests();            // forget the slot and re-read the config at the next sched_info()
 
 // ---- time --------------------------------------------------------------------------------------------------------------------
-uint64_t system_tick();                  // the console tick (tick_hz()), from QueryPerformanceCounter
+uint64_t system_tick();                  // the console tick (tick_hz()), from os::qpc_ticks
 constexpr uint64_t kTickHzSwitch1 = 19200000;   // Switch 1 system tick (CNTFRQ_EL0)
 constexpr uint64_t kTickHzSwitch2 = 31250000;   // Switch 2 system tick (SDK 20.5 for Switch 2 uses 31.25 MHz)
 uint64_t tick_hz();                      // the registered game's platform tick frequency

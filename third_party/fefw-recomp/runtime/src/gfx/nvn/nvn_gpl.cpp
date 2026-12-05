@@ -36,20 +36,11 @@
 #include <unordered_map>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 #include "nxrt/overlay.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_pipeline.h"
@@ -348,32 +339,22 @@ VkPipeline build_fo(const GraphicsKey& key) {
 
 // A draw that needs a part a background thread is still building waits for that thread, which runs at below-normal priority and in efficiency mode:
 // on a busy PC it can starve for a long time, and the frame with it. The waiting draw lends the builder normal priority and full speed until it
-// is done (priority inheritance).
-#if defined(_WIN32)
+// is done (priority inheritance). The handle is the thread's own, valid from other threads (os::thread_handle_current); it is
+// never closed on purpose: the host drops it when the thread ends.
 struct SelfHandle {
-    HANDLE h = nullptr;
-    ~SelfHandle() { if (h) CloseHandle(h); }
-    HANDLE get() {
-        if (!h) h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
+    void* h = nullptr;
+    void* get() {
+        if (!h) h = os::thread_handle_current();
         return h;
     }
 };
 thread_local SelfHandle t_self;
 void boost_thread(void* handle) {
     if (!handle) return;
-    HANDLE h = static_cast<HANDLE>(handle);
-    SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
-    THREAD_POWER_THROTTLING_STATE st = {};
-    st.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
-    st.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
-    st.StateMask = 0;                                    // explicitly not throttled
-    SetThreadInformation(h, ThreadPowerThrottling, &st, sizeof st);
+    os::set_thread_priority_handle(handle, os::kPriorityAboveNormal);
+    os::set_thread_power_throttling_handle(handle, false);   // explicitly not throttled: full speed
 }
 void* self_handle() { return t_self.get(); }
-#else
-void boost_thread(void*) {}
-void* self_handle() { return nullptr; }
-#endif
 
 // ---- the part cache -------------------------------------------------------------------------------------------------------------
 // The part for `key`: from the cache, from a build in flight (waits for it) or built here. `render` = called by a draw (counted apart from
@@ -644,25 +625,15 @@ void learn_raster(const RasterKey& r) {
 }  // namespace
 
 void set_compile_thread_priority(bool background) {
-#if defined(_WIN32)
     static const std::string mode = config_get_str("nvn", "compile_priority", "below");
-    int p = THREAD_PRIORITY_BELOW_NORMAL;
-    if (mode == "normal") p = THREAD_PRIORITY_NORMAL;
-    else if (mode == "idle") p = THREAD_PRIORITY_IDLE;
-    SetThreadPriority(GetCurrentThread(), p);
+    int p = os::kPriorityBelowNormal;
+    if (mode == "normal") p = os::kPriorityNormal;
+    else if (mode == "idle") p = os::kPriorityIdle;
+    os::set_thread_priority(p);
     // Efficiency mode (EcoQoS): Windows runs the thread on the efficiency cores of a hybrid CPU and at a lower clock elsewhere, so a burst of
     // shader compiles does not take the fast cores from the game's own threads. Not for the shader preparation, which wants all the speed.
     static const bool eco = config_get_bool("nvn", "compile_eco", true);
-    if (background && eco) {
-        THREAD_POWER_THROTTLING_STATE st = {};
-        st.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
-        st.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
-        st.StateMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
-        SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &st, sizeof st);
-    }
-#else
-    (void)background;
-#endif
+    if (background && eco) os::set_thread_power_throttling(true);
 }
 
 bool gpl_active() {

@@ -5,8 +5,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/log.h"
-
-#include <windows.h>
+#include "nxrt/os.h"
 
 #include <algorithm>
 #include <cctype>
@@ -26,16 +25,14 @@ std::string lower_trimmed(std::string s) {
     return s;
 }
 
-// An SMBIOS string: HKLM\HARDWARE\DESCRIPTION\System\BIOS (Windows; Wine's wineboot fills it from SMBIOS), else the Linux DMI file
-// through Wine's Z: drive (on Windows that path does not exist).
+// An SMBIOS string: the SystemVendor / SystemProductName / SystemFamily values of HKLM\HARDWARE\DESCRIPTION\System\BIOS (Windows; Wine's
+// wineboot fills them from SMBIOS), which is the same table as the Linux DMI files under /sys/class/dmi/id/ (product_name, product_family).
 std::string smbios(const char* value, const char* dmi_file) {
-    char buf[128] = {};
-    DWORD n = sizeof buf;
-    if (RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\BIOS", value, RRF_RT_REG_SZ, nullptr, buf, &n) == ERROR_SUCCESS)
-        return lower_trimmed(buf);
-    std::ifstream f(std::string("Z:\\sys\\class\\dmi\\id\\") + dmi_file);
-    std::string s;
-    if (f && std::getline(f, s)) return lower_trimmed(s);
+    std::string s = os::bios_string(value);
+    if (!s.empty()) return lower_trimmed(s);
+    std::ifstream f(std::string("/sys/class/dmi/id/") + dmi_file);
+    std::string line;
+    if (f && std::getline(f, line)) return lower_trimmed(line);
     return {};
 }
 
@@ -43,9 +40,8 @@ bool detect(std::string* why) {
     const std::string forced = lower_trimmed(config_get_str("host", "handheld", "auto"));
     if (forced == "1" || forced == "on" || forced == "true" || forced == "yes") return *why = "[host] handheld = on", true;
     if (forced == "0" || forced == "off" || forced == "false" || forced == "no") return *why = "[host] handheld = off", false;
-    char env[16] = {};
-    const DWORD n = GetEnvironmentVariableA("SteamDeck", env, sizeof env);
-    if (n > 0 && n < sizeof env && lower_trimmed(std::string(env, n)) == "1") return *why = "Steam's SteamDeck=1", true;
+    const std::string deck = os::env_var("SteamDeck");
+    if (lower_trimmed(deck) == "1") return *why = "Steam's SteamDeck=1", true;
     const std::string product = smbios("SystemProductName", "product_name"), family = smbios("SystemFamily", "product_family");
     // Steam Deck LCD / OLED. The Go S's product names are SKU codes (83N6, ...), its family names the model: "Legion Go S 8APU1".
     if (product == "jupiter" || product == "galileo" || family.rfind("legion go s", 0) == 0) return *why = "board " + product + " / " + family, true;

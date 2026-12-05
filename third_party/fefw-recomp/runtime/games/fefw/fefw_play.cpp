@@ -31,22 +31,24 @@
 #include <mutex>
 #include <thread>
 
-#include <windows.h>
-
 #include "nxrt/config.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/os.h"
 #include "nxrt/movie_vdec.h"
 #include "nxrt/tt.h"
 
 // Profile-guided builds of the lifted modules (notes/perf.md): modules compiled with -fprofile-instr-generate bring in the profile runtime,
-// whose writer runs at exit, but a test run ends with TerminateProcess. When that runtime is linked the run's exit writes the counters
-// first; other builds link the stub in its place.
+// whose writer runs at exit, but a test run ends with the process being terminated. When that runtime is linked the run's exit writes
+// the counters first; other builds link the stub in its place. The MSVC linker takes the stub through /alternatename; with the clang
+// driver a profile-guided module brings its own profile runtime, which defines the function, and nothing else references it.
 extern "C" int __llvm_profile_write_file(void);
 extern "C" int nxrt_no_profile_write(void) { return -1; }
+#if defined(_MSC_VER)
 #pragma comment(linker, "/alternatename:__llvm_profile_write_file=nxrt_no_profile_write")
+#endif
 
 namespace nxrt::games::fefw {
 
@@ -142,11 +144,7 @@ void hook_step_choice(::Ctx* c, uint64_t, void*) {
         }
     }
     if (s.step_csv) {
-        LARGE_INTEGER q, f;
-        QueryPerformanceCounter(&q);
-        QueryPerformanceFrequency(&f);
-        std::fprintf(s.step_csv, "%.3f,%d,%.4f,%.4f,%.4f\n", static_cast<double>(q.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart),
-                     target, e, chosen, c->v[1].f[0]);
+        std::fprintf(s.step_csv, "%.3f,%d,%.4f,%.4f,%.4f\n", static_cast<double>(os::qpc_ns()) * 1e-6, target, e, chosen, c->v[1].f[0]);
         if ((s.steps_logged++ & 63) == 0) std::fflush(s.step_csv);
     }
 }
@@ -197,7 +195,7 @@ void clock_thread() {
     int since_log = 0;
     bool have = false;
     while (s.clock_run.load(std::memory_order_relaxed)) {
-        Sleep(1000);
+        os::sleep_ms(1000);
         uint64_t tm = 0, gfx = 0;
         int64_t real = 0, game = 0;
         float step = 0;
@@ -252,7 +250,7 @@ void clock_thread() {
 void rate_thread() {
     State& s = st();
     while (s.clock_run.load(std::memory_order_relaxed)) {
-        Sleep(100);
+        os::sleep_ms(100);
         uint64_t gfx = 0;
         int32_t display = 0;
         if (!rd(s.base + kGraphics, &gfx) || !rd(gfx + kDisplayRate, &display) || display <= 0) continue;
@@ -268,7 +266,7 @@ void exit_writing_profile(int code) {
     const int r = __llvm_profile_write_file();
     NXLOG_I(kTag, "profile counters written for the profile-guided build (%d)", r);
     log_flush();
-    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+    os::terminate_process(static_cast<uint32_t>(code));
 }
 
 }  // namespace
@@ -288,11 +286,7 @@ void play_install(uint64_t base, play::GameHost*, const play::Settings&) {
     if (!step_csv.empty()) s.step_csv = std::fopen(step_csv.c_str(), "w");
     if (s.step_csv) {
         std::fprintf(s.step_csv, "host_ms,target,measured,game_step,used_step\n");
-        LARGE_INTEGER q, f;
-        QueryPerformanceCounter(&q);
-        QueryPerformanceFrequency(&f);
-        NXLOG_I(kTag, "step csv %s: host_ms %.3f at this line", step_csv.c_str(),
-                static_cast<double>(q.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart));
+        NXLOG_I(kTag, "step csv %s: host_ms %.3f at this line", step_csv.c_str(), static_cast<double>(os::qpc_ns()) * 1e-6);
     }
     if (smooth || s.step_csv) s.step_hook = hook_add_inline(base + kStepChoice, &hook_step_choice);
     if (media::movie_decoder_enabled()) {

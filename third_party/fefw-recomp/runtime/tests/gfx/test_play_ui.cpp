@@ -3,7 +3,7 @@
 // at a time, against a fake host. No input is simulated: tabs are opened through ImGui's tab bar (TabBarQueueFocus).
 #include "test_framework.h"
 
-#include <windows.h>
+#include "os_test_util.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -172,13 +172,10 @@ NXTEST_CHILD(play_ui_300_bindings) {
 }
 
 NXTEST(bindings_empty_and_300_each_in_fresh_process) {
-    char exe[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
     const char* kids[] = {"play_ui_empty_bindings", "play_ui_300_bindings"};
     for (const char* k : kids) {
-        // cmd /c strips the outer pair of quotes, so the whole command is wrapped in one more pair.
-        const std::string cmd = std::string("\"\"") + exe + "\" --child " + k + "\"";
-        const int rc = std::system(cmd.c_str());
+        // this executable again, in a fresh process (no shell: the exit code is the child's own)
+        const int rc = nxtest::run_child(k);
         CHECK_MSG(rc == 0, std::string("child ") + k + " returned " + std::to_string(rc));
     }
 }

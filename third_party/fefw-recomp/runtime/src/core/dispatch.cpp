@@ -3,8 +3,6 @@
 // SuperMarioWonderRecomp runtime/src/loader.cpp (thunks, logging stub for unknown imports).
 #include "nxrt/dispatch.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <bit>
 #include <atomic>
@@ -19,6 +17,7 @@
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/os.h"
 
 // The flat table of the main module's functions, under C names: one entry per 4-byte guest slot of [kMainBase, kMainBase +
 // kFlatSpan), the function as an offset from nx_fn_flat_host (0: not a registered function). Generated code built with a cxx.h that
@@ -69,15 +68,25 @@ constexpr uint64_t kSdkBase = 0x7500000000ull;
 constexpr uint64_t kSdkSpan = 0x2000000;   // 32 MiB guest code span -> 32 MiB sparse VM (~180 KiB touched)
 std::atomic<uint32_t*> g_sdk_flat{nullptr};
 
+// The host address the flat tables' 32-bit offsets count from: the load address of the module the lifted functions are in. The
+// tables store `fn - base`, so the base must be below every lifted function and within 4 GiB of it (the executable's image base
+// on Windows, its load address elsewhere; a function further than 4 GiB from it is left out of the flat path and dispatched
+// through the hash table).
+uintptr_t flat_table_base() {
+    static const uintptr_t base = static_cast<uintptr_t>(os::image_base());
+    return base;
+}
+
 inline uint64_t flat_index(uint64_t a) { return std::rotr(a - mem::kMainBase, 2); }   // a misaligned address is out of range
 inline uint64_t sdk_flat_index(uint64_t a) { return std::rotr(a - kSdkBase, 2); }
 
 void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
     if (!nx_fn_flat) {
-        void* p = VirtualAlloc(nullptr, kFlatSpan, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
-        if (!p) return;
-        nx_fn_flat_host = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-        nx_fn_flat = static_cast<uint32_t*>(p);
+        // Reserved at the top of the address space (the offsets stored are 32 bits from the host base below) and committed at once: zeroed.
+        const uint64_t p = os::vm_reserve(0, kFlatSpan, os::kPageReadWrite, /*top_down*/ true);
+        if (!p || !os::vm_commit(p, kFlatSpan, os::kPageReadWrite)) return;
+        nx_fn_flat_host = flat_table_base();
+        nx_fn_flat = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(p));
         std::atomic_ref<uint64_t>(nx_fn_flat_n).store(kFlatSpan / 4, std::memory_order_release);
     }
     const uintptr_t h = reinterpret_cast<uintptr_t>(fn);
@@ -91,9 +100,9 @@ void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
     if (si < kSdkSpan / 4) {
         uint32_t* sf = g_sdk_flat.load(std::memory_order_relaxed);
         if (!sf) {
-            void* p = VirtualAlloc(nullptr, kSdkSpan, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
-            if (!p) return;
-            sf = static_cast<uint32_t*>(p);
+            const uint64_t p = os::vm_reserve(0, kSdkSpan, os::kPageReadWrite, /*top_down*/ true);
+            if (!p || !os::vm_commit(p, kSdkSpan, os::kPageReadWrite)) return;
+            sf = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(p));
             g_sdk_flat.store(sf, std::memory_order_release);
         }
         std::atomic_ref<uint32_t>(sf[si]).store(off, std::memory_order_release);
@@ -348,8 +357,9 @@ void host_callback_restore(uint32_t flags) { t_host_cb_flags = flags; }
 void trap(const char* what, uint64_t addr) {
     NXLOG_E("guest", "GUEST TRAP: %s (0x%llx)", what, static_cast<unsigned long long>(addr));
     log_flush();
-    RaiseException(0xE0000001, EXCEPTION_NONCONTINUABLE, 0, nullptr);
-    TerminateProcess(GetCurrentProcess(), 2);
+    // The guest-trap exception: it ends in the crash handler like any fault, and a guarded region (os::guarded_run) can
+    // contain it, as a test's structured exception handler does.
+    os::raise_fault_contained(0xE0000001);
     for (;;) {}
 }
 

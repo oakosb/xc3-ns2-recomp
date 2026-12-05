@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Crash handler (declared in nxrt/diag.h): an unhandled-exception filter that writes the "HOST EXCEPTION" report, plus a
-// vectored handler that catches stack overflow on a fresh helper thread. Guest traps (0xE0000001 / 0xE0000002) arrive at
-// the unhandled filter like any other exception. The layout of the report follows crash_build_report() in diag.h.
+// Crash handler (declared in nxrt/diag.h): the last-chance fault handler that writes the "HOST EXCEPTION" report, plus a
+// vectored handler that catches stack overflow on a fresh helper thread. Guest traps (0xE0000001 / 0xE0000002) arrive at the
+// last-chance handler like any other fault. The layout of the report follows crash_build_report() in diag.h.
 // Idea from smo-recomp runtime/core/hostrt.c crash_filter; written here from scratch.
 #include "nxrt/diag.h"
-
-#include <windows.h>
 
 #include <atomic>
 #include <cstdarg>
@@ -21,22 +19,24 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 #include "nxrt/symbols.h"
 #include "stackwalk.h"
 
 namespace nxrt {
 namespace {
 
-constexpr DWORD kTrapCode = 0xE0000001u;
-constexpr DWORD kUntranslatedCode = 0xE0000002u;
-constexpr DWORD kGuestBreakCode = 0xE0000003u;   // svcBreak / svcReturnFromException (svc_thread.cpp)
+constexpr uint32_t kTrapCode = 0xE0000001u;
+constexpr uint32_t kUntranslatedCode = 0xE0000002u;
+constexpr uint32_t kGuestBreakCode = 0xE0000003u;   // svcBreak / svcReturnFromException (svc_thread.cpp)
 constexpr size_t kMaxHostFrames = 32;
 constexpr int kMaxGuestFrames = 24;
-constexpr DWORD kOverflowWaitMs = 30000;
+constexpr uint32_t kOverflowWaitMs = 30000;
+constexpr size_t kOverflowThreadStack = 1024 * 1024;   // the helper thread's own stack: the faulting thread has none left
 
 std::mutex g_install_mu;
 bool g_installed = false;
-LPTOP_LEVEL_EXCEPTION_FILTER g_prev_filter = nullptr;
+os::CrashHandler g_prev_handler = nullptr;
 void* g_veh = nullptr;
 
 // Options copied at install time and read by the handler.
@@ -51,11 +51,11 @@ std::atomic<bool> g_in_handler{false};          // set while the handler runs: a
 std::atomic<bool> g_overflow_reported{false};   // the vectored handler already reported this stack overflow
 std::atomic<uint32_t> g_reports{0};
 
-// Stack overflow: the faulting thread has no stack left, so its record and context are copied into these statics and a
+// Stack overflow: the faulting thread has no stack left, so its fault and registers are copied into these statics and a
 // helper thread builds the report from them.
-EXCEPTION_RECORD g_ov_rec{};
-CONTEXT g_ov_ctx{};
-DWORD g_ov_tid = 0;
+os::FaultInfo g_ov_fault{};
+os::ThreadContext g_ov_ctx{};
+uint32_t g_ov_tid = 0;
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((format(printf, 2, 3)))
@@ -84,15 +84,14 @@ bool readable(uint64_t addr, uint64_t n) {
     uint64_t p = addr;
     const uint64_t end = addr + n;
     if (end < addr) return false;
-    const DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
-                            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    const uint32_t kReadableFlags = os::kPageReadonly | os::kPageReadWrite | os::kPageExecuteRead | os::kPageExecuteReadWrite;
     while (p < end) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(p)), &mbi, sizeof mbi)) return false;
-        if (mbi.State != MEM_COMMIT) return false;
-        if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
-        if (!(mbi.Protect & kReadable)) return false;
-        const uint64_t next = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)) + mbi.RegionSize;
+        os::MemoryInfo mbi{};
+        if (!os::vm_query(p, &mbi)) return false;
+        if (mbi.state != os::kMemCommit) return false;
+        if (mbi.protect & (os::kPageGuard | os::kPageNoAccess)) return false;
+        if (!(mbi.protect & kReadableFlags)) return false;
+        const uint64_t next = mbi.base_address + mbi.region_size;
         if (next <= p) return false;
         p = next;
     }
@@ -101,9 +100,7 @@ bool readable(uint64_t addr, uint64_t n) {
 
 // <exe path without extension>_crash.txt
 std::string default_report_path() {
-    char exe[1024] = {};
-    DWORD n = GetModuleFileNameA(nullptr, exe, sizeof exe);
-    std::string p(exe, n < sizeof exe ? n : sizeof exe - 1);
+    std::string p = os::executable_path();
     size_t slash = p.find_last_of("\\/");
     size_t dot = p.find_last_of('.');
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) p.erase(dot);
@@ -111,19 +108,25 @@ std::string default_report_path() {
 }
 
 bool write_file(const std::string& path, const std::string& text) {
-    HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD done = 0;
-    BOOL ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &done, nullptr);
-    CloseHandle(h);
-    return ok && done == text.size();
+    os::File f;
+    if (!f.open(path, 'w')) return false;
+    const size_t done = f.write_at(0, text.data(), text.size());
+    f.flush();
+    return done == text.size();
 }
 
-// Builds the whole report text for an exception raised on thread `tid`.
-std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD tid) {
+// Ends the process with the crash exit code. The report is complete by the time this is called.
+[[noreturn]] void terminate_with_exit_code() {
+    log_flush();
+    os::terminate_process(g_exit_code);
+}
+
+// Builds the whole report text for a fault raised on thread `tid`. `regs` are the faulting thread's registers when the host
+// gives them (the host stack is unwound from them); null when it does not (the calling thread's stack is captured instead).
+std::string build_report(const os::FaultInfo& fault, const os::ThreadContext* regs, uint32_t tid) {
     g_reports.fetch_add(1, std::memory_order_relaxed);
     std::string out;
-    const uint64_t rip = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rec->ExceptionAddress));
+    const uint64_t rip = fault.pc;
     const std::vector<ThreadRecord> threads = diag_threads();
 
     // The faulting thread: its registered name and Ctx. The current thread uses its thread-local Ctx; another thread
@@ -139,28 +142,27 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
         }
         if (!gctx && t.ctx) gctx = t.ctx;
     }
-    if (tid == GetCurrentThreadId()) gctx = diag_thread_ctx();
+    if (tid == os::current_thread_id()) gctx = diag_thread_ctx();
     if (gctx && !readable(reinterpret_cast<uint64_t>(gctx), sizeof(::Ctx))) gctx = nullptr;
 
     // Header.
     const char* code_name = nullptr;
-    if (rec->ExceptionCode == kTrapCode) code_name = "GUEST TRAP";
-    else if (rec->ExceptionCode == kUntranslatedCode) code_name = "UNTRANSLATED INSTRUCTION";
-    else if (rec->ExceptionCode == kGuestBreakCode) code_name = "GUEST BREAK (svcBreak)";
+    if (fault.code == kTrapCode) code_name = "GUEST TRAP";
+    else if (fault.code == kUntranslatedCode) code_name = "UNTRANSLATED INSTRUCTION";
+    else if (fault.code == kGuestBreakCode) code_name = "GUEST BREAK (svcBreak)";
     if (code_name) {
         appendf(out, "HOST EXCEPTION 0x%08lX (%s) at host address 0x%llx on thread %s (tid %lu)\n",
-                static_cast<unsigned long>(rec->ExceptionCode), code_name, static_cast<unsigned long long>(rip),
+                static_cast<unsigned long>(fault.code), code_name, static_cast<unsigned long long>(rip),
                 tname.c_str(), static_cast<unsigned long>(tid));
     } else {
         appendf(out, "HOST EXCEPTION 0x%08lX at host address 0x%llx on thread %s (tid %lu)\n",
-                static_cast<unsigned long>(rec->ExceptionCode), static_cast<unsigned long long>(rip), tname.c_str(),
+                static_cast<unsigned long>(fault.code), static_cast<unsigned long long>(rip), tname.c_str(),
                 static_cast<unsigned long>(tid));
     }
     appendf(out, "  in %s\n", symbols_describe(rip).c_str());
-    if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
-        const ULONG_PTR kind = rec->ExceptionInformation[0];
-        const char* what = kind == 0 ? "reading" : kind == 1 ? "writing" : kind == 8 ? "executing" : "accessing";
-        appendf(out, "  %s address 0x%llx\n", what, static_cast<unsigned long long>(rec->ExceptionInformation[1]));
+    if (fault.code == os::kFaultAccessViolation) {
+        const char* what = fault.execute ? "executing" : fault.write ? "writing" : "reading";
+        appendf(out, "  %s address 0x%llx\n", what, static_cast<unsigned long long>(fault.address));
     }
 
     // Last guest function: the lifted function whose host code contains the faulting instruction.
@@ -241,9 +243,11 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
         out += "\n";
     }
 
-    // Host call stack, symbolised.
+    // Host call stack, symbolised: from the faulting thread's registers where the host gives them, else this thread's own stack
+    // (which is the faulting thread's when the handler runs on it).
     uint64_t frames[kMaxHostFrames] = {};
-    const size_t nframes = detail::capture_stack(cx, frames, kMaxHostFrames);
+    size_t nframes = regs ? detail::capture_stack(regs, frames, kMaxHostFrames) : 0;
+    if (!nframes) nframes = detail::capture_stack_now(frames, kMaxHostFrames);
     out += "host call stack (innermost first):\n";
     if (!nframes) out += "  (none)\n";
     for (size_t i = 0; i < nframes; ++i) appendf(out, "  %s\n", symbols_describe(frames[i]).c_str());
@@ -306,46 +310,45 @@ void emit(const std::string& text) {
 [[noreturn]] void second_exception() {
     std::fputs("nxrt: second exception inside the crash handler, terminating\n", stderr);
     std::fflush(stderr);
-    TerminateProcess(GetCurrentProcess(), g_exit_code);
-    for (;;) Sleep(1000);
+    os::terminate_process(g_exit_code);
 }
 
-LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
-    if (ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW &&
-        g_overflow_reported.exchange(false))
-        return EXCEPTION_CONTINUE_SEARCH;  // the vectored handler already wrote this report
+// The last-chance handler: nothing else handled the fault and the process would die. Writes the report and ends the process
+// with the crash exit code; true is returned only as the fallback for a host that refuses to terminate.
+bool crash_filter(const os::FaultInfo& fault) {
+    if (fault.code == os::kFaultStackOverflow && g_overflow_reported.exchange(false))
+        return false;  // the vectored handler already wrote this report: let the process die as it would have
     if (g_in_handler.exchange(true)) second_exception();
-    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) {
-        g_in_handler = false;
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    emit(build_report(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId()));
-    if (g_terminate) TerminateProcess(GetCurrentProcess(), g_exit_code);
+    const os::ThreadContext* regs = os::fault_context();
+    emit(build_report(fault, regs && regs->rip ? regs : nullptr, os::current_thread_id()));
+    if (g_terminate) terminate_with_exit_code();
     g_in_handler = false;
-    return EXCEPTION_CONTINUE_SEARCH;
+    return true;
 }
 
-DWORD WINAPI overflow_thread(LPVOID) {
-    emit(build_report(&g_ov_rec, &g_ov_ctx, g_ov_tid));
-    if (g_terminate) TerminateProcess(GetCurrentProcess(), g_exit_code);
+uint32_t overflow_thread(void*) {
+    emit(build_report(g_ov_fault, g_ov_ctx.rip ? &g_ov_ctx : nullptr, g_ov_tid));
+    if (g_terminate) terminate_with_exit_code();
     return 0;
 }
 
-LONG WINAPI crash_vectored(EXCEPTION_POINTERS* ep) {
-    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
-    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+// A stack overflow leaves the faulting thread no stack to build a report on: the fault and its registers are copied, and a
+// helper thread with a stack of its own writes the report. Every other fault is left to the handlers after this one.
+os::FaultResult crash_vectored(const os::FaultInfo& fault) {
+    if (fault.code != os::kFaultStackOverflow) return os::FaultResult::ContinueSearch;
     if (g_in_handler.exchange(true)) second_exception();
-    g_ov_rec = *ep->ExceptionRecord;
-    g_ov_ctx = *ep->ContextRecord;
-    g_ov_tid = GetCurrentThreadId();
-    HANDLE th = CreateThread(nullptr, 0, overflow_thread, nullptr, 0, nullptr);
-    if (th) {
-        WaitForSingleObject(th, kOverflowWaitMs);
-        CloseHandle(th);
+    g_ov_fault = fault;
+    g_ov_ctx = os::ThreadContext{};
+    if (const os::ThreadContext* regs = os::fault_context()) g_ov_ctx = *regs;
+    g_ov_tid = os::current_thread_id();
+    os::Thread th;
+    if (th.start(overflow_thread, nullptr, kOverflowThreadStack, "crash-overflow")) {
+        th.resume();
+        th.join(kOverflowWaitMs);
         g_overflow_reported = true;
     }
     g_in_handler = false;
-    return EXCEPTION_CONTINUE_SEARCH;
+    return os::FaultResult::ContinueSearch;
 }
 
 }  // namespace
@@ -359,26 +362,25 @@ void crash_install(const CrashOptions& opt) {
     g_on_report = opt.on_report;
     g_user = opt.user;
     if (g_installed) return;
-    g_prev_filter = SetUnhandledExceptionFilter(crash_filter);
-    ULONG guarantee = 64 * 1024;  // stack reserved for the handlers if the thread overflows
-    SetThreadStackGuarantee(&guarantee);
-    g_veh = AddVectoredExceptionHandler(0, crash_vectored);
+    g_prev_handler = os::set_crash_handler(crash_filter);
+    os::set_thread_stack_guarantee(64 * 1024);  // stack reserved for the handlers if the thread overflows
+    g_veh = os::fault_handler_add(crash_vectored, false);
     g_installed = true;
 }
 
 void crash_uninstall() {
     std::lock_guard<std::mutex> lk(g_install_mu);
     if (!g_installed) return;
-    SetUnhandledExceptionFilter(g_prev_filter);
-    if (g_veh) RemoveVectoredExceptionHandler(g_veh);
+    os::set_crash_handler(g_prev_handler);
+    if (g_veh) os::fault_handler_remove(g_veh);
     g_veh = nullptr;
+    g_prev_handler = nullptr;
     g_installed = false;
 }
 
-std::string crash_build_report(void* exception_pointers) {
-    auto* ep = static_cast<EXCEPTION_POINTERS*>(exception_pointers);
-    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return "HOST EXCEPTION: no exception information\n";
-    return build_report(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId());
+std::string crash_build_report(const os::FaultInfo& fault) {
+    const os::ThreadContext* regs = os::fault_context();
+    return build_report(fault, regs && regs->rip ? regs : nullptr, os::current_thread_id());
 }
 
 std::string crash_report_path() { return g_path_given ? g_path : default_report_path(); }

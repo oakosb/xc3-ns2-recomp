@@ -7,11 +7,9 @@
 // the thread running user code. Samples are written as folded stacks, equal stacks added up, to `[prof] sample_out` (default
 // "prof_samples.folded" in the working folder), now and then and at shutdown:
 //   <label>;<thread>;<outermost frame>;...;<leaf frame> <count>
-// The label is the scene a script marked with `@log SCENE start NAME` (empty when none). Frames in mpr.exe are named from the linker map
+// The label is the scene a script marked with `@log SCENE start NAME` (empty when none). Frames in the executable are named from the linker map
 // (lifted game functions are f_<guest address>); frames in other modules show as module!+0x<offset>. `prof_report.py` (local test script) turns the file
 // into tables. Cost: a few percent of one core per 100 Hz and 10 threads; each sampled thread is stopped for a few microseconds per sample.
-#include <windows.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -26,6 +24,7 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 #include "nxrt/symbols.h"
 #include "stackwalk.h"
 
@@ -71,11 +70,11 @@ uint32_t name_index(State& s, const std::string& n) {
     return static_cast<uint32_t>(s.names.size() - 1);
 }
 
-// True when the two bytes before `ip` are a `syscall` instruction (0F 05): the thread is inside a system call. No C++ objects here (SEH).
+// True when the two bytes before `ip` are a `syscall` instruction (0F 05): the thread is inside a system call. The read does not fault
+// when the page is not mapped. On a host whose system calls are not that instruction every sample counts as running code.
 bool after_syscall(uint64_t ip) {
     uint8_t b[2] = {0, 0};
-    SIZE_T got = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(ip - 2), b, 2, &got) || got != 2) return false;   // no fault if the page is not mapped
+    if (!os::read_memory(ip - 2, b, 2)) return false;
     return b[0] == 0x0F && b[1] == 0x05;
 }
 
@@ -96,18 +95,17 @@ void loop() {
         std::vector<char> ok(recs.size(), 0);
         const uint32_t label = s.label.load(std::memory_order_relaxed);
         for (size_t i = 0; i < recs.size(); i++) {
-            HANDLE h = static_cast<HANDLE>(recs[i].host_handle);
-            if (!h || recs[i].host_tid == GetCurrentThreadId()) continue;
+            void* h = recs[i].host_handle;
+            if (!h || recs[i].host_tid == os::current_thread_id()) continue;
             if (!s.only.empty() && std::find(s.only.begin(), s.only.end(), recs[i].name) == s.only.end()) continue;
-            if (SuspendThread(h) == static_cast<DWORD>(-1)) continue;
-            CONTEXT tc{};
-            tc.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-            if (GetThreadContext(h, &tc)) {
+            if (!os::thread_suspend(h)) continue;
+            os::ThreadContext tc{};
+            if (os::thread_get_context(h, &tc)) {
                 batch[i].n = static_cast<uint8_t>(detail::capture_stack(&tc, batch[i].frames, kDepth));
-                batch[i].waiting = after_syscall(tc.Rip) ? 1 : 0;
+                batch[i].waiting = after_syscall(tc.rip) ? 1 : 0;
                 ok[i] = batch[i].n > 0;
             }
-            ResumeThread(h);
+            os::thread_resume(h);
         }
         const std::vector<std::string> names = [&] {   // the names are copied: the records go away with the handles
             std::vector<std::string> n;

@@ -1,29 +1,46 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Pattern from smo-recomp runtime/core/hostrt.c crash_filter (RtlVirtualUnwind loop).
+// Two branches (see the header): Windows unwinds another thread's stack from its registers; other hosts use libc's backtrace().
 #include "stackwalk.h"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <execinfo.h>
+#endif
 
 namespace nxrt::detail {
 
+#if defined(_WIN32)
+
 namespace {
 
-bool stack_readable(DWORD64 addr, size_t bytes) {
+bool stack_readable(uint64_t addr, size_t bytes) {
     if (addr < 0x10000 || (addr & 7) != 0) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(addr)), &mbi, sizeof mbi)) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
-    const DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
-                            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if (!(mbi.Protect & kReadable)) return false;
-    const DWORD64 region_end = static_cast<DWORD64>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)) + mbi.RegionSize;
+    os::MemoryInfo mbi{};
+    if (!os::vm_query(addr, &mbi)) return false;
+    if (mbi.state != os::kMemCommit) return false;
+    if (mbi.protect & (os::kPageGuard | os::kPageNoAccess)) return false;
+    const uint32_t kReadable = os::kPageReadonly | os::kPageReadWrite | os::kPageExecuteRead | os::kPageExecuteReadWrite;
+    if (!(mbi.protect & kReadable)) return false;
+    const uint64_t region_end = mbi.base_address + mbi.region_size;
     return addr + bytes <= region_end;
 }
 
 }  // namespace
 
-size_t capture_stack(const CONTEXT* ctx, uint64_t* frames, size_t max) {
+size_t capture_stack(const os::ThreadContext* ctx, uint64_t* frames, size_t max) {
     if (!ctx || !frames || max == 0) return 0;
-    CONTEXT c = *ctx;
+    CONTEXT c{};
+    c.Rip = ctx->rip;
+    c.Rsp = ctx->rsp;
+    c.Rbp = ctx->rbp;
     size_t n = 0;
     __try {
         while (n < max && c.Rip) {
@@ -47,5 +64,39 @@ size_t capture_stack(const CONTEXT* ctx, uint64_t* frames, size_t max) {
     }
     return n;
 }
+
+size_t capture_stack_now(uint64_t* frames, size_t max) {
+    // The calling thread's registers, then the same walk.
+    CONTEXT c{};
+    RtlCaptureContext(&c);
+    os::ThreadContext tc{};
+    tc.rip = c.Rip;
+    tc.rsp = c.Rsp;
+    tc.rbp = c.Rbp;
+    return capture_stack(&tc, frames, max);
+}
+
+#else
+
+size_t capture_stack(const os::ThreadContext* ctx, uint64_t* frames, size_t max) {
+    // Another thread's stack cannot be unwound from its registers with a public, allocation-free interface here (backtrace() and
+    // _Unwind_Backtrace() walk the CALLING thread). What is true is where the thread is: its instruction pointer, once. The
+    // watchdog and the sampler show that, and the watchdog adds the thread's saved guest context (watchdog.cpp).
+    (void)ctx;
+    if (!frames || max == 0) return 0;
+    frames[0] = ctx ? ctx->rip : 0;
+    return frames[0] ? 1 : 0;
+}
+
+size_t capture_stack_now(uint64_t* frames, size_t max) {
+    if (!frames || max == 0) return 0;
+    void* bt[64];
+    const int want = static_cast<int>(max < 64 ? max : 64);
+    const int n = backtrace(bt, want);
+    for (int i = 0; i < n; ++i) frames[i] = reinterpret_cast<uint64_t>(bt[i]);
+    return n > 0 ? static_cast<size_t>(n) : 0;
+}
+
+#endif
 
 }  // namespace nxrt::detail

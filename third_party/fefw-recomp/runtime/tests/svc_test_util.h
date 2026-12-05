@@ -10,8 +10,6 @@
 //   auto sub = fs.sub(r);                              // the interface returned as a move handle
 //   ... Args().u32(1).u64(2) packs inputs, Reply::get<uint32_t>(0) reads outputs ...
 #pragma once
-#include <malloc.h>
-
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -26,6 +24,7 @@
 #include "nxrt/runtime.h"
 #include "nxrt/services.h"
 #include "nxrt/svc.h"
+#include "os_test_util.h"
 #include "test_framework.h"
 
 namespace nxsvc {
@@ -69,6 +68,67 @@ struct Args {
     Args& buf_c(void* p, uint32_t n) { c.push_back({reinterpret_cast<uint64_t>(p), n}); recv_flags = static_cast<uint32_t>(c.size()) + 2; return *this; }
 };
 
+// The buffers of a request, copied into memory below 2^39. A descriptor's address field holds 39 bits (the guest's address
+// width), so hipc::build refuses the address of a buffer on the test's stack or heap when the host places those above 2^39
+// (Linux: the stack, the heap and large allocations all are). Like a real client, whose buffers are always in the guest's low
+// memory, the request names the copies; what the service writes into them is copied back to the caller's buffers.
+class Staged {
+public:
+    // Builds the low copies of `args`'s buffers: input buffers are copied in now.
+    explicit Staged(const Args& args) {
+        size_t total = 0;
+        auto need = [&](uint64_t addr, uint64_t n) { return addr != 0 && n != 0 && n <= (1ull << 28) && !(addr < kLimit && addr + n <= kLimit); };
+        for (const auto& d : args.a) total += need(d.addr, d.size) ? d.size + 16 : 0;
+        for (const auto& d : args.b) total += need(d.addr, d.size) ? d.size + 16 : 0;
+        for (const auto& d : args.w) total += need(d.addr, d.size) ? d.size + 16 : 0;
+        for (const auto& d : args.x) total += need(d.addr, d.size) ? d.size + 16 : 0;
+        for (const auto& d : args.c) total += need(d.addr, d.size) ? d.size + 16 : 0;
+        a_ = args.a; b_ = args.b; w_ = args.w; x_ = args.x; c_ = args.c;
+        if (!total) return;
+        if (!mem_.alloc(total, 16)) {
+            nxtest::fail(__FILE__, __LINE__, "nxtest::LowMem for the request buffers", "no free memory below 2^39");
+            return;
+        }
+        uint64_t free_ = mem_.addr();
+        auto stage = [&](uint64_t addr, uint64_t n, bool input, bool output) {
+            const uint64_t to = free_;
+            free_ += static_cast<uint64_t>(n + 16);
+            if (input) std::memcpy(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(addr), static_cast<size_t>(n));
+            else std::memset(reinterpret_cast<void*>(to), 0, static_cast<size_t>(n));
+            copies_.push_back({reinterpret_cast<void*>(addr), to, static_cast<size_t>(n), output});
+            return to;
+        };
+        for (auto& d : a_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, true, false);
+        for (auto& d : x_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, true, false);
+        for (auto& d : b_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, false, true);
+        for (auto& d : c_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, false, true);
+        for (auto& d : w_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, true, true);
+    }
+    // Copies what the service wrote back into the caller's buffers.
+    void finish() {
+        for (const Copy& c : copies_)
+            if (c.output) std::memcpy(c.from, reinterpret_cast<const void*>(c.to), c.size);
+    }
+    const std::vector<nxrt::hipc::BufDesc>& a() const { return a_; }
+    const std::vector<nxrt::hipc::BufDesc>& b() const { return b_; }
+    const std::vector<nxrt::hipc::BufDesc>& w() const { return w_; }
+    const std::vector<nxrt::hipc::PtrDesc>& x() const { return x_; }
+    const std::vector<nxrt::hipc::RecvDesc>& c() const { return c_; }
+private:
+    static constexpr uint64_t kLimit = 1ull << 39;   // the guest's address width
+    struct Copy {
+        void* from;
+        uint64_t to;
+        size_t size;
+        bool output;
+    };
+    nxtest::LowMem mem_;
+    std::vector<Copy> copies_;
+    std::vector<nxrt::hipc::BufDesc> a_, b_, w_;
+    std::vector<nxrt::hipc::PtrDesc> x_;
+    std::vector<nxrt::hipc::RecvDesc> c_;
+};
+
 struct Reply {
     uint32_t svc_rc = 0xFFFFFFFFu;      // result of the SendSyncRequest SVC itself
     uint32_t result = 0xFFFFFFFFu;      // CMIF result in the SFCO header
@@ -89,11 +149,12 @@ struct Reply {
     }
 };
 
-// A 16-byte aligned 0x1000-byte message buffer, like the TLS region.
+// A 16-byte aligned 0x1000-byte message buffer, like the TLS region. Its address travels in the request as a pointer the
+// guest would name, so it has to be below 2^39 (nxtest::LowMem): a host allocator's address may be above that.
 struct MsgBuf {
-    uint32_t* p;
-    MsgBuf() : p(static_cast<uint32_t*>(_aligned_malloc(0x1000, 16))) { std::memset(p, 0, 0x1000); }
-    ~MsgBuf() { _aligned_free(p); }
+    nxtest::LowMem mem{0x1000, 16};
+    uint32_t* p = mem.ptr<uint32_t>();
+    MsgBuf() = default;
     MsgBuf(const MsgBuf&) = delete;
     MsgBuf& operator=(const MsgBuf&) = delete;
 };
@@ -152,11 +213,12 @@ public:
         m.has_pid = args.pid;
         m.copy = args.copy;
         m.move = args.move;
-        m.send = args.a;
-        m.recv = args.b;
-        m.exch = args.w;
-        m.ptrs = args.x;
-        m.recv_list = args.c;
+        Staged staged(args);   // the buffers below 2^39 (no copies when the caller's already are)
+        m.send = staged.a();
+        m.recv = staged.b();
+        m.exch = staged.w();
+        m.ptrs = staged.x();
+        m.recv_list = staged.c();
         m.recv_list_flags = args.recv_flags;
         std::string err;
         if (hipc::build(m, mb.p, 0x100 / 4, &err) == 0) {
@@ -164,12 +226,17 @@ public:
             return rep;
         }
         rep.svc_rc = ipc::send_sync_request(nullptr, h_, reinterpret_cast<uint64_t>(mb.p), 0x100);
-        if (rep.svc_rc != 0) return rep;
+        if (rep.svc_rc != 0) {
+            staged.finish();
+            return rep;
+        }
         hipc::Message r;
         if (!hipc::parse(mb.p, 0x100 / 4, r, &err)) {
             nxtest::fail(__FILE__, __LINE__, "hipc::parse(reply)", err);
+            staged.finish();
             return rep;
         }
+        staged.finish();
         const size_t base = domain_ ? 16 : 0;       // domain replies: CmifDomainOutHeader (object count + 12 reserved) first
         if (r.raw.size() >= base + 16) {
             std::memcpy(&rep.result, r.raw.data() + base + 8, 4);

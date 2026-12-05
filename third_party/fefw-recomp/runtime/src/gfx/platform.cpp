@@ -498,6 +498,20 @@ std::vector<SDL_DisplayID> display_ids() {
 
 int display_count() { return static_cast<int>(display_ids().size()); }
 
+// The desktop size of display `number` (1..; 0 = the primary display). False when there is no such display.
+bool display_size(int number, int* w, int* h) {
+    const std::vector<SDL_DisplayID> ids = display_ids();
+    if (!w || !h) return false;
+    *w = *h = 0;
+    if (number < 0 || number > static_cast<int>(ids.size())) return false;
+    const SDL_DisplayID id = ids[number == 0 ? 0 : static_cast<size_t>(number - 1)];
+    const SDL_DisplayMode* m = SDL_GetDesktopDisplayMode(id);
+    if (!m) return false;
+    *w = m->w;
+    *h = m->h;
+    return true;
+}
+
 bool display_name(int number, char* out, int cap) {
     if (!out || cap <= 0) return false;
     out[0] = ' ';

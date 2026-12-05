@@ -18,6 +18,7 @@
 #include "nvn_texture_layout.h"
 #include "tegra_tiling.h"
 #include "test_framework.h"
+#include "os_test_util.h"
 NXTEST_GROUP(gfx_nvn_tex_edit)
 
 using namespace nxrt;
@@ -27,7 +28,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-void set_env(const char* name, const char* value) { _putenv_s(name, value); }
+using nxtest::set_env;
 
 struct Built {
     Ref<Texture> tex;

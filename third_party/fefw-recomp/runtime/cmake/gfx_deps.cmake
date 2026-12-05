@@ -3,11 +3,17 @@
 # SHA256. The archives are cached in NXRT_DEPS_DIR (shared by checkouts and worktrees, survives a clean build); the
 # extracted sources and the SDL build live in the build directory. Licences and pins are listed in THIRD_PARTY_NOTICES.md and README.md.
 include(FetchContent)
-set(NXRT_DEPS_DIR "$ENV{LOCALAPPDATA}/nxrt/deps" CACHE PATH "Where the pinned third-party sources are downloaded to")
+if(WIN32)
+    set(_nxrt_deps_default "$ENV{LOCALAPPDATA}/nxrt/deps")
+else()
+    set(_nxrt_deps_default "$ENV{HOME}/.cache/nxrt/deps")   # Linux: no LOCALAPPDATA
+endif()
+set(NXRT_DEPS_DIR "${_nxrt_deps_default}" CACHE PATH "Where the pinned third-party sources are downloaded to")
 set(FETCHCONTENT_QUIET OFF)
 set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)   # extracted files take the time of extraction
 
-# SDL 3.4.18 (zlib licence), released 2026-10-02. Built from source as a static library.
+# SDL 3.4.18 (zlib licence), released 2026-10-02. Built from source as a static library, or taken from the system
+# (option NXRT_SYSTEM_SDL3; Linux distributions ship SDL3 with a pkg-config file).
 FetchContent_Declare(sdl3
     URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz
     DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
@@ -44,17 +50,40 @@ FetchContent_Declare(zstd
     URL_HASH SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
     SOURCE_SUBDIR none)
 
-# SDL: static, only what a game needs.
-set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-set(SDL_STATIC ON CACHE BOOL "" FORCE)
-set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
-set(SDL_TESTS OFF CACHE BOOL "" FORCE)
-set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
-set(SDL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
-set(SDL_DISABLE_INSTALL_DOCS ON CACHE BOOL "" FORCE)
-set(SDL_VENDOR_INFO "nxrt" CACHE STRING "" FORCE)
-FetchContent_MakeAvailable(sdl3 vulkan_headers volk vma imgui zstd)
+# ---- SDL3: the pinned source build, or the system library ------------------------------------------------------------
+# NXRT_SYSTEM_SDL3 (default on Linux): SDL3::SDL3-static is an INTERFACE target on the system SDL3 (pkg-config, sdl3 >= 3.2;
+# the runtime only uses the stable SDL3 API) and the sdl3 source is not fetched. The other pins still come from
+# FetchContent (-DFETCHCONTENT_SOURCE_DIR_<NAME>=... points them at an existing checkout).
+if(NOT WIN32 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_nxrt_system_sdl3_default ON)
+else()
+    set(_nxrt_system_sdl3_default OFF)
+endif()
+option(NXRT_SYSTEM_SDL3 "Use the system SDL3 (pkg-config sdl3) instead of building the pinned SDL source" ${_nxrt_system_sdl3_default})
+if(NXRT_SYSTEM_SDL3)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(NXRT_SDL3 REQUIRED IMPORTED_TARGET sdl3)
+    add_library(SDL3::SDL3-static INTERFACE IMPORTED)
+    target_link_libraries(SDL3::SDL3-static INTERFACE PkgConfig::NXRT_SDL3)
+    # SDL3::Headers: the include directories only, for code that includes SDL3 headers without linking the library.
+    add_library(SDL3::Headers INTERFACE IMPORTED)
+    target_include_directories(SDL3::Headers INTERFACE ${NXRT_SDL3_INCLUDE_DIRS})
+    message(STATUS "nxrt: system SDL3 ${NXRT_SDL3_VERSION} (pkg-config)")
+else()
+    # SDL: static, only what a game needs.
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+    set(SDL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+    set(SDL_DISABLE_INSTALL_DOCS ON CACHE BOOL "" FORCE)
+    set(SDL_VENDOR_INFO "nxrt" CACHE STRING "" FORCE)
+    FetchContent_MakeAvailable(sdl3)
+endif()
+# The other pins always come from FetchContent (with the build script's -DFETCHCONTENT_SOURCE_DIR_<NAME> overrides).
+FetchContent_MakeAvailable(vulkan_headers volk vma imgui zstd)
 
 file(GLOB NXRT_ZSTD_SOURCES "${zstd_SOURCE_DIR}/lib/common/*.c" "${zstd_SOURCE_DIR}/lib/compress/*.c" "${zstd_SOURCE_DIR}/lib/decompress/*.c")
 add_library(nxrt_zstd STATIC ${NXRT_ZSTD_SOURCES})
@@ -65,7 +94,13 @@ set_target_properties(nxrt_zstd PROPERTIES C_STANDARD 11)
 # volk (loader) next to the Vulkan headers; the Vulkan headers come from the pin, not from the installed SDK.
 add_library(nxrt_volk STATIC "${volk_SOURCE_DIR}/volk.c")
 target_include_directories(nxrt_volk SYSTEM PUBLIC "${volk_SOURCE_DIR}" "${vulkan_headers_SOURCE_DIR}/include")
-target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR)
+target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES)
+if(WIN32)
+    # SDL3 creates the window and the Vulkan surface (SDL_CreateVulkanSurface / vkCreateSurfaceKHR through SDL), so volk needs
+    # only the function pointers; on Windows it also declares the Win32 WSI types the headers reference. No platform macro on
+    # Linux: the Xlib / Wayland headers are not needed and may not be installed.
+    target_compile_definitions(nxrt_volk PUBLIC VK_USE_PLATFORM_WIN32_KHR)
+endif()
 set_target_properties(nxrt_volk PROPERTIES C_STANDARD 11)
 
 # VMA is header only; one translation unit in src/gfx defines VMA_IMPLEMENTATION.
@@ -79,3 +114,18 @@ add_library(nxrt_imgui STATIC
 target_include_directories(nxrt_imgui SYSTEM PUBLIC "${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
 target_compile_definitions(nxrt_imgui PUBLIC IMGUI_IMPL_VULKAN_USE_VOLK)
 target_link_libraries(nxrt_imgui PUBLIC nxrt_volk)
+
+# The core runtime uses SDL3 itself (src/services/audio_sdl.cpp, audio_devices_sdl.cpp: the SDL audio sinks of the non-Windows hosts
+# and the device list), so nxrt needs the SDL3 include directories to compile and the SDL3 library wherever it is linked without
+# nxrt_gfx. With the graphics shell nxrt takes the headers only (nxrt_gfx brings the library to every executable that links it);
+# without it (-DNXRT_BUILD_GFX=OFF) nxrt links the library itself, so nxrt_tests and the lift tests still link.
+if(TARGET nxrt)
+    if(NOT TARGET SDL3::Headers)
+        message(FATAL_ERROR "nxrt: SDL3::Headers not defined (expected from the SDL3 build or from NXRT_SYSTEM_SDL3)")
+    endif()
+    if(NXRT_BUILD_GFX)
+        target_link_libraries(nxrt PUBLIC SDL3::Headers)
+    else()
+        target_link_libraries(nxrt PUBLIC SDL3::SDL3-static)
+    endif()
+endif()

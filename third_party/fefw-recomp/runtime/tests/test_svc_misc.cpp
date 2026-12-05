@@ -11,7 +11,9 @@
 #include <span>
 #include <thread>
 #include <vector>
-#include <windows.h>
+
+#include "nxrt/os.h"
+#include "os_test_util.h"
 
 #include "svc_test_util.h"
 
@@ -129,9 +131,7 @@ NXTEST(misc_aoc_base_id_and_empty_list) {
 NXTEST(misc_aoc_skips_incompatible_v300_upgrade_pack_98) {
     nxsvc::Env env;
     config_clear();
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    const std::filesystem::path dir = std::filesystem::path(tmp) / "nxrt_aoc_98_test";
+    const std::filesystem::path dir = std::filesystem::path(nxtest::temp_base()) / "nxrt_aoc_98_test";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir / "0100e95004039001" / "romfs", ec);
@@ -163,9 +163,7 @@ NXTEST(misc_aoc_skips_incompatible_v300_upgrade_pack_98) {
 NXTEST(misc_aoc_skips_non_hex_unicode_entries_without_throwing) {
     nxsvc::Env env;
     config_clear();
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    const std::filesystem::path dir = std::filesystem::path(tmp) / "nxrt_aoc_unicode_test";
+    const std::filesystem::path dir = std::filesystem::path(nxtest::temp_base()) / "nxrt_aoc_unicode_test";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir / "0100e95004039001" / "romfs", ec);
@@ -207,9 +205,7 @@ NXTEST(misc_caps_album_is_empty) {
 
 NXTEST(misc_caps_su_saves_png) {
     nxsvc::Env env;
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    const std::filesystem::path dir = std::filesystem::path(tmp) / "nxrt_album_test";
+    const std::filesystem::path dir = std::filesystem::path(nxtest::temp_base()) / "nxrt_album_test";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     config_set("album", "dir", dir.string().c_str());

@@ -5,7 +5,7 @@
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 
-#include <windows.h>
+#include "os_test_util.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -39,10 +39,10 @@ struct SinkGuard {
 
 // Environment variables the module reads. An empty value removes the variable on Windows.
 void clear_env() {
-    _putenv_s("NXRT_LOG", "");
-    _putenv_s("NXRT_LOG_LEVEL", "");
-    _putenv_s("NXRT_LOG_PATH", "");
-    _putenv_s("NXRT_DIAG_WATCHDOG_SECONDS", "");
+    nxtest::set_env("NXRT_LOG", "");
+    nxtest::set_env("NXRT_LOG_LEVEL", "");
+    nxtest::set_env("NXRT_LOG_PATH", "");
+    nxtest::set_env("NXRT_DIAG_WATCHDOG_SECONDS", "");
 }
 
 // Log to nothing but the sink: no file, no stderr, empty config.
@@ -67,13 +67,7 @@ int count_containing(const std::vector<std::string>& lines, const char* needle) 
 }
 
 std::string temp_path(const char* name) {
-    char dir[MAX_PATH];
-    DWORD n = GetTempPathA(MAX_PATH, dir);
-    if (n == 0 || n >= MAX_PATH) return std::string();
-    char buf[MAX_PATH + 128];
-    std::snprintf(buf, sizeof buf, "%snxrt_test_%s_%lu.log", dir, name,
-                  static_cast<unsigned long>(GetCurrentProcessId()));
-    return buf;
+    return nxtest::temp_path(("test_" + std::string(name)).c_str()) + ".log";
 }
 
 void remove_log_files(const std::string& p) {
@@ -137,7 +131,7 @@ NXTEST(log_line_format_via_sink) {
     CHECK(!line.empty() && line[0] == '[');
     CHECK(contains(line, " I t"));
     char tid[32];
-    std::snprintf(tid, sizeof tid, " t%lu ", static_cast<unsigned long>(GetCurrentThreadId()));
+    std::snprintf(tid, sizeof tid, " t%lu ", static_cast<unsigned long>(nxrt::os::current_thread_id()));
     CHECK(contains(line, tid));
     CHECK(contains(line, " main] kernel: hello 5"));
     CHECK(cap.levels[0] == LogLevel::Info);
@@ -289,17 +283,17 @@ NXTEST(log_prev_rotation_on_second_init) {
 NXTEST(log_env_level_overrides_options) {
     quiet_init(LogLevel::Error);
     CHECK(log_level() == LogLevel::Error);
-    _putenv_s("NXRT_LOG_LEVEL", "debug");
+    nxtest::set_env("NXRT_LOG_LEVEL", "debug");
     LogOptions o;
     o.path = "";
     o.level = LogLevel::Error;
     o.to_stderr = false;
     log_init(o);
     CHECK(log_level() == LogLevel::Debug);
-    _putenv_s("NXRT_LOG_LEVEL", "4");
+    nxtest::set_env("NXRT_LOG_LEVEL", "4");
     log_init(o);
     CHECK(log_level() == LogLevel::Trace);
-    _putenv_s("NXRT_LOG_LEVEL", "bogus");  // invalid: the option level is used
+    nxtest::set_env("NXRT_LOG_LEVEL", "bogus");  // invalid: the option level is used
     log_init(o);
     CHECK(log_level() == LogLevel::Error);
     clear_env();
@@ -311,7 +305,7 @@ NXTEST(log_env_path_overrides_options) {
     remove_log_files(p);
     clear_env();
     config_clear();
-    _putenv_s("NXRT_LOG", p.c_str());
+    nxtest::set_env("NXRT_LOG", p);
     LogOptions o;
     o.path = "";  // no file by option; the environment must still win
     o.to_stderr = false;
@@ -381,7 +375,7 @@ NXTEST(config_int_parsing) {
     CHECK(config_get_int("n", "neg", 7) == -42);
     CHECK(config_get_int("n", "bad", 7) == 7);
     CHECK(config_get_int("n", "empty", 7) == 7);
-    CHECK(config_get_int("n", "big", 7) == INT64_MAX);
+    CHECK(config_get_int("n", "big", 7) == INT64_MAX);   // INT64_MAX: <cstdint>
     CHECK(config_get_int("n", "hx", 0) == 255);
     CHECK(config_get_int("n", "missing", 7) == 7);
     config_clear();
@@ -415,11 +409,11 @@ NXTEST(config_env_beats_ini_beats_default) {
     config_load_string("[diag]\nwatchdog_seconds = 10\n");
     CHECK(config_get_int("diag", "watchdog_seconds", 99) == 10);
     CHECK(std::string(config_source("diag", "watchdog_seconds")) == "ini");
-    _putenv_s("NXRT_DIAG_WATCHDOG_SECONDS", "30");
+    nxtest::set_env("NXRT_DIAG_WATCHDOG_SECONDS", "30");
     CHECK(config_get_int("diag", "watchdog_seconds", 99) == 30);
     CHECK(std::string(config_source("diag", "watchdog_seconds")) == "env");
     CHECK(config_has("diag", "watchdog_seconds"));
-    _putenv_s("NXRT_DIAG_WATCHDOG_SECONDS", "");
+    nxtest::set_env("NXRT_DIAG_WATCHDOG_SECONDS", "");
     CHECK(config_get_int("diag", "watchdog_seconds", 99) == 10);
     CHECK(config_get_int("diag", "missing", 99) == 99);
     CHECK(std::string(config_source("diag", "missing")) == "default");

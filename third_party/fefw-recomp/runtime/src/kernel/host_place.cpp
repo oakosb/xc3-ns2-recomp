@@ -13,38 +13,31 @@
 // [sched] place_log = 1 logs every registered host thread's ideal processor once the game runs (diagnostic).
 // A placer thread looks for the named threads in the diag registry every 2 s for the first 120 s (the render thread starts with the
 // first NVN device), applies the setting once to each, and exits.
-#include <windows.h>
-
 #include <cctype>
 #include <cstdlib>
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 
 #include "kernel_internal.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 
 namespace nxrt::kernel {
 namespace {
 
-// The physical-core mask (all SMT siblings) holding processor `p` of group 0; just that bit when the call fails.
+// The physical-core mask (all SMT siblings) holding processor `p`; just that bit when the host cannot say.
 uint64_t phys_core_of(int p) {
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len) {
-        std::string buf(len, '\0');
-        auto* base = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data());
-        if (GetLogicalProcessorInformationEx(RelationProcessorCore, base, &len))
-            for (DWORD off = 0; off < len;) {
-                auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-                if (e->Relationship == RelationProcessorCore && e->Processor.GroupMask[0].Group == 0 && (e->Processor.GroupMask[0].Mask >> p & 1))
-                    return static_cast<uint64_t>(e->Processor.GroupMask[0].Mask);
-                off += e->Size;
-            }
-    }
+    if (p < 0 || p >= 64) return 0;
+    const size_t want = os::processor_cores(nullptr, 0);
+    std::vector<os::CoreInfo> cores(want);
+    const size_t n = want ? os::processor_cores(cores.data(), cores.size()) : 0;
+    for (size_t i = 0; i < n; ++i)
+        if (cores[i].mask >> p & 1) return cores[i].mask;
     return 1ull << p;
 }
 
@@ -54,18 +47,14 @@ int low_bit(uint64_t m) {
     return 0;
 }
 
-int ideal_of(HANDLE h) {
-    PROCESSOR_NUMBER pn{};
-    return GetThreadIdealProcessorEx(h, &pn) ? pn.Number : -1;
-}
-
+// The registry gives a private handle to every registered thread (diag_threads_dup): placement needs no thread opened by id.
 void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
-    HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, r.host_tid);
+    void* h = r.host_handle;
     if (!h) {
-        NXLOG_W("sched", "render_place: cannot open %s (tid %u): error %lu", r.name.c_str(), r.host_tid, GetLastError());
+        NXLOG_W("sched", "render_place: cannot open %s (tid %u): error %lu", r.name.c_str(), r.host_tid, static_cast<unsigned long>(os::last_error()));
         return;
     }
-    const int before = ideal_of(h);
+    const int before = os::get_thread_ideal_processor(h);
     uint64_t aff = si.pool;
     int ideal = -1;
     bool dedicated = false;
@@ -83,35 +72,33 @@ void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
             }
         }
     } else {
-        const uint64_t m = _strtoui64(how.c_str(), nullptr, 16);
+        const uint64_t m = std::strtoull(how.c_str(), nullptr, 16);
         if (m) aff = m, ideal = low_bit(m);
     }
     if (!aff || ideal < 0) {
         NXLOG_W("sched", "render_place = %s: nothing to apply", how.c_str());
-        CloseHandle(h);
         return;
     }
-    SetThreadAffinityMask(h, static_cast<DWORD_PTR>(aff));
-    PROCESSOR_NUMBER pn{};
-    pn.Number = static_cast<BYTE>(ideal);
-    SetThreadIdealProcessorEx(h, &pn, nullptr);
+    os::set_thread_affinity_handle(h, aff);
+    os::set_thread_ideal_processor_handle(h, ideal);
     if (how == "apart") {
-        SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
-        SetThreadPriorityBoost(h, TRUE);
+        os::set_thread_priority_handle(h, os::kPriorityAboveNormal);
+        os::set_thread_priority_boost_handle(h, true);
     }
-    NXLOG_I("sched", "render_place = %s: %s (tid %u) ideal processor %d -> %d, affinity %llx%s", how.c_str(), r.name.c_str(), r.host_tid, before, ideal_of(h),
+    NXLOG_I("sched", "render_place = %s: %s (tid %u) ideal processor %d -> %d, affinity %llx%s", how.c_str(), r.name.c_str(), r.host_tid, before, os::get_thread_ideal_processor(h),
             (unsigned long long)aff, dedicated ? " (dedicated core, above_normal)" : "");
-    CloseHandle(h);
 }
 
 void placer(std::string how, bool log) {
     std::unordered_set<uint32_t> done;
     bool logged = false;
     for (int i = 0; i < 60; i++) {
-        Sleep(2000);
+        os::sleep_ms(2000);
         const SchedInfo si = sched_info();
         if (!si.active) return;
-        const std::vector<ThreadRecord> recs = diag_threads();
+        // Private handles (a thread that unregisters meanwhile cannot close ours); released once the pass is done.
+        std::vector<ThreadRecord> recs = diag_threads_dup();
+        struct Release { std::vector<ThreadRecord>& v; ~Release() { diag_threads_release(v); } } release{recs};
         if (how != "off")
             for (const ThreadRecord& r : recs)
                 if (r.name == "nvn-render" && done.insert(r.host_tid).second) place(r, how, si);
@@ -119,12 +106,12 @@ void placer(std::string how, bool log) {
             logged = true;
             std::string line;
             for (const ThreadRecord& r : recs) {
-                HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, r.host_tid);
+                void* h = r.host_handle;
                 if (!h) continue;
                 char b[96];
-                snprintf(b, sizeof b, " %s=%d/%s", r.name.c_str(), ideal_of(h), GetThreadPriority(h) == THREAD_PRIORITY_NORMAL ? "n" : std::to_string(GetThreadPriority(h)).c_str());
+                const int prio = os::get_thread_priority_handle(h);
+                snprintf(b, sizeof b, " %s=%d/%s", r.name.c_str(), os::get_thread_ideal_processor(h), prio == os::kPriorityNormal ? "n" : std::to_string(prio).c_str());
                 line += b;
-                CloseHandle(h);
             }
             NXLOG_I("sched", "host threads (name=ideal processor/priority):%s", line.c_str());
         }

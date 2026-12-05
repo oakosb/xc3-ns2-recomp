@@ -1,12 +1,22 @@
 /*
- * dav1d 1.5.1 configuration for nxrt: Windows x64, clang-cl, 8-bit only. With NXRT_DAV1D_ASM=1 (CMake option NXRT_DAV1D_ASM, needs NASM)
- * the x86-64 assembly is built, as meson does by default; otherwise it is dav1d's generic C build (`-Denable_asm=false`).
+ * dav1d 1.5.1 configuration for nxrt: Windows x64 (clang-cl, llvm-mingw) and Linux, 8-bit only. With NXRT_DAV1D_ASM=1 (CMake option
+ * NXRT_DAV1D_ASM, needs NASM) the x86-64 assembly is built, as meson does by default; otherwise it is dav1d's generic C build
+ * (-Denable_asm=false). The POSIX values are switched on for non-Windows hosts below.
  */
 
 #pragma once
 
 #ifndef NXRT_DAV1D_ASM
 #define NXRT_DAV1D_ASM 0
+#endif
+
+#if !defined(_WIN32)
+/* Linux: what meson's checks find for a glibc/musl x86_64 host (the vendored copy is the Windows configuration). */
+#define HAVE_POSIX_MEMALIGN 1
+#define HAVE_PTHREAD_SETNAME_NP 1
+#else
+#define HAVE_POSIX_MEMALIGN 0
+#define HAVE_PTHREAD_SETNAME_NP 0
 #endif
 
 #define ARCH_AARCH64 0
@@ -63,7 +73,7 @@
 
 #define HAVE_MEMALIGN 0
 
-#define HAVE_POSIX_MEMALIGN 0
+/* HAVE_POSIX_MEMALIGN: at the top of this file (per host) */
 
 #define HAVE_PTHREAD_GETAFFINITY_NP 0
 
@@ -71,7 +81,7 @@
 
 #define HAVE_PTHREAD_SETAFFINITY_NP 0
 
-#define HAVE_PTHREAD_SETNAME_NP 0
+/* HAVE_PTHREAD_SETNAME_NP: at the top of this file (per host) */
 
 #define HAVE_PTHREAD_SET_NAME_NP 0
 

@@ -4,8 +4,6 @@
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <cctype>
 #include <atomic>

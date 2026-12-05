@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Texture pixel edit hook (nxrt/tex_edit.h): storage of the hooks, the edited data kept in memory, the background rebuild after a change.
 // prepare_texture (nvn_texdata.cpp) does the decode, the host edit and the encode; this file decides when.
-#include <windows.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -16,6 +14,7 @@
 
 #include <nxrt/config.h>
 #include <nxrt/log.h>
+#include <nxrt/os.h>
 #include <nxrt/tex_edit.h>
 
 #include "nvn_gpu.h"
@@ -70,21 +69,36 @@ bool hooks_copy(gfx::TexEditHooks& h) {
     return true;
 }
 
-// The host's match on the game's storage, under SEH (a page the game unmapped must not take the process down).
+// The host's match on the game's storage, guarded (a page the game unmapped must not take the process down).
+struct MatchReq {
+    const gfx::TexEditHooks* h;
+    const gfx::TexEditReq* r;
+    uint64_t id;
+};
+bool match_body(void* p) {
+    MatchReq& q = *static_cast<MatchReq*>(p);
+    q.id = q.h->match(*q.r, q.h->user);
+    return true;
+}
 uint64_t match_guarded(const gfx::TexEditHooks& h, const gfx::TexEditReq& r) {
-    __try {
-        return h.match(r, h.user);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
+    MatchReq q{&h, &r, 0};
+    return os::guarded_run(match_body, &q) ? q.id : 0;
 }
 
+struct PrepareReq {
+    const Texture* t;
+    const TexCaps* caps;
+    PreparedTexture* out;
+    bool ok;
+};
+bool prepare_body(void* p) {
+    PrepareReq& q = *static_cast<PrepareReq*>(p);
+    q.ok = prepare_texture(*q.t, *q.caps, *q.out);
+    return true;
+}
 bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out) {
-    __try {
-        return prepare_texture(t, caps, out);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    PrepareReq q{&t, &caps, &out, false};
+    return os::guarded_run(prepare_body, &q) && q.ok;
 }
 
 bool candidate(const Texture& t, void*) {
@@ -163,7 +177,7 @@ void worker_main() {
         s.cv_work.wait(lk, [&] { return s.want_rebuild; });
         s.want_rebuild = false;
         lk.unlock();
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        os::set_thread_priority(os::kPriorityBelowNormal);
         rebuild_once();
         lk.lock();
     }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The frame loop of the graphics shell (scene.h: run_scene). The order inside one frame is the low-latency design: wait for the
 // frame's scheduled start (FrameLimiter), THEN pump the platform and read input, then record and present.
-#include <windows.h>
+#include "nxrt/os.h"
 
 #include <algorithm>
 
@@ -91,13 +91,13 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
             overlay->install_on_renderer();
         }
 
-        DWORD old_class = 0;
+        uint32_t old_class = 0;
         int old_prio = 0;
         if (d.boost_priority) {
-            old_class = GetPriorityClass(GetCurrentProcess());
-            old_prio = GetThreadPriority(GetCurrentThread());
-            SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            old_class = os::get_priority_class();
+            old_prio = os::get_thread_priority();
+            os::set_priority_class(os::kPriorityClassHigh);
+            os::set_thread_priority(os::kPriorityTimeCritical);
         }
 
         input::queue_clear();
@@ -149,8 +149,8 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
         rend->wait_idle();
 
         if (d.boost_priority) {
-            SetThreadPriority(GetCurrentThread(), old_prio);
-            SetPriorityClass(GetCurrentProcess(), old_class);
+            os::set_thread_priority(old_prio);
+            os::set_priority_class(old_class);
         }
         res.frames = rendered;
         res.input_to_submit_mean_ms = lat_n ? lat_sum / static_cast<double>(lat_n) : 0;

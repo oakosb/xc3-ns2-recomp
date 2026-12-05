@@ -412,7 +412,7 @@ void prefetch_pool(MemoryPool* p) {
         if ((viewed || chunk_unviewed()) && import_stride() && p->size > import_stride() + ov) return;
     }
     std::lock_guard<std::mutex> lk(g_pf_mu);
-    if (g_pf_stop) return;
+    if (g_pf_stop || p->dead.load()) return;   // retired while the caller was still looking at it: nothing to import
     int expect = 0;
     if (!p->prefetch.compare_exchange_strong(expect, 1)) return;
     if (!g_pf_thread.joinable()) g_pf_thread = std::thread(prefetch_loop);
@@ -552,7 +552,36 @@ void pool_shutdown() {
 
 uint64_t pool_imports() { return counters().pools_imported.load(); }
 
-void pool_gpu_destroy(PoolGpu* p) {
+// Finalize of a memory pool: the guest may unmap the backing as soon as the call returns, and on a host whose
+// unmapping really returns the pages to the system (Linux: munmap of the heap view) the Vulkan import of those pages
+// must not outlive them. Drains the earlier replay work on the render thread, waits for a running background import,
+// then drops the imports while the guest's mapping is still in place. Without this, a pool finalized right after a
+// submission lost the device on Intel Iris Xe (the driver touched pages the host had already freed).
+void unregister_pool_and_release_imports(MemoryPool* pool) {
+    if (!active() || !pool->base) {
+        pool_unregister(pool);
+        pool->dead.store(true);
+        return;
+    }
+    run_on_render_thread([pool] {
+        pool->dead.store(true);
+        {
+            std::unique_lock lock(g_pf_mu);
+            int queued = 1;
+            pool->prefetch.compare_exchange_strong(queued, 4);   // a queued import that has not started is cancelled
+            g_pf_cv.wait(lock, [pool] { return pool->prefetch.load() != 3; });   // one that is running finishes first
+        }
+        PoolGpu* imported = pool->prefetched.exchange(nullptr);
+        // All earlier replay work is recorded at this point. Wait for it before dropping the imports, while the
+        // guest's backing is still mapped.
+        if (imported || pool->gpu) flush_deferred_destroys();
+        pool_unregister(pool);
+        pool_gpu_destroy(imported, false);
+        pool_gpu_destroy(std::exchange(pool->gpu, nullptr), false);
+    });
+}
+
+void pool_gpu_destroy(PoolGpu* p, bool allow_defer) {
     if (!p) return;
     bool was_live = false;
     {
@@ -562,7 +591,7 @@ void pool_gpu_destroy(PoolGpu* p) {
     }
     if (was_live) g_gauge_pools_live.sub(1);
     if (p->mirror) mirror_destroy(p);
-    const bool spread = pool_destroy_should_spread(g_pool_shutting_down, active(), p->chunks.size(), p->spans.size());
+    const bool spread = allow_defer && pool_destroy_should_spread(g_pool_shutting_down, active(), p->chunks.size(), p->spans.size());
     for (PoolChunk& c : p->chunks) {
         if (spread && (c.buffer || c.mem || c.view)) {
             PoolChunk moved = c;

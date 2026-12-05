@@ -26,7 +26,13 @@
 extern "C" {
 #endif  // #if defined(__cplusplus)
 
+// Modified for the nxrt cross-platform build: the SDK header assumed MSVC. On other compilers the entry
+// functions are plain (the runtime loads the FFX provider DLL / shared object itself; nothing is exported here).
+#if defined(_MSC_VER) || defined(__clang__) && defined(_WIN32)
 #define FFX_API_ENTRY __declspec(dllexport)
+#else
+#define FFX_API_ENTRY
+#endif
 #include <stdint.h>
 
 enum FfxApiReturnCodes

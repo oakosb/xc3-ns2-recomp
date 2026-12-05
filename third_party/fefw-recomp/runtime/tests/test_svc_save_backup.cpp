@@ -2,7 +2,8 @@
 // Save backups (save_backup.h): folder names, the keep policy, dated folders that mirror the save folder, and that a journalled
 // commit stores exactly the same bytes with backups on, off, or failing.
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
-#include <windows.h>
+#include "nxrt/os.h"
+#include "os_test_util.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -28,7 +29,7 @@ constexpr const char* kUid = "account/0100000000000000635232534e324358";
 struct TempDir {
     stdfs::path p;
     explicit TempDir(const char* tag) {
-        p = stdfs::temp_directory_path() / (std::string("nxrt_sbk_") + tag + "_" + std::to_string(GetCurrentProcessId()));
+        p = stdfs::temp_directory_path() / (std::string("nxrt_sbk_") + tag + "_" + std::to_string(nxrt::os::process_id()));
         std::error_code ec;
         stdfs::remove_all(p, ec);
         stdfs::create_directories(p, ec);
@@ -102,7 +103,7 @@ std::map<std::string, Tree> dated(const stdfs::path& dir) {
     return out;
 }
 
-void sleep_past_second() { Sleep(1100); }   // folder names have one-second resolution
+void sleep_past_second() { nxrt::os::sleep_ms(1100); }   // folder names have one-second resolution
 
 }  // namespace
 

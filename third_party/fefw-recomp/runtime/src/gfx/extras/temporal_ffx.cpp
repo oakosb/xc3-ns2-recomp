@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // AMD FSR 3.1 through the FidelityFX API (temporal.h). The Vulkan DLLs are loaded at run time: the FSR SDK v2.4.0 pair
 // amd_fidelityfx_loader_vk.dll + amd_fidelityfx_upscaler_vk.dll (MIT, signed), or the v1.1.4 amd_fidelityfx_vk.dll; [upscale] fsr_dll names
-// one explicitly, otherwise upscalers\fsr3\ (the release package) or the executable's folder is searched. The upscaler version is the newest the DLL offers for this GPU (FSR 3.1.x; FSR 4 where AMD supports it).
-#include <windows.h>
-
+// one explicitly, otherwise upscalers/fsr3/ (the release package) or the executable's folder is searched. The upscaler version is the newest the DLL offers for this GPU (FSR 3.1.x; FSR 4 where AMD supports it).
+// On Linux the same files are the shared objects libamd_fidelityfx_loader_vk.so, libamd_fidelityfx_upscaler_vk.so and libamd_fidelityfx_vk.so.
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +10,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "extras/temporal.h"
@@ -18,6 +18,7 @@
 #include "nxrt/extras.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
+#include "nxrt/os.h"
 
 #include "../../../third_party/amd_ffx_api/api/include/ffx_api.h"
 #include "../../../third_party/amd_ffx_api/api/include/ffx_api_types.h"
@@ -42,21 +43,12 @@ std::string effective_want_version() {
     return nxrt::config_get_str("upscale", "fsr_version", "3.1");
 }
 
-std::wstring exe_dir() {
-    wchar_t buf[MAX_PATH];
-    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    std::wstring p(buf, n);
-    const size_t s = p.find_last_of(L"\\/");
-    return s == std::wstring::npos ? std::wstring() : p.substr(0, s + 1);
+// The executable's folder with its trailing separator (UTF-8, '/' separators), or empty.
+std::string exe_dir() {
+    const std::string dir = os::executable_dir();
+    return dir.empty() ? std::string() : dir + "/";
 }
-std::wstring widen(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
-bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+bool exists(const std::string& p) { return os::file_exists(p); }
 
 // The candidates, in order: [upscale] fsr_dll, then the release package's upscalers\fsr3\ folder next to the executable, then the executable's own
 // folder; in each the v2.4.0 loader, the v2.4.0 standalone upscaler, then the v1.1.4 single DLL.
@@ -64,22 +56,25 @@ bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INV
 // The upscaler exports the same five ffx* entry points as the loader (measured 2026-11-19 with llvm-readobj), so it can serve as
 // the entry point when the 39 KB loader is absent and the player only dropped the one file they had (issue #10 follow-up).
 // Preferring it before amd_fidelityfx_vk.dll avoids loading an incomplete v1/FG API wrapper when both sit next to each other
-// without the loader (issue #18). The loader still wins when present: it is the documented front door.
-std::wstring find_dll() {
+// without the loader (issue #18). The loader still wins when present: it is the documented front door. UTF-8 with '/' separators;
+// [upscale] fsr_dll may name a .so on Linux.
+std::string find_dll() {
     const std::string cfg = settings().upscale.fsr_dll;
-    if (!cfg.empty()) return exists(widen(cfg)) ? widen(cfg) : std::wstring();
-    const std::wstring exe = exe_dir();
-    for (const std::wstring& dir : {exe + L"upscalers\\fsr3\\", exe})
-        for (const wchar_t* n : {L"amd_fidelityfx_loader_vk.dll", L"amd_fidelityfx_upscaler_vk.dll", L"amd_fidelityfx_vk.dll"})
+    if (!cfg.empty()) return exists(cfg) ? cfg : std::string();
+    const std::string exe = exe_dir();
+    for (const std::string& dir : {exe + "upscalers/fsr3/", exe})
+        for (const char* n : {"amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_vk.dll",
+                              "libamd_fidelityfx_loader_vk.so", "libamd_fidelityfx_upscaler_vk.so", "libamd_fidelityfx_vk.so"})
             if (exists(dir + n)) return dir + n;
     return {};
 }
 
 void on_message(uint32_t type, const wchar_t* msg) {
-    char buf[512];
-    WideCharToMultiByte(CP_UTF8, 0, msg ? msg : L"", -1, buf, sizeof buf, nullptr, nullptr);
-    if (type == FFX_API_MESSAGE_TYPE_ERROR) NXLOG_E(kTag, "%s", buf);
-    else NXLOG_W(kTag, "%s", buf);
+    // The SDK's message is UTF-16 on Windows and UTF-32 elsewhere (wchar_t); the log takes UTF-8.
+    std::string text = msg ? os::narrow(msg) : std::string();
+    if (text.size() >= 511) text.resize(511);
+    if (type == FFX_API_MESSAGE_TYPE_ERROR) NXLOG_E(kTag, "%s", text.c_str());
+    else NXLOG_W(kTag, "%s", text.c_str());
 }
 
 FfxApiResource resource(const TemporalImage& t, uint32_t state, uint32_t usage) {
@@ -345,35 +340,34 @@ public:
 
     bool load(gfx::Device& dev) {
         dev_ = &dev;
-        const std::wstring path = find_dll();
+        const std::string path = find_dll();
         if (path.empty()) {
             NXLOG_W(kTag, "no FidelityFX DLL: put amd_fidelityfx_loader_vk.dll (39 KB) and amd_fidelityfx_upscaler_vk.dll (36 MB) from the "
                           "FidelityFX SDK v2.4.0 signedbin in upscalers\\fsr3 next to the executable, or name the DLL in [upscale] fsr_dll; "
                           "the upscaler alone is enough if that is the only file you have");
             return false;
         }
-        mod_ = LoadLibraryW(path.c_str());
+        mod_ = os::library_load(path.c_str());
         if (!mod_) {
             // Error 126 is "module not found" for the DLL *or one of its dependencies*, so name the file that was tried:
             // a player cannot tell a wrong folder from a missing dependency otherwise (issue #18).
-            const std::error_code ec(static_cast<int>(GetLastError()), std::system_category());
-            char narrow_path[520] = {};
-            WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, narrow_path, sizeof narrow_path - 1, nullptr, nullptr);
+            const uint32_t err = os::last_error();
+            const std::error_code ec(static_cast<int>(err), std::system_category());
             NXLOG_E(kTag, "LoadLibrary(%s) failed: %s (error %lu). Error 126 means the file or one of the DLLs it needs is missing",
-                    narrow_path, ec.message().c_str(), GetLastError());
+                    path.c_str(), ec.message().c_str(), static_cast<unsigned long>(err));
             return false;
         }
-        create_ = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(mod_, "ffxCreateContext"));
-        destroy_ = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(mod_, "ffxDestroyContext"));
-        query_ = reinterpret_cast<PfnFfxQuery>(GetProcAddress(mod_, "ffxQuery"));
-        dispatch_ = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(mod_, "ffxDispatch"));
+        // The SDK's entry points (a data pointer from the library becomes a function pointer).
+        auto symbol = [this](const char* name) { return reinterpret_cast<void (*)()>(os::library_symbol(mod_, name)); };
+        create_ = reinterpret_cast<PfnFfxCreateContext>(symbol("ffxCreateContext"));
+        destroy_ = reinterpret_cast<PfnFfxDestroyContext>(symbol("ffxDestroyContext"));
+        query_ = reinterpret_cast<PfnFfxQuery>(symbol("ffxQuery"));
+        dispatch_ = reinterpret_cast<PfnFfxDispatch>(symbol("ffxDispatch"));
         if (!create_ || !destroy_ || !query_ || !dispatch_) {
             NXLOG_E(kTag, "the DLL does not export the FidelityFX API");
             return false;
         }
-        char n[MAX_PATH];
-        WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, n, sizeof n, nullptr, nullptr);
-        NXLOG_I(kTag, "FidelityFX API loaded from %s", n);
+        NXLOG_I(kTag, "FidelityFX API loaded from %s", path.c_str());
         return true;
     }
 
@@ -594,7 +588,7 @@ private:
     }
 
     gfx::Device* dev_ = nullptr;
-    HMODULE mod_ = nullptr;
+    void* mod_ = nullptr;   // the loaded library
     PfnFfxCreateContext create_ = nullptr;
     PfnFfxDestroyContext destroy_ = nullptr;
     PfnFfxQuery query_ = nullptr;

@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Tests for nxrt::crash_* (crash report, handler install, real termination in child processes).
-// In-process cases build reports with crash_build_report() from __except filters; child modes (--child crash_av /
-// crash_trap / crash_stackoverflow) install the real handler, fault, and must exit with code 4 and write a report.
+// In-process cases build reports with crash_build_report() from a fault handler that sees the fault and passes it on to a
+// guarded run (the __except filters of the Windows build); child modes (--child crash_av / crash_trap / crash_stackoverflow)
+// install the real handler, fault, and must exit with code 4 and write a report.
 #include "test_framework.h"
 
 #include "nxrt/abi.h"
 #include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
+#include "nxrt/os.h"
 #include "nxrt/symbols.h"
 
-#include <windows.h>
+#include "os_test_util.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -63,8 +65,9 @@ struct GuestFixture {
 
 }  // namespace
 
-// The fake lifted function. extern "C" keeps the name undecorated in the map, so the report can name it.
-extern "C" __declspec(noinline) void crash_test_fake_guest_fn(::Ctx* c) {
+// The fake lifted function. extern "C" keeps the name undecorated in the map (and exported from the executable's symbol
+// table on Linux), so the report can name it.
+extern "C" NXRT_NOINLINE void crash_test_fake_guest_fn(::Ctx* c) {
     if (g_fake_mode == 1) {
         volatile uint64_t v = *g_null_ptr;
         c->x[5] = v;
@@ -73,33 +76,51 @@ extern "C" __declspec(noinline) void crash_test_fake_guest_fn(::Ctx* c) {
     }
 }
 
-// Filter-expression helper: the report is built while the exception context is still live.
-__declspec(noinline) void crash_test_capture(EXCEPTION_POINTERS* ep) { g_report = nxrt::crash_build_report(ep); }
+namespace {
 
-// The __try functions hold no C++ objects.
-__declspec(noinline) void run_fake_guest_guarded(::Ctx* c) {
-    __try {
-        crash_test_fake_guest_fn(c);
-    } __except (crash_test_capture(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
-    }
+// The report is built in the fault handler, while the fault state (os::fault_context) is still live; the handler passes the
+// fault on (ContinueSearch), so the guarded run around the faulting call catches it and the test goes on.
+nxrt::os::FaultResult capture_fault(const nxrt::os::FaultInfo& f) {
+    g_report = nxrt::crash_build_report(f);
+    return nxrt::os::FaultResult::ContinueSearch;
+}
+void* g_capture_token = nullptr;
+void ensure_capture_handler() {
+    if (!g_capture_token) g_capture_token = nxrt::os::fault_handler_add(capture_fault, false);
+}
+// Runs fn(arg) under the capture handler; the fault it raises (if any) is contained.
+bool run_guarded(bool (*fn)(void*), void* arg) {
+    ensure_capture_handler();
+    return nxrt::os::guarded_run(fn, arg);
 }
 
-__declspec(noinline) void raise_guarded(DWORD code) {
-    __try {
-        RaiseException(code, 0, 0, nullptr);
-    } __except (crash_test_capture(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
-    }
+bool fake_guest_body(void* p) {
+    crash_test_fake_guest_fn(static_cast<::Ctx*>(p));
+    return true;
+}
+void run_fake_guest_guarded(::Ctx* c) { run_guarded(fake_guest_body, c); }
+
+struct RaiseArg {
+    uint32_t code;
+};
+bool raise_body(void* p) {
+    // A continuable raise of the guest's trap code, as the runtime's trap() does: the handler sees FaultInfo.code == code.
+    nxrt::os::raise_fault_contained(static_cast<RaiseArg*>(p)->code);
+    return true;
+}
+void raise_guarded(uint32_t code) {
+    RaiseArg a{code};
+    run_guarded(raise_body, &a);
 }
 
-// The fault sits in a called function: without /EHa, clang-cl does not catch a fault in the __try body itself.
-__declspec(noinline) void crash_test_null_write() { *g_null_int = 1; }
-
-__declspec(noinline) void null_write_guarded() {
-    __try {
-        crash_test_null_write();
-    } __except (crash_test_capture(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
-    }
+NXRT_NOINLINE void crash_test_null_write() { *g_null_int = 1; }
+bool null_write_body(void*) {
+    crash_test_null_write();
+    return true;
 }
+void null_write_guarded() { run_guarded(null_write_body, nullptr); }
+
+}  // namespace
 
 // Registers the fixture on this thread, runs the fake guest with `mode`, returns the captured report.
 static std::string run_guest_fault(int mode) {
@@ -192,19 +213,23 @@ NXTEST(recent_files_keep_last_32) {
     nxrt::diag_clear_recent_files();
 }
 
+// A crash handler of the test's own: the sentinel that must be put back by crash_uninstall.
+bool sentinel_handler(const nxrt::os::FaultInfo&) { return true; }
+
 NXTEST(install_is_idempotent_and_uninstall_restores) {
-    LPTOP_LEVEL_EXCEPTION_FILTER before = SetUnhandledExceptionFilter(nullptr);
-    SetUnhandledExceptionFilter(before);
+    const nxrt::os::CrashHandler before = nxrt::os::set_crash_handler(sentinel_handler);
+    nxrt::os::set_crash_handler(before);
     nxrt::CrashOptions opt;
     opt.terminate = false;
     nxrt::crash_install(opt);
     nxrt::crash_install(opt);
-    LPTOP_LEVEL_EXCEPTION_FILTER ours = SetUnhandledExceptionFilter(nullptr);
-    CHECK_MSG(ours != before, "crash filter not installed");
-    SetUnhandledExceptionFilter(ours);
+    const nxrt::os::CrashHandler ours = nxrt::os::crash_handler_current();
+    CHECK_MSG(ours != sentinel_handler, "crash filter not installed");
+    CHECK_MSG(ours != nullptr, "crash filter is a null handler");
     nxrt::crash_uninstall();
-    LPTOP_LEVEL_EXCEPTION_FILTER after = SetUnhandledExceptionFilter(before);
+    const nxrt::os::CrashHandler after = nxrt::os::crash_handler_current();
     CHECK_MSG(after == before, "uninstall did not restore the previous filter");
+    nxrt::os::set_crash_handler(before);
 }
 
 NXTEST(exception_counter_counts_reports) {
@@ -221,7 +246,7 @@ namespace {
 constexpr int kChildExitCode = 4;
 
 // Unbounded on purpose; volatile pad keeps the call from being turned into a loop.
-__declspec(noinline) int crash_test_recurse(int n) {
+NXRT_NOINLINE int crash_test_recurse(int n) {
     volatile char pad[256];
     pad[0] = static_cast<char>(n);
     if (pad[0] == 123 && n < 0) return 0;  // never true in practice; keeps the function from being provably infinite
@@ -234,13 +259,7 @@ void child_options(int argc, char** argv, nxrt::CrashOptions& o) {
     o.exit_code = kChildExitCode;
 }
 
-std::string temp_file(const char* prefix) {
-    char dir[MAX_PATH] = {};
-    char path[MAX_PATH] = {};
-    GetTempPathA(sizeof dir, dir);
-    GetTempFileNameA(dir, prefix, 0, path);
-    return path;
-}
+std::string temp_file(const char* prefix) { return nxtest::temp_path(prefix); }
 
 std::string read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -249,31 +268,22 @@ std::string read_file(const std::string& path) {
     return ss.str();
 }
 
-// Starts this exe as `--child <mode> <report>` with NXRT_LOG pointing at `log`, waits up to 30 s.
-bool run_child(const char* mode, const std::string& report, const std::string& log, DWORD& exit_code) {
-    char exe[MAX_PATH * 4] = {};
-    GetModuleFileNameA(nullptr, exe, sizeof exe);
-    std::string cmd = std::string("\"") + exe + "\" --child " + mode + " \"" + report + "\"";
-    std::vector<char> cmdline(cmd.begin(), cmd.end());
-    cmdline.push_back('\0');
-    SetEnvironmentVariableA("NXRT_LOG", log.c_str());
-    STARTUPINFOA si{};
-    si.cb = sizeof si;
-    PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessA(exe, cmdline.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
-    SetEnvironmentVariableA("NXRT_LOG", nullptr);
-    if (!ok) return false;
-    bool finished = WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0;
-    if (!finished) TerminateProcess(pi.hProcess, 1);
-    else GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return finished;
+// Starts this exe as `--child <mode> <report>` with NXRT_LOG pointing at `log`, waits up to 30 s. Returns false when the child
+// did not end in time (it is killed then).
+bool run_child(const char* mode, const std::string& report, const std::string& log, uint32_t& exit_code) {
+    const char* saved_log = std::getenv("NXRT_LOG");
+    nxtest::set_env("NXRT_LOG", log);
+    const int code = nxtest::run_child(mode, {report}, 30000);
+    if (saved_log) nxtest::set_env("NXRT_LOG", saved_log);
+    else nxtest::set_env("NXRT_LOG", "");
+    if (code < 0) return false;
+    exit_code = static_cast<uint32_t>(code);
+    return true;
 }
 
 void remove_temp(const std::string& path) {
-    DeleteFileA(path.c_str());
-    DeleteFileA((path + ".prev").c_str());
+    nxtest::remove_file(path);
+    nxtest::remove_file(path + ".prev");
 }
 
 void check_report_sections(const std::string& text) {
@@ -318,9 +328,9 @@ NXTEST_CHILD(crash_stackoverflow) {
 NXTEST(child_access_violation_terminates_with_report) {
     const std::string report = temp_file("nxr");
     const std::string log = temp_file("nxl");
-    DWORD code = 0;
+    uint32_t code = 0;
     CHECK_MSG(run_child("crash_av", report, log, code), "child did not finish within 30 s");
-    CHECK_EQ(code, static_cast<DWORD>(kChildExitCode));
+    CHECK_EQ(code, static_cast<uint32_t>(kChildExitCode));
     const std::string text = read_file(report);
     CHECK_MSG(!text.empty(), "no report file written");
     check_report_sections(text);
@@ -335,9 +345,9 @@ NXTEST(child_access_violation_terminates_with_report) {
 NXTEST(child_guest_trap_terminates_and_logs) {
     const std::string report = temp_file("nxr");
     const std::string log = temp_file("nxl");
-    DWORD code = 0;
+    uint32_t code = 0;
     CHECK_MSG(run_child("crash_trap", report, log, code), "child did not finish within 30 s");
-    CHECK_EQ(code, static_cast<DWORD>(kChildExitCode));
+    CHECK_EQ(code, static_cast<uint32_t>(kChildExitCode));
     const std::string text = read_file(report);
     CHECK_MSG(has(text, "GUEST TRAP"), "report does not name the guest trap");
     CHECK_MSG(has(text, "HOST EXCEPTION 0xE0000001"), "trap header missing");
@@ -349,9 +359,9 @@ NXTEST(child_guest_trap_terminates_and_logs) {
 NXTEST(child_stack_overflow_terminates_with_report) {
     const std::string report = temp_file("nxr");
     const std::string log = temp_file("nxl");
-    DWORD code = 0;
+    uint32_t code = 0;
     CHECK_MSG(run_child("crash_stackoverflow", report, log, code), "child did not finish within 30 s");
-    CHECK_EQ(code, static_cast<DWORD>(kChildExitCode));
+    CHECK_EQ(code, static_cast<uint32_t>(kChildExitCode));
     const std::string text = read_file(report);
     CHECK_MSG(has(text, "EXCEPTION 0xC00000FD"), "stack overflow header missing");
     CHECK_MSG(has(text, "host call stack"), "host call stack missing");

@@ -2,7 +2,7 @@
 // The scripted-run executor (S5): runs the steps of a parsed script (tt_script.h) one frame boundary at a time.
 // Each call to Runner::frame is one frame; a step that blocks consumes the frame, a step that does not lets the next one run in the
 // same call. Failure and pass call tt::end_run (exit code 1 / 0).
-#include <windows.h>
+#include "nxrt/os.h"
 
 #include <algorithm>
 #include <cmath>
@@ -135,7 +135,7 @@ bool Runner::write_live_status(uint64_t k, const GameState& s, bool valid, const
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         f << b;
     }
-    return MoveFileExA(tmp.c_str(), fin.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;       // fails while a reader has the old file open: the caller retries
+    return os::file_move_replace(tmp, fin);       // fails while a reader has the old file open: the caller retries
 }
 
 bool Runner::poll_live(uint64_t k, const GameState& s, bool valid) {
@@ -189,8 +189,8 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
     mouse_x_ = mouse_y_ = 0;       // the impulse lasts for the frame of the step that sets it
     if (!live_path_.empty()) {         // express lane of live mode: a file <live>.shot holding a name asks for a screenshot now, whatever step is running
         const std::string abort_req = live_path_ + ".abort";       // drops every step that has not finished (a wait that can never be met), releases the pad
-        if (GetFileAttributesA(abort_req.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            DeleteFileA(abort_req.c_str());
+        if (os::file_exists(abort_req)) {
+            os::file_delete(abort_req);
             NXLOG_W("tt", "live: abort requested, dropping %zu pending steps", script_.steps.size() - idx_);
             idx_ = script_.steps.size();
             started_ = false;
@@ -201,10 +201,10 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
             warped_ = false;
         }
         const std::string req = live_path_ + ".shot";
-        if (GetFileAttributesA(req.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (os::file_exists(req)) {
             std::string name;
             { std::ifstream f(req, std::ios::binary); std::getline(f, name); }
-            DeleteFileA(req.c_str());
+            os::file_delete(req);
             while (!name.empty() && (name.back() == 13 || name.back() == ' ')) name.pop_back();
             std::string why;
             if (!name.empty() && !take_shot(name, &why)) NXLOG_W("tt", "live shot %s: %s", name.c_str(), why.c_str());
@@ -341,7 +341,7 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
                 break;
             }
             case StepKind::Mash: {
-                const uint64_t now_ms = GetTickCount64();
+                const uint64_t now_ms = os::tick_ms64();
                 if (first) { start_ms_ = now_ms; next_mash_ms_ = now_ms; remaining_ = 0; }
                 const bool met = valid && s.have_world && std::memcmp(st.text == "area" ? s.area : s.world, st.id, 16) == 0;
                 if (met) { pressing_ = 0; advance(); continue; }
@@ -361,17 +361,17 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
                 advance();
                 continue;
             case StepKind::WaitMs: {
-                const uint64_t now_ms = GetTickCount64();
+                const uint64_t now_ms = os::tick_ms64();
                 if (first) start_ms_ = now_ms;
                 if (static_cast<double>(now_ms - start_ms_) >= st.x) { advance(); continue; }
                 return;
             }
             case StepKind::Warp: {
-                if (!warped_ && first) { gate_open_ = !warp_wait_loader_; gate_logged_ = false; idle_frames_ = 0; gate_start_ms_ = GetTickCount64(); }
+                if (!warped_ && first) { gate_open_ = !warp_wait_loader_; gate_logged_ = false; idle_frames_ = 0; gate_start_ms_ = os::tick_ms64(); }
                 if (!warped_ && !gate_open_) {
                     uint32_t pending = 0;
                     const detail::LoaderState ls = detail::loader_state(&pending);
-                    const uint64_t waited = GetTickCount64() - gate_start_ms_;
+                    const uint64_t waited = os::tick_ms64() - gate_start_ms_;
                     if (ls == detail::LoaderState::Unknown) {
                         gate_open_ = true;                     // nothing readable to wait for (no game globals yet, or a test rig without them)
                     } else if (ls == detail::LoaderState::Idle) {

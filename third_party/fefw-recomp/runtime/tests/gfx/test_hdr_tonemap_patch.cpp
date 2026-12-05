@@ -15,6 +15,7 @@
 #include "project_root.h"
 
 #include "extras/hdr_tonemap_patch.h"
+#include "os_test_util.h"
 
 NXTEST_GROUP(hdr_tonemap_patch)
 
@@ -25,7 +26,15 @@ namespace hdr = nxrt::extras;
 
 const fs::path kSpvDir = nxtest::project_path("work/shader_cache/spirv");
 const fs::path kTonemapPath = kSpvDir / "e728113b14f3564a.spv";
-const char* kSpirvVal = "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+// spirv-val of the Vulkan SDK: NXRT_SPIRV_VAL names it, else the SDK's install on Windows, else the one on PATH.
+std::string spirv_val_path() {
+    if (const char* e = std::getenv("NXRT_SPIRV_VAL"); e && *e) return e;
+#if defined(_WIN32)
+    return "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+#else
+    return "spirv-val";
+#endif
+}
 
 constexpr uint32_t kOpExtInst = 12, kOpFMul = 133, kOpStore = 62, kOpImageSampleImplicitLod = 87;
 constexpr uint32_t kGlslFMax = 40;
@@ -159,7 +168,7 @@ NXTEST(spirv_val_accepts_patched_output) {
         return;
     }
     std::error_code ec;
-    if (!fs::is_regular_file(kSpirvVal, ec)) {
+    if (!fs::is_regular_file(spirv_val_path(), ec)) {
         nxtest::skip("spirv-val not present");
         return;
     }
@@ -170,11 +179,9 @@ NXTEST(spirv_val_accepts_patched_output) {
         CHECK(false);
         return;
     }
-    const char* temp = std::getenv("TEMP");
-    const fs::path tmp = std::string(temp ? temp : ".") + "\\nxrt_hdr_tm.spv";
+    const fs::path tmp = fs::path(nxtest::temp_base()) / "nxrt_hdr_tm.spv";
     CHECK(write_words(tmp, out));
-    // cmd.exe strips the outermost pair of quotes when the line starts with one, so the whole line is wrapped in an extra pair.
-    const std::string cmd = std::string("\"\"") + kSpirvVal + "\" --target-env vulkan1.3 \"" + tmp.string() + "\"\"";
+    const std::string cmd = nxtest::command_line(spirv_val_path(), {"--target-env", "vulkan1.3", tmp.string()});
     const int rc = std::system(cmd.c_str());
     printf("hdr_tonemap_patch: spirv-val exit code %d\n", rc);
     CHECK_EQ(rc, 0);
