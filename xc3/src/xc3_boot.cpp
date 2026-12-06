@@ -144,6 +144,10 @@ int main(int argc, char **argv) {
     // Match XC3's deferred light-probe list writers by attachment format (R32G32_UINT list + R32_UINT mask)
     // rather than XC2's hardcoded 11-hash default list.
     if (!nxrt::config_has("nvn", "earlyz_fs")) nxrt::config_set("nvn", "earlyz_fs", "auto");
+    // Overlap guest CPU and render thread (present_ahead = auto -> 1) safely via whole-pool submit-time write capture.
+    if (!nxrt::config_has("nvn", "mirror_capture")) nxrt::config_set("nvn", "mirror_capture", "auto");
+    if (!nxrt::config_has("nvn", "snapshot_instances")) nxrt::config_set("nvn", "snapshot_instances", "auto");
+    if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "auto");
     nxrt::play::load();
     const nxrt::play::DisplayConfig play_disp = nxrt::play::display();
 
@@ -178,6 +182,21 @@ int main(int argc, char **argv) {
         dd.headless = headless ? 1 : 0;
         gfx_device = nxrt::gfx::Device::create(dd, &err);
         if (!gfx_device) die("graphics device: %s", err.c_str());
+        // On integrated GPUs with >= 16 GiB shared device-local memory (e.g. 32-64 GiB laptops), grant a 2 GiB pool
+        // mirror budget by default so mirror_capture = auto + present_ahead = 1 overlap CPU and GPU cleanly.
+        if (!nxrt::config_has("nvn", "pool_mirror_mb") &&
+            gfx_device->properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+            gfx_device->physical() != VK_NULL_HANDLE) {
+            VkPhysicalDeviceMemoryProperties mp{};
+            vkGetPhysicalDeviceMemoryProperties(gfx_device->physical(), &mp);
+            uint64_t dev_local = 0;
+            for (uint32_t h = 0; h < mp.memoryHeapCount; ++h)
+                if (mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                    dev_local = std::max<uint64_t>(dev_local, mp.memoryHeaps[h].size);
+            if (dev_local >= (16ull << 30)) {
+                nxrt::config_set("nvn", "pool_mirror_mb", "2048");
+            }
+        }
         nxrt::gfx::RendererDesc rd;
         rd.headless_width = 1280;
         rd.headless_height = 720;

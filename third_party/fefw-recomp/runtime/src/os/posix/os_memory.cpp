@@ -15,6 +15,9 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/falloc.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -32,6 +35,68 @@ static std::map<uint64_t, Seg> g_segs;                       // by base address
 // scanning the whole table. The table holds millions of page-sized segments while a game maps its address region
 // granule by granule, and a scan per release made the SDK's rollback of that region take hours.
 static std::map<uint64_t, uint64_t> g_reservations;
+#ifdef __linux__
+// Sparse memfd backing write_watch reservations (the alias window) on Linux so GPU VK_EXT_external_memory_host
+// imports can map a separate private VMA of the same physical pages. Keeping the GPU userptr on its own VMA
+// prevents Intel i915/xe mmu_notifier invalidation + hmm_range_fault(WRITE) from fighting UFFD_WP on every submit.
+static int g_ww_mfd = -1;
+static bool g_ww_mfd_tried = false;
+static constexpr uint64_t kWwMfdLimit = 0x10000000000ull;   // 1 TiB sparse memfd (file offset == guest VA)
+static std::map<uint64_t, uint64_t> g_ww_mfd_ranges;        // disjoint merged [lo, hi) backed by g_ww_mfd
+
+static int ww_mfd_ensure_locked() {
+    if (!g_ww_mfd_tried) {
+        g_ww_mfd_tried = true;
+        int fd = memfd_create("nxrt_ww", MFD_CLOEXEC);
+        if (fd >= 0) {
+            if (ftruncate(fd, static_cast<off_t>(kWwMfdLimit)) == 0) {
+                g_ww_mfd = fd;
+            } else {
+                close(fd);
+            }
+        }
+    }
+    return g_ww_mfd;
+}
+
+static void ww_mfd_insert_locked(uint64_t lo, uint64_t hi) {
+    auto it = g_ww_mfd_ranges.upper_bound(lo);
+    if (it != g_ww_mfd_ranges.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second >= lo) it = prev;
+    }
+    while (it != g_ww_mfd_ranges.end() && it->first <= hi) {
+        lo = std::min(lo, it->first);
+        hi = std::max(hi, it->second);
+        it = g_ww_mfd_ranges.erase(it);
+    }
+    g_ww_mfd_ranges[lo] = hi;
+}
+
+static bool ww_mfd_contains_locked(uint64_t lo, uint64_t hi) {
+    if (lo >= hi || g_ww_mfd < 0) return false;
+    auto it = g_ww_mfd_ranges.upper_bound(lo);
+    if (it == g_ww_mfd_ranges.begin()) return false;
+    --it;
+    return it->first <= lo && it->second >= hi;
+}
+
+static bool ww_mfd_erase_locked(uint64_t lo, uint64_t hi) {
+    if (lo >= hi || g_ww_mfd < 0) return false;
+    bool hit = false;
+    auto it = g_ww_mfd_ranges.upper_bound(lo);
+    if (it != g_ww_mfd_ranges.begin()) --it;
+    while (it != g_ww_mfd_ranges.end() && it->first < hi) {
+        const uint64_t r_lo = it->first, r_hi = it->second;
+        if (r_hi <= lo) { ++it; continue; }
+        hit = true;
+        it = g_ww_mfd_ranges.erase(it);
+        if (r_lo < lo) g_ww_mfd_ranges[r_lo] = lo;
+        if (r_hi > hi) g_ww_mfd_ranges[hi] = r_hi;
+    }
+    return hit;
+}
+#endif
 static std::atomic<uint64_t> g_map_generation{1};            // bumped on every host mapping change
 thread_local std::string t_maps;                             // the /proc/self/maps snapshot (per thread)
 thread_local uint64_t t_maps_ns = 0;
@@ -317,8 +382,24 @@ uint64_t vm_reserve(uint64_t addr, uint64_t size, uint32_t protect, bool top_dow
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
     if (want) flags |= MAP_FIXED_NOREPLACE;
     (void)top_down;
-    (void)write_watch;   // soft-dirty bits need nothing from the mapping
-    void* p = mmap(reinterpret_cast<void*>(want), sz, PROT_NONE, flags, -1, 0);
+    bool use_ww_mfd = false;
+    int map_fd = -1;
+    off_t map_off = 0;
+#ifdef __linux__
+    if (write_watch && want && want <= kWwMfdLimit && sz <= kWwMfdLimit - want) {
+        std::lock_guard<std::mutex> lk(g_mem_mu);
+        const int fd = ww_mfd_ensure_locked();
+        if (fd >= 0) {
+            use_ww_mfd = true;
+            map_fd = fd;
+            map_off = static_cast<off_t>(want);
+            flags = MAP_SHARED | MAP_FIXED_NOREPLACE;
+        }
+    }
+#else
+    (void)write_watch;
+#endif
+    void* p = mmap(reinterpret_cast<void*>(want), sz, PROT_NONE, flags, map_fd, map_off);
     if (p == MAP_FAILED) {
         // EEXIST: the place is taken. What the caller needs to know is that the reservation did not happen.
         set_last_error(kErrorNotEnoughMemory);
@@ -341,6 +422,9 @@ uint64_t vm_reserve(uint64_t addr, uint64_t size, uint32_t protect, bool top_dow
         s.alloc_base = base;
         g_segs[base] = s;
         g_reservations[base] = sz;
+#ifdef __linux__
+        if (use_ww_mfd) ww_mfd_insert_locked(base, base + sz);
+#endif
         mem_bump_generation();
     }
     return base;
@@ -378,9 +462,16 @@ bool vm_decommit(uint64_t addr, uint64_t size) {
         auto it = seg_at_locked(base);
         const bool private_range = it != g_segs.end() && it->second.type == kMemPrivate;
         if (private_range && mprotect(reinterpret_cast<void*>(base), sz, PROT_NONE) == 0) {
-            // The pages of a private anonymous mapping are dropped with MADV_DONTNEED; a second touch gives
-            // zero pages again, as after MEM_DECOMMIT.
-            madvise(reinterpret_cast<void*>(base), sz, MADV_DONTNEED);
+#ifdef __linux__
+            if (ww_mfd_contains_locked(base, base + sz)) {
+                (void)fallocate(g_ww_mfd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(base), static_cast<off_t>(sz));
+            } else
+#endif
+            {
+                // The pages of a private anonymous mapping are dropped with MADV_DONTNEED; a second touch gives
+                // zero pages again, as after MEM_DECOMMIT.
+                madvise(reinterpret_cast<void*>(base), sz, MADV_DONTNEED);
+            }
             set_locked(base, sz, kMemReserve, kPageNoAccess, kMemPrivate, base);
             return true;
         }
@@ -423,6 +514,11 @@ bool vm_release(uint64_t addr) {
         set_error_from_errno(errno);
         return false;
     }
+#ifdef __linux__
+    if (ww_mfd_erase_locked(lo, lo + sz)) {
+        (void)fallocate(g_ww_mfd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(lo), static_cast<off_t>(sz));
+    }
+#endif
     g_reservations.erase(res);
     drop_locked(lo, sz);
     // Leave a free record over the released range: the table has seen this address, so a query here (the next
@@ -546,6 +642,34 @@ bool vm_query(uint64_t addr, MemoryInfo* info) {
     info->protect = kPageNoAccess;
     info->type = 0;
     return true;
+}
+
+void* write_watch_private_view(uint64_t addr, uint64_t size) {
+#ifdef __linux__
+    using namespace posix_detail;
+    if (size == 0 || addr > kWwMfdLimit || size > kWwMfdLimit - addr) return nullptr;
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lk(g_mem_mu);
+        if (g_ww_mfd < 0 || !ww_mfd_contains_locked(addr, addr + size)) return nullptr;
+        fd = g_ww_mfd;
+    }
+    void* p = mmap(nullptr, static_cast<size_t>(size), PROT_READ | PROT_WRITE, MAP_SHARED, fd, static_cast<off_t>(addr));
+    return p == MAP_FAILED ? nullptr : p;
+#else
+    (void)addr;
+    (void)size;
+    return nullptr;
+#endif
+}
+
+void write_watch_private_view_unmap(void* view, uint64_t size) {
+#ifdef __linux__
+    if (view && size) munmap(view, static_cast<size_t>(size));
+#else
+    (void)view;
+    (void)size;
+#endif
 }
 
 }  // namespace nxrt::os

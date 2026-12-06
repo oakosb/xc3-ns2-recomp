@@ -179,4 +179,7 @@ bool write_watch_reset(uint64_t addr, uint64_t size) {
     return ResetWriteWatch(reinterpret_cast<PVOID>(addr), SIZE_T(size)) == 0;
 }
 
+void* write_watch_private_view(uint64_t, uint64_t) { return nullptr; }
+void write_watch_private_view_unmap(void*, uint64_t) {}
+
 }  // namespace nxrt::os

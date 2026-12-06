@@ -263,10 +263,21 @@ NXTEST(write_watch_arm_write_poll) {
     CHECK_EQ(count, size_t(0));
     CHECK_EQ(*reinterpret_cast<const volatile uint32_t*>(base + 0x1000 + 16), 1u);
     CHECK_EQ(*reinterpret_cast<const volatile uint32_t*>(base + 0x3000 + 16), 2u);
-    // Pages that were written stay writable until the next arm.
+    // Pages stay continuously tracked across polls (matching Windows GetWriteWatch(WRITE_WATCH_FLAG_RESET)),
+    // which mirror_capture relies on to capture per-frame writes without re-arming every frame.
     *reinterpret_cast<volatile uint32_t*>(base + 0x1000 + 16) = 3;
     CHECK(write_watch_poll(base, 0x8000, pages, 8, &count));
+    CHECK_EQ(count, size_t(1));
+    CHECK_EQ(pages[0], base + 0x1000);
+    // Multi-range independence: arming a second pre-dirty range must still detect subsequent writes on it.
+    *reinterpret_cast<volatile uint32_t*>(base + 0x9000) = 77;
+    CHECK(write_watch_arm(base + 0x8000, 0x8000, true));
+    CHECK(write_watch_poll(base + 0x8000, 0x8000, pages, 8, &count));
     CHECK_EQ(count, size_t(0));
+    *reinterpret_cast<volatile uint32_t*>(base + 0x9000) = 88;
+    CHECK(write_watch_poll(base + 0x8000, 0x8000, pages, 8, &count));
+    CHECK_EQ(count, size_t(1));
+    CHECK_EQ(pages[0], base + 0x9000);
     // Arming again records the next writes; reset forgets the earlier ones.
     CHECK(write_watch_arm(base, 0x8000, true));
     *reinterpret_cast<volatile uint32_t*>(base + 0x7000) = 4;

@@ -299,6 +299,11 @@ bool write_watch_arm(uint64_t addr, uint64_t size, bool reset_first);
 // Returns false when the host cannot answer (then the caller must assume everything was written).
 bool write_watch_poll(uint64_t addr, uint64_t size, uint64_t* pages_out, size_t cap, size_t* count_out);
 bool write_watch_reset(uint64_t addr, uint64_t size);
+// Maps a separate private VMA sharing the same physical pages as a write_watch reservation [addr, addr+size),
+// so GPU host-pointer imports (VK_EXT_external_memory_host) do not share PTEs with UFFD_WP write tracking.
+// Returns nullptr when unsupported (Windows, or non-memfd ranges).
+void* write_watch_private_view(uint64_t addr, uint64_t size);
+void write_watch_private_view_unmap(void* view, uint64_t size);
 
 // ---- fault handlers (AddVectoredExceptionHandler) -------------------------------------------------------------------
 // A fault on any thread: an access violation (read/write/execute of an inaccessible page), an illegal instruction,

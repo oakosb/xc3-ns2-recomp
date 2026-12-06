@@ -677,12 +677,15 @@ enum RsZone : int { kRsHead, kRsPrep, kRsFb, kRsPass, kRsPipe, kRsDyn, kRsSets, 
                    kRsKey, kRsLookup, kRsBind,   // the three parts of the pipe zone (nested timers, they do not disturb the marks)
                    kRsPrepAttach, kRsPrepTex, kRsPrepUpscale,   // the three parts of the prep zone: attachments, textures, upscale
                    kRsN };
+enum EpWhy : int { kEpTarget, kEpLayout, kEpTexPrep, kEpBarFb, kEpBar, kEpQuery, kEpClear, kEpCopy, kEpOther, kEpN };
 struct RStats {
     uint64_t cyc[kRsN] = {};
     uint64_t draws = 0, draws_desc = 0, draws_pipe = 0, draws_ubo = 0, sets = 0, set_hits = 0, set_writes = 0, res_tex = 0, res_img = 0, res_memo = 0;
     uint64_t binds = 0, binds_same = 0, layouts = 0, keys = 0, dispatches = 0;
     uint64_t miss_first = 0, miss_uboofs = 0, miss_ubo = 0, miss_tex = 0, miss_other = 0;   // set cache misses by what differs from the last set of that layout
     uint64_t culled = 0;   // draws whose scissor leaves no pixel of the target (census: the game culls, so this should be ~0)
+    uint64_t wm_ubo = 0, wm_report = 0, wm_event = 0, wm_pass_splits = 0, wm_bytes = 0, pass_begins = 0, barriers = 0;
+    uint64_t ep[kEpN] = {};
 };
 RStats g_rs;
 uint64_t g_rs_t = 0;   // TSC at the last phase mark
@@ -780,6 +783,10 @@ void rs_report() {
     static uint64_t fb_hits_last = 0;
     NXLOG_I("nvn.rstats", "fb memo: %.0f hits/frame of %.0f draws, mode %d, %llu mismatches since start",
             (g_fb_memo_hits - fb_hits_last) * pf, s.draws * pf, fb_memo_mode(), static_cast<unsigned long long>(g_fb_memo_bad));
+    NXLOG_I("nvn.rstats", "passes/frame %.1f (end: target %.1f layout %.1f tex %.1f bar_fb %.1f bar %.1f qry %.1f clr %.1f cpy %.1f oth %.1f), barriers %.1f | write_mem/frame: ubo %.1f report %.1f event %.1f (pass_splits %.1f, %.1f KiB)",
+            s.pass_begins * pf, s.ep[kEpTarget] * pf, s.ep[kEpLayout] * pf, s.ep[kEpTexPrep] * pf, s.ep[kEpBarFb] * pf, s.ep[kEpBar] * pf,
+            s.ep[kEpQuery] * pf, s.ep[kEpClear] * pf, s.ep[kEpCopy] * pf, s.ep[kEpOther] * pf,
+            s.barriers * pf, s.wm_ubo * pf, s.wm_report * pf, s.wm_event * pf, s.wm_pass_splits * pf, s.wm_bytes * pf / 1024.0);
     fb_hits_last = g_fb_memo_hits;
     g_lean_push_full = g_lean_push_delta = g_lean_push_none = g_lean_push_writes = 0;
     last_p = p;
@@ -887,7 +894,7 @@ bool g_vp_centered = false;
 
 void split_maybe();   // [nvn] split_draws, defined after end_pass
 
-bool end_pass(bool to_pass = false) {
+bool end_pass(bool to_pass = false, int why = kEpOther) {
     if (!P.open) {
         if (!to_pass) {
             if (!g_pending.empty()) {
@@ -901,6 +908,7 @@ bool end_pass(bool to_pass = false) {
         }
         return false;
     }
+    if (why >= 0 && why < kEpN) ++g_rs.ep[why];
     xfb_end_in_pass();
     vkCmdEndRendering(F->cb);
     P.open = false;
@@ -1147,7 +1155,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         return true;
     }
     const uint32_t cf = matched ? (P.color_feedback | color_feedback) : color_feedback;
-    end_pass(true);
+    end_pass(true, matched ? kEpLayout : kEpTarget);
     flush_write_mem_barrier();
     if (!g_pending.empty()) {
         bool conflict = false;
@@ -1290,6 +1298,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         device().cmd_checkpoint(F->cb, cp);
     }
     vkCmdBeginRendering(F->cb, &ri);
+    ++g_rs.pass_begins;
     P.open = true;
     P.targets_clean = true;
     P.int_outputs = want_int_out;
@@ -2387,7 +2396,7 @@ void prepare_textures(const ProgLayout& pl) {
     }
     for (Texture* t : need) out_texture_read(t);           // an upload reads game memory: compute results held there go back first
     for (Texture* t : need_storage) out_texture_read(t);
-    end_pass(true);     // layout changes and uploads follow: each carries the dependency for its own image
+    end_pass(true, kEpTexPrep);     // layout changes and uploads follow: each carries the dependency for its own image
     counters().pass_breaks.fetch_add(1, std::memory_order_relaxed);
     for (Texture* t : need) {
         tex_ensure_current(t, *F);
@@ -6444,7 +6453,7 @@ bool report_counter(uint64_t address, uint64_t* out) {
     return true;
 }
 
-void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size);
+void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size, bool is_ubo = true);
 
 // A counter report whose counter word is a query's result: the placeholder (counter 0, the timestamp), the result over the counter word
 // (query < 0: none), and with stamp_after the timestamp again (the feedback query's second result lands on it).
@@ -6613,14 +6622,14 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
             return;
         }
     }
-    do_write_memory(address, &rep, sizeof rep);
+    do_write_memory(address, &rep, sizeof rep, false);
     if (query < 0) return;
     flush_write_mem_barrier();
     const BufRef b = resolve_buffer(address, sizeof rep);
     if (!b.ok) return;
     vkCmdCopyQueryPoolResults(F->cb, qp, static_cast<uint32_t>(query), 1, b.buffer, b.offset, 16, kFlags);
     memory_barrier(F->cb);
-    if (stamp_after) do_write_memory(address + 8, &rep.timestamp, 8);
+    if (stamp_after) do_write_memory(address + 8, &rep.timestamp, 8, false);
 }
 
 bool conditional_render_enabled(uint32_t mode, uint64_t address) {
@@ -6745,7 +6754,7 @@ void do_clear_texture(const P_ClearTexture& p) {
         }
         TRACE("clear texture %s kind %u value %s", tex_desc(p.tex, a, sizeof a), p.kind, v);
     }
-    end_pass();
+    end_pass(false, kEpClear);
     SubRes s = sub_of(p.view, p.has_view);
     tex_ensure_current(t, *F);
     tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -6890,7 +6899,7 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
         char a[96], b[96];
         TRACE("copy texture %s -> %s", tex_desc(s, a, sizeof a), tex_desc(d, b, sizeof b));
     }
-    end_pass();
+    end_pass(false, kEpCopy);
     const SubRes ss = sub_of(p.src_view, p.has_src_view), ds = sub_of(p.dst_view, p.has_dst_view);
     const VkExtent3D se = tex_extent(s, ss.level), de = tex_extent(d, ds.level);
     P_CopyRegion sr = p.has_src_region ? p.src_region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(se.width), static_cast<int32_t>(se.height), static_cast<int32_t>(se.depth)};
@@ -6985,18 +6994,21 @@ void do_downsample(const P_Downsample& p) {
     gstamp("downsample");
 }
 
-void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
+void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size, bool is_ubo) {
     // a GPU-ordered write of up to 64 KiB into pool memory (UpdateUniformBuffer, counters, events).
     // Narrow coalesced transfer barriers: avoids TWO full ALL_COMMANDS->ALL_COMMANDS GPU stalls per write.
     flush_pending_reports_if_overlaps(gpu_addr, size);
+    const bool was_open = P.open;
     const bool had_barrier = end_pass(true);
+    if (was_open) ++g_rs.wm_pass_splits;
+    g_rs.wm_bytes += size;
     if (g_pending_write_mem) {
         const bool overlaps = g_wm_last_size && gpu_addr < g_wm_last_addr + g_wm_last_size && g_wm_last_addr < gpu_addr + size;
         if (overlaps) transfer_post_barrier(F->cb);
     } else if (!had_barrier) {
         transfer_pre_barrier(F->cb);
     }
-    tsr_cache_clear();
+    if (is_ubo) tsr_cache_clear();
     BufRef b = resolve_buffer(gpu_addr, size);
     if (b.ok) {
         gpu_wrote(gpu_addr, size, kWriteUpdate);
@@ -7019,8 +7031,10 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
         gpu_wrote(gpu_addr, done, kWriteUpdate);
         mirror_capture_update(F->cb, gpu_addr, data, done);
     }
-    for (uint16_t& m : g_ubo_dirty_mask) m = 0xFFFF;
-    if (!mirror_capture_on()) g_dirty |= kDescUbo;
+    if (is_ubo) {
+        for (uint16_t& m : g_ubo_dirty_mask) m = 0xFFFF;
+        if (!mirror_capture_on()) g_dirty |= kDescUbo;
+    }
     g_pending_write_mem = true;
     g_wm_last_addr = gpu_addr;
     g_wm_last_size = size;
@@ -7687,7 +7701,7 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_UpdateUniformBuffer>();
                 const uint8_t* data = r.blob<P_UpdateUniformBuffer>();
                 const uint32_t n = static_cast<uint32_t>(p.size & ~3ull);
-                if (n) do_write_memory(p.address + static_cast<uint64_t>(p.offset), data, n);
+                if (n) { ++g_rs.wm_ubo; do_write_memory(p.address + static_cast<uint64_t>(p.offset), data, n, true); }
                 break;
             }
             case Op::PushConstants: {
@@ -7718,7 +7732,7 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_Counter>();
                 struct { uint64_t counter, timestamp; } rep = {1, timestamp_ns()};   // counters other than the ones handled below are reported as non-zero
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass(true);
+                    end_pass(true, kEpQuery);
                     if (g_occ_active >= 0) {
                         vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
                         g_occ_last = g_occ_active;
@@ -7740,7 +7754,7 @@ void run_list(const CmdList& list, int depth) {
                     }
                     rep.counter = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED ? g_prims_generated : g_prims_xfb;
                     note_report(p.address, rep.counter);
-                    if (p.address) do_write_memory(p.address, &rep, sizeof rep);
+                    if (p.address) { ++g_rs.wm_report; do_write_memory(p.address, &rep, sizeof rep, false); }
                     break;
                 }
                 // TIMESTAMP_TOP is a timestamp too (taken when the command reaches the top of the pipe): its counter word is 0 like TIMESTAMP's
@@ -7748,20 +7762,20 @@ void run_list(const CmdList& list, int depth) {
                 if (!stamp) note_unsupported("statistics counters other than samples passed, primitives generated and feedback primitives written are reported as non-zero");
                 if (stamp) rep.counter = 0;
                 note_report(p.address, rep.counter);
-                if (p.address) do_write_memory(p.address, &rep, sizeof rep);
+                if (p.address) { ++g_rs.wm_report; do_write_memory(p.address, &rep, sizeof rep, false); }
                 break;
             }
             case Op::ReportValue: {
                 const auto& p = r.payload<P_ReportValue>();
                 struct { uint64_t counter, timestamp; } rep = {p.value, timestamp_ns()};
                 note_report(p.address, rep.counter);
-                if (p.address) do_write_memory(p.address, &rep, sizeof rep);
+                if (p.address) { ++g_rs.wm_report; do_write_memory(p.address, &rep, sizeof rep, false); }
                 break;
             }
             case Op::ResetCounter: {
                 const auto& p = r.payload<P_Counter>();
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass(true);
+                    end_pass(true, kEpQuery);
                     if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
                     const uint32_t slot = g_occ_next++ % kOccSlots;
                     flush_pending_reports_for_query(g_occ_pool, slot);
@@ -7789,6 +7803,7 @@ void run_list(const CmdList& list, int depth) {
                 break;
             }
             case Op::Barrier: {
+                ++g_rs.barriers;
                 const auto& pb = r.payload<P_Barrier>();
                 TRACE("barrier bits %x", pb.bits);
                 g_fb_valid.clear();
@@ -7801,7 +7816,7 @@ void run_list(const CmdList& list, int depth) {
                     Texture* fb_color[8] = {};
                     const uint32_t fb_n = std::min<uint32_t>(P.ncolor, 8u);
                     for (uint32_t i = 0; i < fb_n; ++i) fb_color[i] = P.color[i].tex;
-                    end_pass(true);
+                    end_pass(true, kEpBarFb);
                     // Only clear the current color attachments covered by the narrow color feedback barrier below;
                     // preserve P.depth and any earlier passes' unflushed entries in g_pending.
                     g_pending.erase(std::remove_if(g_pending.begin(), g_pending.end(), [&](const PendingWrite& w) {
@@ -7825,7 +7840,7 @@ void run_list(const CmdList& list, int depth) {
                         memory_barrier_in_pass(F->cb);
                         g_pass_unsafe = true;
                     } else {
-                        end_pass();
+                        end_pass(false, kEpBar);
                     }
                 } else {
                     memory_barrier(F->cb);
@@ -7855,7 +7870,8 @@ void run_list(const CmdList& list, int depth) {
                     }
                     ev->shadow.store(v);
                     ev->shadow_valid.store(true);
-                    do_write_memory(ev->pool->gpu_base + static_cast<uint64_t>(ev->offset), &v, 4);
+                    ++g_rs.wm_event;
+                    do_write_memory(ev->pool->gpu_base + static_cast<uint64_t>(ev->offset), &v, 4, false);
                 }
                 break;
             }

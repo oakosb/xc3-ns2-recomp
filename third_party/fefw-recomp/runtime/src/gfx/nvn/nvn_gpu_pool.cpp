@@ -23,6 +23,7 @@
 #include "nxrt/log.h"
 #include "nxrt/gauge.h"
 #include "nxrt/memory.h"
+#include "nxrt/os.h"
 #include "nxrt/nvn_backend.h"
 #include "nxrt/write_watch.h"
 #include "vk_gauges.h"
@@ -39,11 +40,12 @@ namespace gpu { struct Mirror; }
 struct PoolChunk {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkBuffer buffer = VK_NULL_HANDLE;
-    void* view = nullptr;             // private small view of the heap section the import goes through (nullptr: imported at its own address)
+    void* view = nullptr;             // private small view of the heap/ww section the import goes through (nullptr: imported at its own address)
     uint64_t off = 0;                 // pool offset (from PoolGpu::base) of byte 0 of the import
     VkDeviceSize size = 0;
     bool tried = false;               // import attempted
     bool failed = false;
+    bool ww_view = false;             // true when `view` came from os::write_watch_private_view()
 };
 
 // A pool is imported whole (one chunk; the background importer does it) or, when it is larger than one chunk ([nvn] pool_import_chunk_mb), in
@@ -148,6 +150,10 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
             c.view = v;
             import_ptr = static_cast<uint8_t*>(v) + delta;
         }
+    } else if (void* v = os::write_watch_private_view(start, size)) {
+        c.view = v;
+        c.ww_view = true;
+        import_ptr = static_cast<uint8_t*>(v);
     }
 
     VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
@@ -234,7 +240,10 @@ void destroy_chunk(PoolChunk& c) {
         vk_gauge_memory_allocs().sub(1);
         vk_gauge_memory_bytes().sub(static_cast<int64_t>(c.size));   // the size the allocation was made with
     }
-    if (c.view) mem::heap_private_view_unmap(c.view);
+    if (c.view) {
+        if (c.ww_view) os::write_watch_private_view_unmap(c.view, c.size);
+        else mem::heap_private_view_unmap(c.view);
+    }
     c = PoolChunk{};
 }
 
@@ -276,6 +285,13 @@ PoolGpu* import_pool(MemoryPool* p) {
         NXLOG_I(kTag, "pool %p, %llu MiB (flags 0x%x): imported in %zu chunks of %llu MiB (%llu MiB overlapping the next) as they are first used",
                 static_cast<void*>(g->base), static_cast<unsigned long long>(size >> 20), static_cast<unsigned>(p->flags), g->chunks.size(),
                 static_cast<unsigned long long>(g->clen >> 20), static_cast<unsigned long long>(ov >> 20));
+    } else if (mirror_capture_on()) {
+        // Under mirror_capture every GPU access to a mirrored pool goes through its device-local copy; defer the host
+        // userptr import until a live escape or write-back actually requests it (prevents Linux i915/xe userptr
+        // mmu_notifier + hmm_range_fault(WRITE) from clearing UFFD_WP on every vkQueueSubmit).
+        g->stride = size;
+        g->clen = size;
+        g->chunks.resize(1);
     } else {
         g->stride = size;
         g->clen = size;
@@ -400,7 +416,7 @@ void make_dummy() {
 
 void prefetch_pool(MemoryPool* p) {
     static const bool enabled = config_get_bool("nvn", "pool_prefetch", true);   // [nvn] pool_prefetch = false: import on first use only
-    if (!enabled || !p || p->is_virtual || !p->base || !p->size || !active()) return;
+    if (!enabled || !p || p->is_virtual || !p->base || !p->size || !active() || mirror_capture_on()) return;
     // A pool larger than one chunk is imported chunk by chunk as the render thread touches it (pool_chunk), never whole - but only a pool in
     // the heap's primary view is chunked (import_pool: unviewed pools are imported whole). XC2 NS2's 500 MiB - 2.5 GiB pools are MapPhysicalMemory
     // pages at their own address: skipped here, each was imported whole on the render thread at its first draw (65-390 ms load-in stalls).

@@ -18,6 +18,14 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <linux/fs.h>
+#include <linux/userfaultfd.h>
+#endif
+
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -28,6 +36,222 @@
 
 namespace nxrt::os {
 namespace posix_detail {
+
+// ---- Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN backend --------------------------------------------------------
+// Provides exact per-range Win32 MEM_WRITE_WATCH / GetWriteWatch(WRITE_WATCH_FLAG_RESET) semantics with zero userspace
+// page faults and zero global /proc/self/clear_refs walks:
+//   - UFFD_FEATURE_WP_ASYNC clears write-protect in-kernel on first write (never delivers SIGSEGV or disturbs VAMM).
+//   - PAGEMAP_SCAN(PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC) atomically reports dirty pages in [lo, hi) and re-arms
+//     write-protect on ONLY those pages, so pages stay continuously tracked across frames for mirror_capture.
+#if defined(__linux__) && defined(UFFD_FEATURE_WP_ASYNC) && defined(PAGEMAP_SCAN)
+static int g_uffd = -1;
+static int g_uffd_pm = -1;
+static std::atomic<int> g_uffd_state{0};   // 0 = unprobed, 1 = active, -1 = unavailable
+static std::mutex g_uffd_mu;
+static std::map<uint64_t, uint64_t> g_uffd_ranges;   // disjoint registered intervals [lo, hi)
+
+static bool uffd_init() {
+    int st = g_uffd_state.load(std::memory_order_acquire);
+    if (st != 0) return st > 0;
+    std::lock_guard<std::mutex> lk(g_uffd_mu);
+    st = g_uffd_state.load(std::memory_order_relaxed);
+    if (st != 0) return st > 0;
+    int fd = static_cast<int>(syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY));
+    if (fd < 0) fd = static_cast<int>(syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK));
+    if (fd < 0) {
+        g_uffd_state.store(-1, std::memory_order_release);
+        return false;
+    }
+    uffdio_api api{};
+    api.api = UFFD_API;
+    api.features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED;
+    if (ioctl(fd, UFFDIO_API, &api) < 0 || !(api.features & UFFD_FEATURE_WP_ASYNC)) {
+        close(fd);
+        g_uffd_state.store(-1, std::memory_order_release);
+        return false;
+    }
+    int pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (pm < 0) {
+        close(fd);
+        g_uffd_state.store(-1, std::memory_order_release);
+        return false;
+    }
+    // Probe PAGEMAP_SCAN ioctl support on an empty range.
+    pm_scan_arg probe{};
+    probe.size = sizeof(probe);
+    probe.flags = PM_SCAN_CHECK_WPASYNC;
+    probe.start = 0;
+    probe.end = 0;
+    probe.category_mask = PAGE_IS_WRITTEN;
+    probe.return_mask = PAGE_IS_WRITTEN;
+    if (ioctl(pm, PAGEMAP_SCAN, &probe) < 0 && (errno == ENOTTY || errno == ENOSYS || errno == EOPNOTSUPP)) {
+        close(pm);
+        close(fd);
+        g_uffd_state.store(-1, std::memory_order_release);
+        return false;
+    }
+    g_uffd = fd;
+    g_uffd_pm = pm;
+    g_uffd_state.store(1, std::memory_order_release);
+    return true;
+}
+
+static bool uffd_wp(uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return true;
+    uffdio_writeprotect wp{};
+    wp.range.start = lo;
+    wp.range.len = hi - lo;
+    wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
+    return ioctl(g_uffd, UFFDIO_WRITEPROTECT, &wp) == 0;
+}
+
+static void uffd_insert_merged_locked(uint64_t lo, uint64_t hi) {
+    auto it = g_uffd_ranges.upper_bound(lo);
+    if (it != g_uffd_ranges.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second >= lo) it = prev;
+    }
+    while (it != g_uffd_ranges.end() && it->first <= hi) {
+        lo = std::min(lo, it->first);
+        hi = std::max(hi, it->second);
+        it = g_uffd_ranges.erase(it);
+    }
+    g_uffd_ranges[lo] = hi;
+}
+
+static bool uffd_arm(uint64_t lo, uint64_t hi, bool reset_first) {
+    std::lock_guard<std::mutex> lk(g_uffd_mu);
+    // Find unregistered gaps within [lo, hi) so we never redundantly UFFDIO_REGISTER already-registered pages.
+    std::vector<std::pair<uint64_t, uint64_t>> gaps;
+    uint64_t cur = lo;
+    auto it = g_uffd_ranges.upper_bound(lo);
+    if (it != g_uffd_ranges.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second > lo) it = prev;
+    }
+    for (; it != g_uffd_ranges.end() && it->first < hi; ++it) {
+        if (it->first > cur) gaps.emplace_back(cur, std::min(it->first, hi));
+        cur = std::max(cur, it->second);
+        if (cur >= hi) break;
+    }
+    if (cur < hi) gaps.emplace_back(cur, hi);
+
+    for (const auto& [g_lo, g_hi] : gaps) {
+        uffdio_register reg{};
+        reg.range.start = g_lo;
+        reg.range.len = g_hi - g_lo;
+        reg.mode = UFFDIO_REGISTER_MODE_WP;
+        if (ioctl(g_uffd, UFFDIO_REGISTER, &reg) < 0) {
+            set_last_error(kErrorInvalidAddress);
+            return false;
+        }
+        uffd_insert_merged_locked(g_lo, g_hi);
+        if (!reset_first && !uffd_wp(g_lo, g_hi)) {
+            set_last_error(kErrorInvalidAddress);
+            return false;
+        }
+    }
+    if (reset_first && !uffd_wp(lo, hi)) {
+        set_last_error(kErrorInvalidAddress);
+        return false;
+    }
+    return true;
+}
+
+static bool uffd_poll(uint64_t lo, uint64_t hi, uint64_t* pages_out, size_t cap, size_t* count_out) {
+    const uint64_t ps = page_size_cached();
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
+    {
+        std::lock_guard<std::mutex> lk(g_uffd_mu);
+        auto it = g_uffd_ranges.upper_bound(lo);
+        if (it != g_uffd_ranges.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second > lo) it = prev;
+        }
+        for (; it != g_uffd_ranges.end() && it->first < hi; ++it) {
+            const uint64_t a = std::max(it->first, lo);
+            const uint64_t b = std::min(it->second, hi);
+            if (a < b) spans.emplace_back(a, b);
+        }
+    }
+    static thread_local std::vector<page_region> regions(2048);
+    size_t n = 0;
+    bool overflow = false;
+    for (const auto& [a, b] : spans) {
+        uint64_t cur = a;
+        while (cur < b) {
+            pm_scan_arg arg{};
+            arg.size = sizeof(arg);
+            // Only clear & re-arm WP for pages we actually return to the caller; once overflowed, count remaining dirty
+            // pages without clearing them so the caller's fallback never loses writes.
+            arg.flags = PM_SCAN_CHECK_WPASYNC | (!overflow ? PM_SCAN_WP_MATCHING : 0u);
+            arg.start = cur;
+            arg.end = b;
+            arg.vec = reinterpret_cast<uintptr_t>(regions.data());
+            arg.vec_len = regions.size();
+            arg.max_pages = (!overflow && pages_out) ? (cap - n) : 0;
+            arg.category_mask = PAGE_IS_WRITTEN;
+            arg.return_mask = PAGE_IS_WRITTEN;
+            const long got = ioctl(g_uffd_pm, PAGEMAP_SCAN, &arg);
+            if (got < 0) return false;
+            for (long i = 0; i < got; ++i) {
+                for (uint64_t p = regions[i].start; p < regions[i].end; p += ps) {
+                    if (pages_out && n < cap) pages_out[n] = p;
+                    ++n;
+                }
+            }
+            if (pages_out && !overflow && n >= cap) {
+                if (arg.walk_end < b) {
+                    overflow = true;
+                    cur = arg.walk_end;
+                    continue;
+                }
+                // Check if any subsequent span also has dirty pages (counted without clearing).
+                overflow = true;
+                break;
+            }
+            if (arg.walk_end <= cur || arg.walk_end >= b) break;
+            cur = arg.walk_end;
+        }
+    }
+    if (count_out) *count_out = n;
+    return !pages_out || n <= cap;
+}
+
+static bool uffd_reset(uint64_t lo, uint64_t hi) {
+    std::lock_guard<std::mutex> lk(g_uffd_mu);
+    auto it = g_uffd_ranges.upper_bound(lo);
+    if (it != g_uffd_ranges.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second > lo) it = prev;
+    }
+    for (; it != g_uffd_ranges.end() && it->first < hi; ++it) {
+        const uint64_t a = std::max(it->first, lo);
+        const uint64_t b = std::min(it->second, hi);
+        if (a < b && !uffd_wp(a, b)) return false;
+    }
+    return true;
+}
+
+static void uffd_drop(uint64_t lo, uint64_t hi) {
+    if (g_uffd_state.load(std::memory_order_acquire) <= 0) return;
+    std::lock_guard<std::mutex> lk(g_uffd_mu);
+    auto it = g_uffd_ranges.upper_bound(lo);
+    if (it != g_uffd_ranges.begin()) --it;
+    while (it != g_uffd_ranges.end() && it->first < hi) {
+        const uint64_t r_lo = it->first, r_hi = it->second;
+        if (r_hi <= lo) { ++it; continue; }
+        const uint64_t u_lo = std::max(r_lo, lo), u_hi = std::min(r_hi, hi);
+        uffdio_range ur{u_lo, u_hi - u_lo};
+        (void)ioctl(g_uffd, UFFDIO_UNREGISTER, &ur);   // may already be unmapped
+        it = g_uffd_ranges.erase(it);
+        if (r_lo < lo) g_uffd_ranges[r_lo] = lo;
+        if (r_hi > hi) g_uffd_ranges[hi] = r_hi;
+    }
+}
+#endif
+
+// ---- Fallback soft-dirty backend (Linux < 6.7 / non-uffd kernels) ---------------------------------------------------
 
 // One armed range [lo, hi), page aligned, keyed by lo: a release finds the ranges that overlap an address in
 // O(log n). `baseline` holds one bit per page of the range.
@@ -118,6 +342,9 @@ void drop_write_watch(uint64_t addr, uint64_t size) {
     if (size == 0) return;
     const uint64_t ps = page_size_cached();
     const uint64_t lo = addr & ~(ps - 1), hi = (addr + size + ps - 1) & ~(ps - 1);
+#if defined(__linux__) && defined(UFFD_FEATURE_WP_ASYNC) && defined(PAGEMAP_SCAN)
+    uffd_drop(lo, hi);
+#endif
     std::lock_guard<std::mutex> lk(g_watch_mu);
     auto it = g_ranges.upper_bound(lo);
     if (it != g_ranges.begin()) --it;   // a range that starts before lo may reach into it
@@ -154,6 +381,9 @@ bool write_watch_arm(uint64_t addr, uint64_t size, bool reset_first) {
         set_last_error(kErrorNotSupported);
         return false;
     }
+#if defined(__linux__) && defined(UFFD_FEATURE_WP_ASYNC) && defined(PAGEMAP_SCAN)
+    if (uffd_init()) return uffd_arm(lo, hi, reset_first);
+#endif
     // The baseline: what the pages hold now. With reset_first the caller starts a fresh record, which is what
     // the baseline always is; without it the writes since the range's last poll (or since nothing, for a new
     // range) are kept, so the pages' current bits are added to the baseline instead of replacing it.
@@ -222,9 +452,12 @@ bool write_watch_poll(uint64_t addr, uint64_t size, uint64_t* pages_out, size_t 
     using namespace posix_detail;
     if (count_out) *count_out = 0;
     if (size == 0) return true;
-    if (g_unavailable.load(std::memory_order_relaxed)) return false;   // the caller assumes everything was written
     const uint64_t ps = page_size_cached();
     const uint64_t lo = addr & ~(ps - 1), hi = (addr + size + ps - 1) & ~(ps - 1);
+#if defined(__linux__) && defined(UFFD_FEATURE_WP_ASYNC) && defined(PAGEMAP_SCAN)
+    if (uffd_init()) return uffd_poll(lo, hi, pages_out, cap, count_out);
+#endif
+    if (g_unavailable.load(std::memory_order_relaxed)) return false;   // the caller assumes everything was written
     std::vector<uint64_t> now;
     if (!range_dirty_mask(lo, hi, now)) return false;
     size_t n = 0;
@@ -284,9 +517,12 @@ bool write_watch_poll(uint64_t addr, uint64_t size, uint64_t* pages_out, size_t 
 bool write_watch_reset(uint64_t addr, uint64_t size) {
     using namespace posix_detail;
     if (size == 0) return true;
-    if (g_unavailable.load(std::memory_order_relaxed)) return false;
     const uint64_t ps = page_size_cached();
     const uint64_t lo = addr & ~(ps - 1), hi = (addr + size + ps - 1) & ~(ps - 1);
+#if defined(__linux__) && defined(UFFD_FEATURE_WP_ASYNC) && defined(PAGEMAP_SCAN)
+    if (uffd_init()) return uffd_reset(lo, hi);
+#endif
+    if (g_unavailable.load(std::memory_order_relaxed)) return false;
     std::vector<uint64_t> now;
     if (!range_dirty_mask(lo, hi, now)) return false;
     std::lock_guard<std::mutex> lk(g_watch_mu);
