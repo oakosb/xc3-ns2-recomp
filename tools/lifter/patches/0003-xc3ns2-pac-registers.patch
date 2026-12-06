@@ -1,0 +1,28 @@
+diff --git a/recomp/nxrecomp/lift/a64.py b/recomp/nxrecomp/lift/a64.py
+--- a/recomp/nxrecomp/lift/a64.py
++++ b/recomp/nxrecomp/lift/a64.py
+@@ -538,5 +538,7 @@
+                         return SET(rd, sf, '(%s)%s >> %s' % ('int64_t' if sf else 'int32_t', a, amt))
+                     return SET(rd, sf, 'ror%d(%s, %s)' % (size, a, amt))
+                 raise Unimpl('dp2')
++            if bits(w, 20, 16) != 0:  # PAC/AUT use the same opcode field as RBIT/REV/CLS.
++                raise Unimpl('dp1 opcode2 %d' % bits(w, 20, 16))
+             a = R(rn, sf)
+             if opcode == 0:
+diff --git a/recomp/nxrecomp/lift/tier2/misc.py b/recomp/nxrecomp/lift/tier2/misc.py
+--- a/recomp/nxrecomp/lift/tier2/misc.py
++++ b/recomp/nxrecomp/lift/tier2/misc.py
+@@ -113,7 +113,12 @@
+     def i_pacga(self, f, i, ops):
+         d, n = self.regop(i, ops[0]), self.regop(i, ops[1])
+         return d.w(n.r())            # identity: the value is the "signature"
+-    i_xpaci = i_nop
++    # Register PAC/AUT forms preserve the pointer, like the corresponding hint forms.
++    i_pacia = i_pacib = i_pacda = i_pacdb = i_nop
++    i_paciza = i_pacizb = i_pacdza = i_pacdzb = i_nop
++    i_autia = i_autib = i_autda = i_autdb = i_nop
++    i_autiza = i_autizb = i_autdza = i_autdzb = i_nop
++    i_xpaci = i_xpacd = i_nop
+     i_stg = i_nop
+     i_stzg = i_nop
+ 

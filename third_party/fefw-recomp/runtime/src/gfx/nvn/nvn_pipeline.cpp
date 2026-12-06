@@ -388,10 +388,10 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
         NXLOG_E(kTag, "vkCreateShaderModule failed (%d) for %s", static_cast<int>(r), what);
         // Diagnostic ([nvn] dump_failed_modules = a folder): the module exactly as the driver saw it, after every rewrite
         // above, for spirv-val / spirv-dis. The only way to tell which rewrite broke a shader the driver refuses.
-        if (const char* dir = config_get_str("nvn", "dump_failed_modules", "").c_str(); *dir) {
+        if (const std::string dir = config_get_str("nvn", "dump_failed_modules", ""); !dir.empty()) {
             std::error_code ec;
             std::filesystem::create_directories(dir, ec);
-            const std::string name = std::string(dir) + "/failed_" + (what ? what : "module") + ".spv";
+            const std::string name = dir + "/failed_" + (what ? what : "module") + ".spv";
             if (FILE* f = std::fopen(name.c_str(), "wb")) {
                 std::fwrite(code->data(), 4, code->size(), f);
                 std::fclose(f);
@@ -400,7 +400,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
         }
         return m;
     }
-    {
+    if (!config_get_str("nvn", "dump_failed_modules", "").empty()) {
         std::lock_guard<std::mutex> lk(g_module_words_mu);
         if (g_module_words.size() > 4096) g_module_words.clear();   // a diagnostic record: bounded
         g_module_words[m] = *code;
@@ -1260,7 +1260,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
         // Diagnostic ([nvn] dump_failed_modules = a folder): the words of every stage of a pipeline the driver refused.
         // A module can pass vkCreateShaderModule and still fail when the driver links the pipeline, which is where a
         // broken rewrite shows; the words are the ones create_module last handed the driver for that shader.
-        if (const char* dir = config_get_str("nvn", "dump_failed_modules", "").c_str(); *dir) {
+        if (const std::string dir = config_get_str("nvn", "dump_failed_modules", ""); !dir.empty()) {
             std::error_code ec;
             std::filesystem::create_directories(dir, ec);
             static std::atomic<unsigned> n{0};
@@ -1273,7 +1273,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
                     if (it == g_module_words.end()) continue;
                     words = it->second;
                 }
-                const std::string name = std::string(dir) + "/pipe" + std::to_string(k) + "_stage" + std::to_string(i) + "_module" +
+                const std::string name = dir + "/pipe" + std::to_string(k) + "_stage" + std::to_string(i) + "_module" +
                                          std::to_string(reinterpret_cast<uintptr_t>(gi.pStages[i].module)) + ".spv";
                 if (FILE* f = std::fopen(name.c_str(), "wb")) {
                     std::fwrite(words.data(), 4, words.size(), f);

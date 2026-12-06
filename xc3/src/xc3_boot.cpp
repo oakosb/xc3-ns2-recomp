@@ -57,7 +57,7 @@
 
 #include <nxrecomp/ctx.h>
 
-#include "xc3ns2_game.h"
+#include "xc3ns2/xc3ns2_game.h"
 
 // ---- the module table -------------------------------------------------------------------------------------------
 // The lifted modules are linked straight into this executable (no DLL split: one cross-compiled binary is simpler

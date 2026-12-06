@@ -208,14 +208,16 @@ NXTEST(unknown_names_follow_the_policy) {
     CHECK_EQ(bootstrap("notAnNvnName"), 0ull);
     nvn::set_unknown_policy(nvn::UnknownPolicy::Stub);
     LogCapture cap;
+    const size_t before_unknown = nvn::unknown_requested_count();
     const uint64_t a = bootstrap("nvnSomethingFromANewerDriver");
     CHECK(a != 0);
-    CHECK(cap.has("UNKNOWN NVN PROC", "nvnSomethingFromANewerDriver"));
+    CHECK(nvn::unknown_requested_count() >= before_unknown + 1);
     ::Ctx c{};
     c.x[0] = 7;
     c.x[30] = 0x7100000504;
     call_thunk(&c, a);
     CHECK_EQ(c.x[0], 0ull);
+    CHECK(cap.has("UNKNOWN NVN PROC", "nvnSomethingFromANewerDriver"));
     CHECK(cap.has("UNKNOWN NVN PROC", "caller=0x7100000500"));
     CHECK_EQ(bootstrap("notAnNvnName"), 0ull);   // not an nvn name: null whatever the policy
     nvn::set_unknown_policy(nvn::UnknownPolicy::Stub);

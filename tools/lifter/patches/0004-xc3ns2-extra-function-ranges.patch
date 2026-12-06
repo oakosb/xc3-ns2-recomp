@@ -1,0 +1,25 @@
+diff --git a/recomp/nxrecomp/config.py b/recomp/nxrecomp/config.py
+--- a/recomp/nxrecomp/config.py
++++ b/recomp/nxrecomp/config.py
+@@ -34,6 +34,9 @@
+     # extra function entries the discovery cannot see (offsets are module-relative), per module name
+     extra_entries = {}
+ 
++    # Extra functions whose exact (start, end) need to be supplied, per module name.
++    extra_function_ranges = {}
++
+     # instruction patches: file of `<address> <original word> <new word>` lines (see program.load_patches), or None
+     patches = None
+ 
+diff --git a/recomp/nxrecomp/program.py b/recomp/nxrecomp/program.py
+--- a/recomp/nxrecomp/program.py
++++ b/recomp/nxrecomp/program.py
+@@ -364,6 +364,8 @@
+             a = self.base + off
+             if a not in self.ends:
+                 self.ends[a] = self.base + off + 4
++        for start, end in self.cfg.extra_function_ranges.get(self.img.name, ()):
++            self.ends.setdefault(self.base + start, self.base + end)
+         self.starts = sorted(self.ends)
+         # an extra entry splits the function it falls into: keep that function's end as is
+         return self.starts
