@@ -183,10 +183,9 @@ void init_locked() {
         uint64_t want = std::strtoull(cpus.c_str(), nullptr, 16);
         if (want & usable) usable &= want;
         NXLOG_I("sched", "host_cpus %s: using processors %llx of %llx", cpus.c_str(), (unsigned long long)usable, (unsigned long long)proc);
-    } else if (g_info.soft) {                   // soft: leave the physical core of processor 0 (DPCs, interrupts) out when enough remain
-        const uint64_t trimmed = usable & ~cpu0_core_mask();
-        if (cores_fastest_first(trimmed).size() >= static_cast<size_t>(nc)) usable = trimmed;
-        // On hybrid CPUs (e.g. Intel P+E cores), keep guest threads and nvn-render strictly off slow E-cores when enough P-cores remain.
+    } else if (g_info.soft) {
+        // On hybrid CPUs (e.g. Intel P+E cores), filter to P-cores BEFORE trimming cpu0 so 6 P-core laptops (Switch 2 nc=6)
+        // keep all 6 P-cores instead of dropping to 5 P-cores and falling back onto slow E-cores.
         size_t p_phys = 0;
         const uint64_t p_mask = perf_cores_mask(usable, &p_phys);
         if (p_mask && p_phys >= static_cast<size_t>(nc)) {
@@ -194,6 +193,9 @@ void init_locked() {
             NXLOG_I("sched", "hybrid CPU: restricting guest pool to %zu performance cores (mask %llx, excluding efficiency cores)", p_phys,
                     (unsigned long long)usable);
         }
+        // Leave the physical core of processor 0 (DPCs, interrupts) out when enough cores still remain.
+        const uint64_t trimmed = usable & ~cpu0_core_mask();
+        if (cores_fastest_first(trimmed).size() >= static_cast<size_t>(nc)) usable = trimmed;
     }
     g_info.pool = usable;                       // soft: every guest thread's affinity; strict: the widened affinity of a starvation boost
     if (cpus.empty()) {

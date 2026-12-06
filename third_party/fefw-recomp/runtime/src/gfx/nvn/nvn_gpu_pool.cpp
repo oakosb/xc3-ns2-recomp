@@ -2015,7 +2015,13 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
     g_wr_pages[use % 6] += static_cast<int64_t>(last - first + 1);
     // word by word (page by page this was ~3.5 % of the render thread: draws note their storage buffers, MiBs each; notes/rt.md)
     const bool stale = mem::ww::any_valid(m.ww, first, last - first + 1);
-    if (stale && !mirror_capture_on()) {
+    if (mirror_capture_on()) {
+        // Under mirror_capture, m.gpu_wr and m.want are unused; if none of [first, last] is valid in the mirror
+        // (e.g. repeated >64 MiB storage-buffer escapes), skip the exclusive lock and page loops completely.
+        if (stale) mem::ww::invalidate(m.ww, first, last - first + 1);
+        return stale;
+    }
+    if (stale) {
         // Pages repeatedly invalidated by GPU writes (e.g. per-frame skinning / dynamic storage outputs) cool off via the same
         // hot-page hold as CPU-written rings, instead of re-arming, barrier-flushing and copying hundreds of KiB every frame forever.
         const uint32_t now = presents_now();

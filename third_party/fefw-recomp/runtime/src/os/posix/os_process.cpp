@@ -263,23 +263,53 @@ size_t processor_cores(CoreInfo* out, size_t cap) {
     std::map<std::pair<int, int>, uint64_t> cores;      // (package, core) -> processor mask
     std::map<std::pair<int, int>, uint64_t> freq;       // and the top frequency seen on it
     for (const auto& [n, c] : cpus) {
+        if (n >= 64) continue;
         cores[{c.package, c.core}] |= 1ull << n;
         freq[{c.package, c.core}] = std::max(freq[{c.package, c.core}], c.max_freq);
     }
-    // The efficiency class: 0 for every core unless the maximum frequencies differ by more than a third
-    // (a hybrid CPU: the slower cores are class 0, the faster ones 1).
+    // On Intel hybrid CPUs, Linux exposes exact P-core / E-core CPU lists under /sys/devices/cpu_core/cpus and
+    // /sys/devices/cpu_atom/cpus. Fall back to a max-frequency spread (>20%) when those sysfs nodes are absent.
+    auto parse_cpu_list = [](const char* path) -> uint64_t {
+        const std::string s = read_small_file(path);
+        if (s.empty()) return 0;
+        uint64_t mask = 0;
+        const char* p = s.c_str();
+        while (*p) {
+            while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r') ++p;
+            if (!*p) break;
+            char* end = nullptr;
+            const unsigned long a = std::strtoul(p, &end, 10);
+            if (end == p) break;
+            unsigned long b = a;
+            if (*end == '-') {
+                p = end + 1;
+                b = std::strtoul(p, &end, 10);
+            }
+            for (unsigned long i = a; i <= b && i < 64; ++i) mask |= 1ull << i;
+            p = end;
+        }
+        return mask;
+    };
+    const uint64_t sysfs_p = parse_cpu_list("/sys/devices/cpu_core/cpus");
+    const uint64_t sysfs_e = parse_cpu_list("/sys/devices/cpu_atom/cpus");
+    const bool sysfs_hybrid = sysfs_p != 0 && sysfs_e != 0;
     uint64_t lo = 0, hi = 0;
     for (const auto& [k, f] : freq) {
         if (!f) continue;
         if (!lo || f < lo) lo = f;
         if (f > hi) hi = f;
     }
-    const bool hybrid = lo && hi && lo * 4 < hi * 3;
+    const bool freq_hybrid = !sysfs_hybrid && lo && hi && lo * 5 < hi * 4;
     size_t n = 0;
     for (const auto& [k, mask] : cores) {
-        if (n >= cap) break;
-        out[n].mask = mask;
-        out[n].efficiency_class = hybrid && freq[k] ? (freq[k] * 2 > lo + hi ? 1u : 0u) : 0u;
+        if (out && n < cap) {
+            out[n].mask = mask;
+            if (sysfs_hybrid) {
+                out[n].efficiency_class = (mask & sysfs_p) ? 1u : 0u;
+            } else {
+                out[n].efficiency_class = freq_hybrid && freq[k] ? (freq[k] * 2 > lo + hi ? 1u : 0u) : 0u;
+            }
+        }
         ++n;
     }
     return n;
