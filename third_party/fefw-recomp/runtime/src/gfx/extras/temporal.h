@@ -68,6 +68,7 @@ VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView 
 // ---- backends --------------------------------------------------------------------------------------------------------------------
 // gfx_device: the gfx::Device. Null when the SDK cannot be loaded or the GPU does not support it (logged once).
 TemporalBackend* temporal_ffx(void* gfx_device);
+void temporal_ffx_shutdown();  // render thread, before device destruction
 TemporalBackend* temporal_dlss(void* gfx_device, bool dlaa);
 // True when the backend's DLLs can be found (for the F1 page; does not load anything).
 bool temporal_ffx_available();

@@ -148,6 +148,8 @@ int main(int argc, char **argv) {
     if (!nxrt::config_has("nvn", "mirror_capture")) nxrt::config_set("nvn", "mirror_capture", "auto");
     if (!nxrt::config_has("nvn", "snapshot_instances")) nxrt::config_set("nvn", "snapshot_instances", "auto");
     if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "auto");
+    if (!nxrt::config_has("am", "resolution")) nxrt::config_set("am", "resolution", "1920x1080");
+    if (!nxrt::config_has("upscale", "render_quality")) nxrt::config_set("upscale", "render_quality", "native");
     nxrt::play::load();
     const nxrt::play::DisplayConfig play_disp = nxrt::play::display();
 

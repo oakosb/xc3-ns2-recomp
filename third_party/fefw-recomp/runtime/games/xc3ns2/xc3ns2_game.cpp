@@ -4,6 +4,16 @@
 // and XC3 keyboard/mouse defaults + F1 action labels.
 #include "xc3ns2_game.h"
 
+#include <array>
+#include <cstring>
+
+#include <nxrecomp/ctx.h>
+
+#include "nxrt/config.h"
+#include "nxrt/hooks.h"
+#include "nxrt/log.h"
+#include "nxrt/memory.h"
+#include "nxrt/render_quality.h"
 #include "play_game.h"
 #include "play_types.h"
 
@@ -177,11 +187,217 @@ const play::GameDefaults& xc3_play_defaults() {
     return d;
 }
 
+// The primary view's resolution record is selected by the render context. Other views have
+// their own sizes, including the fixed-size targets used by the title screen and overlays.
+constexpr uint64_t kActiveDimensions = 0xb40;
+constexpr uint64_t kWidth = 0x18, kHeight = 0x1c, kViewIndex = 0x4c;
+constexpr uint64_t kBaseWidth = 0x28, kBaseHeight = 0x2c;
+constexpr uint64_t kSecondaryWidth = 0x3c, kSecondaryHeight = 0x40;
+constexpr uint64_t kRenderRatio = 0xabc, kRenderPercent = 0xac4, kTimingFeedback = 0xac8;
+constexpr uint64_t kRebuildStage = 0xaf8, kRebuildFrames = 0xafc;
+
+struct RenderSize {
+    uint32_t width = 0, height = 0;
+};
+RenderSize g_render_size;
+uint64_t g_rebuild_view = 0;
+uint32_t g_rebuild_stage = 0;
+std::array<uint32_t, 7> g_render_hooks{};
+
+template<typename T>
+T guest_read(uint64_t at) {
+    T value{};
+    std::memcpy(&value, reinterpret_cast<const void*>(at), sizeof value);
+    return value;
+}
+
+template<typename T>
+void guest_write(uint64_t at, T value) {
+    std::memcpy(reinterpret_cast<void*>(at), &value, sizeof value);
+}
+
+bool primary_dimensions(uint64_t dims) {
+    return dims && mem::is_mapped(dims, kViewIndex + sizeof(uint32_t)) && guest_read<uint32_t>(dims + kViewIndex) == 0;
+}
+
+uint64_t active_dimensions(uint64_t render) {
+    const uint64_t at = render + kActiveDimensions;
+    return mem::is_mapped(at, sizeof(uint64_t)) ? guest_read<uint64_t>(at) : 0;
+}
+
+void pin_target_creation(::Ctx* c, uint64_t, void*) {
+    const uint64_t dims = c->x[8];
+    if (!primary_dimensions(dims)) return;
+    guest_write(dims + kWidth, g_render_size.width);
+    guest_write(dims + kHeight, g_render_size.height);
+    guest_write(dims + 0x20, g_render_size.width);
+    guest_write(dims + 0x24, g_render_size.height);
+    guest_write(dims + kSecondaryWidth, g_render_size.width);
+    guest_write(dims + kSecondaryHeight, g_render_size.height);
+    const uint32_t pixels = g_render_size.width * g_render_size.height;
+    guest_write(dims + 0x30, pixels);
+    guest_write(dims + 0x44, pixels);
+}
+
+void disable_timing_feedback(::Ctx* c, uint64_t, void*) {
+    const uint64_t at = c->x[0] + kTimingFeedback;
+    if (primary_dimensions(c->x[8]) && mem::is_mapped(at, 1)) guest_write(at, uint8_t{0});
+}
+
+void keep_scene_size(::Ctx* c, uint64_t, void*) {
+    const uint64_t dims = active_dimensions(c->x[19]);
+    if (!primary_dimensions(dims)) return;
+    uint64_t view = 0;
+    // Keep the view's shader ratios in sync with the dimensions used by its targets.
+    const uint64_t index = c->x[22] + 0x88;
+    const uint64_t table = c->x[29] - 0x40;
+    if (mem::is_mapped(index, 4) && mem::is_mapped(table, 8)) {
+        const uint64_t slot = guest_read<uint64_t>(table) + 8ull * guest_read<uint32_t>(index);
+        const uint32_t base_w = guest_read<uint32_t>(dims + kBaseWidth);
+        const uint32_t base_h = guest_read<uint32_t>(dims + kBaseHeight);
+        if (base_w && base_h && mem::is_mapped(slot, 8)) {
+            view = guest_read<uint64_t>(slot);
+            if (mem::is_mapped(view + kRenderRatio, 12)) {
+                const float rx = static_cast<float>(g_render_size.width) / base_w;
+                const float ry = static_cast<float>(g_render_size.height) / base_h;
+                guest_write(view + kRenderRatio, rx);
+                guest_write(view + kRenderRatio + 4, ry);
+                const uint32_t px = static_cast<uint32_t>(rx * 100.0f);
+                const uint32_t py = static_cast<uint32_t>(ry * 100.0f);
+                guest_write(view + kRenderPercent, px | (py << 8));
+            }
+        }
+    }
+    const bool size_mismatch = guest_read<uint32_t>(dims + kWidth) != g_render_size.width ||
+                               guest_read<uint32_t>(dims + kHeight) != g_render_size.height ||
+                               guest_read<uint32_t>(dims + kSecondaryWidth) != g_render_size.width ||
+                               guest_read<uint32_t>(dims + kSecondaryHeight) != g_render_size.height;
+    const bool forced = (c->x[21] & 1) != 0;
+    // Double- and triple-buffered scene targets rebuild one frame slot per stage (stages 1..3),
+    // whereas stage 0 rebuilds every slot in one pass. Letting stage 2/3 finish avoids leaving
+    // the alternate ping-pong slot at the boot-time half resolution.
+    if (view && mem::is_mapped(view + kRebuildStage, 6)) {
+        const uint32_t stage = guest_read<uint32_t>(view + kRebuildStage);
+        if (size_mismatch || forced) {
+            if (stage == 0) {
+                g_rebuild_view = 0;
+                g_rebuild_stage = 0;
+            } else {
+                g_rebuild_view = view;
+                g_rebuild_stage = 1;
+                guest_write<uint32_t>(view + kRebuildStage, 1);
+                guest_write<int16_t>(view + kRebuildFrames, 2);
+            }
+            c->x[0] = 1;
+            return;
+        }
+        if (g_rebuild_view == view && g_rebuild_stage > 0 && g_rebuild_stage < 3) {
+            ++g_rebuild_stage;
+            guest_write<uint32_t>(view + kRebuildStage, g_rebuild_stage);
+            guest_write<int16_t>(view + kRebuildFrames, static_cast<int16_t>(3 - g_rebuild_stage));
+            c->x[0] = 1;
+            return;
+        }
+        if (g_rebuild_view == view) {
+            g_rebuild_view = 0;
+            g_rebuild_stage = 0;
+        }
+        // Keep stage idle (4) with 1 frame left so f_71010792b0 takes its fast no-op path
+        // instead of re-entering DRS ratio evaluation against the pinned ratio every frame.
+        guest_write<uint32_t>(view + kRebuildStage, 4);
+        guest_write<int16_t>(view + kRebuildFrames, 1);
+        c->x[0] = 0;
+        return;
+    }
+    // The guest uses this return value to decide whether to rebuild the scene targets.
+    c->x[0] = size_mismatch;
+}
+
+void pin_alternate_resize(::Ctx* c, uint64_t, void*) {
+    const uint64_t dims = c->x[8];
+    if (!primary_dimensions(dims)) return;
+    guest_write(dims + kWidth, g_render_size.width);
+    guest_write(dims + kHeight, g_render_size.height);
+    c->v[2].f[0] = 1.0f;
+    c->v[3].f[0] = 1.0f;
+}
+
+int write_scene_size(::Ctx* c, uint64_t, void*) {
+    const uint64_t dims = c->x[1] - kWidth;
+    if (!primary_dimensions(dims) || c->x[2] != dims + kHeight ||
+        c->x[3] != dims + kSecondaryWidth || c->x[4] != dims + kSecondaryHeight)
+        return 0;
+    guest_write(dims + kWidth, g_render_size.width);
+    guest_write(dims + kHeight, g_render_size.height);
+    guest_write(dims + kSecondaryWidth, g_render_size.width);
+    guest_write(dims + kSecondaryHeight, g_render_size.height);
+    return 1;
+}
+
+int use_full_size_effects(::Ctx* c, uint64_t, void*) {
+    // The guest uses this selector for both allocation and rendering. At a fixed
+    // scene size the half-size path can still use the full-size projection and
+    // crop the scene before reconstruction. Keep both paths at the scene size.
+    c->x[0] = 0;
+    return 1;
+}
+
+void check_reconstruction_output(::Ctx* c, uint64_t, void*) {
+    // At this branch the scene dimensions match the cached dimensions. At native
+    // resolution they can match on the first update, while the output is still 8x8.
+    if (!c->Z) return;
+    const uint64_t target = c->x[19];
+    if (!mem::is_mapped(target, 0x40)) return;
+    const uint64_t render = guest_read<uint64_t>(target);
+    if (!primary_dimensions(active_dimensions(render))) return;
+    const uint64_t output_size = guest_read<uint64_t>(target + 8) + 0x1914;
+    if (!mem::is_mapped(output_size, 8)) return;
+    const uint32_t width = guest_read<uint32_t>(output_size);
+    const uint32_t height = guest_read<uint32_t>(output_size + 4);
+    if (width > 8 && height > 8 &&
+        (width != guest_read<uint32_t>(target + 0x38) || height != guest_read<uint32_t>(target + 0x3c))) {
+        c->Z = 0;
+    }
+}
+
+void remove_render_hooks() {
+    for (uint32_t& hook : g_render_hooks) {
+        if (hook) hook_remove(hook);
+        hook = 0;
+    }
+    g_rebuild_view = 0;
+    g_rebuild_stage = 0;
+}
+
+void install_render_hooks(uint64_t base, const play::DisplaySettings&, int, int) {
+    remove_render_hooks();
+    const std::string key = config_get_str("upscale", "render_quality", "native");
+    const RenderQualityMode* quality = render_quality_mode(key.c_str());
+    if (!quality || quality->share <= 0.0) quality = &kRenderQualityModes[0];
+    const int height = play::render_output_height();
+    g_render_size = {static_cast<uint32_t>(fixed_render_dimension(height * 16 / 9, quality->share)),
+                     static_cast<uint32_t>(fixed_render_dimension(height, quality->share))};
+    g_render_hooks = {
+        hook_add_inline(base + 0xfec414, pin_target_creation),
+        hook_add_inline(base + 0xfed068, disable_timing_feedback),
+        hook_add_inline(base + 0xfed098, keep_scene_size),
+        hook_add_inline(base + 0xfed180, pin_alternate_resize),
+        hook_add_entry(base + 0x1079770, write_scene_size),
+        hook_add_inline(base + 0x10749ac, check_reconstruction_output),
+        hook_add_entry(base + 0x107a170, use_full_size_effects),
+    };
+    NXLOG_I("xc3ns2", "fixed primary scene %ux%u (%s), output %dx%d", g_render_size.width, g_render_size.height,
+            quality->key, height * 16 / 9, height);
+}
+
 const play::GamePlay& xc3_game_play() {
     static const play::GamePlay p = [] {
         play::GamePlay t;
         t.frame_update = kFrameUpdate;
         t.mouse_right_stick = true;
+        t.fixed_render_resolution = true;
+        t.install_render = &install_render_hooks;
+        t.remove = &remove_render_hooks;
         return t;
     }();
     return p;

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -1090,8 +1091,27 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     pane_begin("tab_graphics", bottom_h);
 
     card_group("超分与抗锯齿", "Upscaling & Anti-Aliasing");
+    const GamePlay* gp = game_play();
+    const bool fixed = gp && gp->fixed_render_resolution;
     {
         int gidx = game3d_up_index(g3d);
+#ifndef _WIN32
+        if (fixed) {
+            static constexpr int modes[] = {1, 4, 5};
+            static constexpr const char* zh[] = {"FSR 3.1", "TAAU (内置时序)", "双线性"};
+            static constexpr const char* en[] = {"FSR 3.1", "TAAU (Built-in)", "Bilinear"};
+            int choice = g3d.upscaler == "fsr3" ? 0 : (g3d.upscaler == "bilinear" ? 2 : 1);
+            if (card_choice("dlss_up", "超分器", "Upscaler",
+                            "选择 3D 场景的重建方式。应用后实时生效。", "Chooses how the 3D scene is reconstructed. Applies live.",
+                            &choice, zh, en, 3, false, true)) {
+                set_game3d_up_index(g3d, modes[choice]);
+                mark(p);
+            }
+            if (g3d.upscaler == "fsr3" && !extras::temporal_ffx_available()) {
+                ImGui::TextDisabled("%s", tr("在 upscalers/fsr3 中找不到 FidelityFX。", "FidelityFX provider missing from upscalers/fsr3."));
+            }
+        } else
+#endif
         if (card_choice("dlss_up", "超分器", "Upscaler",
                         "3D 画面使用的超分 / 抗锯齿技术，点「应用并保存」后实时切换并写入 nxrt.ini。「关闭」不使用 DLSS 或 FSR。",
                         "The upscaling / anti-aliasing the 3D picture uses. Switches live when applied and is saved to nxrt.ini. Off uses "
@@ -1104,20 +1124,28 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         const bool is_dlss = g3d.upscaler == "dlss", is_off = g3d.upscaler == "bilinear";
         const char* const* mzh = is_dlss ? kModeDlssZh : is_off ? kModeOffZh : kModeTemporalZh;
         const char* const* men = is_dlss ? kModeDlssEn : is_off ? kModeOffEn : kModeTemporalEn;
-        if (card_choice("game_res", is_dlss ? "DLSS 模式" : is_off ? "渲染分辨率" : "超分模式",
-                        is_dlss ? "DLSS mode" : is_off ? "Render resolution" : "Upscaler mode",
-                        "3D 场景按输出分辨率的百分比渲染，再放大到输出；百分比越低越快、越模糊。分辨率固定，不会动态下降。「主机原版」= 游戏自己的动态 720p。重启后生效。",
-                        "The 3D scene renders at this share of the output and is brought up to it: lower is faster and softer. The resolution "
-                        "stays fixed (no dynamic drops). Console = the game's own dynamic 720p. Takes effect after a restart.",
-                        &g3d.res_preset, mzh, men, kGameResCount, true)) {
+        if (card_choice("game_res", fixed ? "渲染比例" : is_dlss ? "DLSS 模式" : is_off ? "渲染分辨率" : "超分模式",
+                        fixed ? "Rendering scale" : is_dlss ? "DLSS mode" : is_off ? "Render resolution" : "Upscaler mode",
+                        fixed ? "按所选比例固定渲染 3D 场景。重启后生效。"
+                              : "3D 场景按输出分辨率的百分比渲染。「主机原版」使用游戏自己的动态分辨率。重启后生效。",
+                        fixed ? "Sets the fixed 3D render size as a share of the output. Takes effect after a restart."
+                              : "Sets the 3D render size as a share of the output. Console uses the game's dynamic resolution. Takes effect after a restart.",
+                        &g3d.res_preset, mzh, men, fixed ? kGameResCount - 1 : kGameResCount, true)) {
             mark(p);
         }
         {   // the size this mode renders at, so the percentages mean something
-            const int out_h = render_output_height(), out_w = out_h * 16 / 9;
+            int out_h = render_output_height();
+            if (fixed) {
+                const size_t split = g3d.out_res.find('x');
+                const int pending_h = split == std::string::npos ? 1080 : std::atoi(g3d.out_res.c_str() + split + 1);
+                out_h = pending_h >= 720 && pending_h <= 4320 ? pending_h : 1080;
+            }
+            const int out_w = out_h * 16 / 9;
             const double share = kRenderQuality[std::clamp(g3d.res_preset, 0, kRenderQualityCount - 1)].share;
             char line[160];
             if (share > 0.0) {
-                const int in_h = static_cast<int>(std::lround(out_h * share)), in_w = static_cast<int>(std::lround(out_w * share));
+                const int in_h = fixed ? fixed_render_dimension(out_h, share) : static_cast<int>(std::lround(out_h * share));
+                const int in_w = fixed ? fixed_render_dimension(out_w, share) : static_cast<int>(std::lround(out_w * share));
                 std::snprintf(line, sizeof line, tr("渲染 %dx%d -> 输出 %dx%d（输出分辨率见「显示」页）", "Renders %dx%d -> output %dx%d (output resolution: Display page)"), in_w, in_h, out_w, out_h);
             } else {
                 std::snprintf(line, sizeof line, "%s", tr("渲染 最高 1280x720（游戏动态分辨率）-> 1920x1080 -> 窗口",
@@ -1154,7 +1182,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                 mark(p);
             }
         }
-        if (g3d.upscaler != "dlss" && card_slider_f("dlss_sharp", "3D 超分锐度 (FSR RCAS)", "3D Upscaler sharpness",
+        if ((fixed ? g3d.upscaler == "fsr3" : g3d.upscaler != "dlss") && card_slider_f("dlss_sharp", "3D 超分锐度 (FSR RCAS)", "3D Upscaler sharpness",
                           "控制 FSR 3.1.6 / 4.1.2 / 2.3.4 内置锐化强度（0.00 关闭，1.00 最强，推荐 0.40 ~ 0.60），点应用后实时生效且不卡顿。",
                           "FSR RCAS sharpening strength (0.00 off, 1.00 max, 0.40-0.60 recommended). Applies live.",
                           &g3d.sharpness, 0.0, 1.0, 0.05, "%.2f", false, true)) {

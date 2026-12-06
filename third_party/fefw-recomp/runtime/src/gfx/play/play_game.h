@@ -77,6 +77,7 @@ struct GamePlay {
     uint64_t frame_update = 0;       // entry hook site (offset in main): once per rendered frame, on the main thread; 0 = play mode is never pumped
     bool mouse_right_stick = false;  // capture pointer (when [mouse] camera_capture = 1) and feed relative mouse motion to the right stick
     // Before the frame-boundary hook is added: hooks that do not need the host (display options, the tone curve). window_w/h: the client size.
+    bool fixed_render_resolution = false;  // the game layer sizes scene targets from the F1 preset
     void (*install_render)(uint64_t base, const DisplaySettings& d, int window_w, int window_h) = nullptr;
     // After it: input, camera, lock-on, menu widgets.
     void (*install)(uint64_t base, GameHost* host, const Settings& s) = nullptr;

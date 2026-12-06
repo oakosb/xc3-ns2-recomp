@@ -1718,14 +1718,8 @@ GameViewportInfo scaled_game_viewport_info() {
     const GameViewportInfo gvi = game_viewport_info();
     if (!be::gpu::active()) return gvi;
     static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
-    // Call render_scale() first to ensure lazy init of scales, then read out_scale and quality_out_h.
-    (void)be::gpu::render_scale();
-    // Use direct render/output scale via compute_attachment_scale behavior:
-    // Note: when scene == 1.0f, be::gpu::render_scale() returns output_scale_live(), so expose exact render_scale_live too or query via config:
-    // Better: compute_attachment_scale uses exact scene & out; let's check both.
     const float out_sc = be::gpu::output_scale_live();
     const uint32_t q_h = be::gpu::quality_output_height_live();
-    // Wait: if scene != out, be::gpu::render_scale_now() != render_scale() when scene==1.0f! Let's read scene via render_scale_live().
     return scale_viewport_info(gvi, be::gpu::render_scale_live(), out_sc, q_h, out_min);
 }
 

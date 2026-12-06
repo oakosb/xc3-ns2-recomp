@@ -39,6 +39,7 @@
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
 #include "extras/hdr_nvn.h"
+#include "play/play_game.h"
 #include "nvn_texdata.h"
 #include "nvn_texprep.h"
 #include "nvn_texup.h"
@@ -73,6 +74,7 @@ struct TexGpu {
     bool gpu_written = false;                           // rendered by the GPU since the CPU last wrote the storage
     float scale = 1.0f;                                 // resolution scale: base is the NVN size times this ([gfx] render_scale, render targets only)
     bool scale_blocked = false;                         // was scaled, brought back to 1 (bound as a storage image, or paired with an unscaled target)
+    bool scaled_non_display = false;                    // counted in g_scaled_non_display (non-display image with scale != 1.0f)
     std::map<std::array<uint32_t, 12>, VkImageView> views;
     std::map<VkFormat, bool> sampled_formats;
     VkFormat last_sampled_fmt = VK_FORMAT_MAX_ENUM;     // sampled_formats' last answer (render thread, [nvn] lean_draws)
@@ -127,6 +129,14 @@ namespace {
 
 constexpr const char* kTag = "nvn.tex";
 std::atomic<uint64_t> g_live_images{0};
+std::atomic<uint64_t> g_scaled_non_display{0};
+
+void set_scaled_non_display(TexGpu* g, bool want) {
+    if (g->scaled_non_display == want) return;
+    g->scaled_non_display = want;
+    if (want) g_scaled_non_display.fetch_add(1, std::memory_order_relaxed);
+    else g_scaled_non_display.fetch_sub(1, std::memory_order_relaxed);
+}
 nxrt::GaugeCounter g_gauge_textures_live("nvn.textures_live");               // TexGpu objects alive (g_live_set)
 nxrt::GaugeCounter g_gauge_texture_snapshots("nvn.texture_snapshots");       // debug snapshots kept (g_snaps; the list never shrinks)
 
@@ -559,6 +569,7 @@ bool create_sparse_texture(Texture* t, TexGpu* g, const Shape& s, std::string* w
             st.single_tail ? " single" : " per layer", chunked.c_str(), static_cast<unsigned long long>(st.bytes >> 20), ok ? "" : " (FAILED)");
     if (!ok) { *why = "binding the always-resident levels failed"; return false; }
     g_live_images.fetch_add(1);
+    set_scaled_non_display(g, g->scale != 1.0f && !t->is_display);
     counters().textures_created.fetch_add(1);
     return true;
 }
@@ -711,6 +722,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     if (device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2) != VK_SUCCESS)
         return fail("create_image: " + why2);
     g_live_images.fetch_add(1);
+    set_scaled_non_display(g, g->scale != 1.0f && !t->is_display);
     counters().textures_created.fetch_add(1);
     return g;
 }
@@ -741,7 +753,12 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
 // gfx::tuning) or, for tests, [gfx] render_scale (a number, NXRT_GFX_RENDER_SCALE), which wins. Fixed once known: images keep their size.
 // Stays 1 (not fixed) until one of them is there.
 // [upscale] render_quality, when set, decides both scales from [am] resolution's height.
-struct QualityScales { bool set = false; float scene = 1.0f, out = 1.0f; const char* key = ""; int out_h = 0; };
+struct QualityScales {
+    bool set = false;
+    float scene = 1.0f, out = 1.0f;
+    const char* key = "";
+    int out_h = 0, fixed_scene_w = 0, fixed_scene_h = 0;
+};
 const QualityScales& quality_scales() {
     static const QualityScales q = [] {
         QualityScales r;
@@ -751,6 +768,9 @@ const QualityScales& quality_scales() {
         }
         const std::string key = nxrt::config_get_str("upscale", "render_quality", "");
         const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(key.c_str());
+        const play::GamePlay* gp = play::game_play();
+        const bool fixed = gp && gp->fixed_render_resolution;
+        if (fixed && (!m || m->share <= 0.0)) m = &kRenderQualityModes[0];
         if (!m) return r;
         r.set = true;
         r.key = m->key;
@@ -762,6 +782,11 @@ const QualityScales& quality_scales() {
         if (nxrt::render_quality_scales(*m, r.out_h, &scene, &out)) {
             r.scene = static_cast<float>(scene);
             r.out = static_cast<float>(out);
+        }
+        if (fixed) {
+            r.scene = 1.0f;
+            r.fixed_scene_w = fixed_render_dimension(r.out_h * 16 / 9, m->share);
+            r.fixed_scene_h = fixed_render_dimension(r.out_h, m->share);
         }
         NXLOG_I(kTag, "render quality %s at a %dp output: scene scale %.3f, output scale %.3f ([upscale] render_quality)", r.key, r.out_h,
                 static_cast<double>(r.scene), static_cast<double>(r.out));
@@ -866,6 +891,9 @@ float attachment_scale(const Texture& t) {
     static const int min_w = static_cast<int>(nxrt::config_get_int("gfx", "render_scale_min_width", 0));
     const QualityScales& qs = quality_scales();
     const TextureBuilderInfo& b = t.b;
+    // A selected scene size can also be the guest's output size, such as 1080p at 4K Performance.
+    if (!t.is_reconstruction_output && qs.fixed_scene_w && b.width == qs.fixed_scene_w && b.height == qs.fixed_scene_h)
+        return 1.0f;
     const bool compressed = !t.fmt || t.fmt->compressed;
     const int blk_w = t.fmt ? t.fmt->block_w : 1;
     const int blk_h = t.fmt ? t.fmt->block_h : 1;
@@ -1575,10 +1603,13 @@ TexGpu* tex_gpu_attachment(Texture* t) {
 
 TexGpu* tex_gpu_scaled(Texture* t, float scale) { return tex_or_null(t, scale); }
 
-// Not 1 while any target scales (the scene set or, with [gfx] output_scale, only the output side): the callers ask "is scaling on".
-float render_scale() {
-    const float s = render_scale_now();
-    return s != 1.0f ? s : output_scale_now();
+bool attachment_scaling_active() {
+    // At 1080p both scale settings can be 1 while the 4K post-process targets still shrink to 1080p.
+    return render_scale_now() != 1.0f || output_scale_now() != 1.0f || quality_output_height_live() != 0;
+}
+
+bool has_scaled_non_display_textures() {
+    return g_scaled_non_display.load(std::memory_order_relaxed) != 0;
 }
 
 float render_scale_live() { return render_scale_now(); }
@@ -1675,6 +1706,7 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
         NXLOG_I(kTag, "texture %u: %s %dx%d now rendered at %ux%u (%s)", t->id, g->fmt ? g->fmt->name : "?", t->b.width, t->b.height, s.base.width, s.base.height, why);
     swap_image(t, g, f, s, ni, g->format);
     g->scale = to;
+    set_scaled_non_display(g, g->scale != 1.0f && !t->is_display);
     if (to == 1.0f) g->scale_blocked = true;
     return true;
 }
@@ -2504,6 +2536,7 @@ void tex_destroy(TexGpu* g) {
     for (auto& kv : g->views) { vkDestroyImageView(vkdev(), kv.second, nullptr); vk_gauge_image_views().sub(1); }
     g->views.clear();
     if (g->img) g_live_images.fetch_sub(1);
+    set_scaled_non_display(g, false);
     device().destroy_image(g->img);
     if (g->sparse) {
         for (VkDeviceMemory m : g->sparse->chunks) vkFreeMemory(vkdev(), m, nullptr);

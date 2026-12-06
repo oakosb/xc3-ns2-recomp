@@ -257,7 +257,8 @@ bool tex_gpu_rendered(Texture* t);
 // render_scale). tex_gpu_scaled makes the image at a given scale (a copy of a scaled target). Both return the existing image if there is one.
 TexGpu* tex_gpu_attachment(Texture* t);
 TexGpu* tex_gpu_scaled(Texture* t, float scale);
-float render_scale();                                   // [gfx] render_scale (1 until known)
+bool attachment_scaling_active();                      // includes output targets sized from the selected output height
+bool has_scaled_non_display_textures();                // true when any live non-display image has scale != 1.0f
 float render_scale_live();                              // active scene-side scale (1 until known)
 float output_scale_live();                              // active output-side scale (1 until known)
 uint32_t quality_output_height_live();                  // [upscale] render_quality output height (0 if unset/console)

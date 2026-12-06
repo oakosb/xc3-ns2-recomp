@@ -686,6 +686,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     if (!e || !e->net || !e->color || !e->output) return;
     Texture* color = e->color.get();
     Texture* out = e->output.get();
+    out->is_reconstruction_output = true;
     // [gfx] render_scale: the output is a render target in all but name (the game's post passes read it like one), but this evaluation
     // is often its first use, which made it unscaled: the upscaler then wrote 1080p into a 4K post chain. Make it at the attachment
     // scale (and bring an unscaled one up), so the upscaler writes the full output size.
@@ -836,7 +837,10 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             n.resets += sdk_reset ? 1 : 0;
             h.valid = false;   // the built-in history is not kept meanwhile
             ++n.evals;
-            g_in_use.store(static_cast<int>(u), std::memory_order_relaxed);
+            const int previous = g_in_use.exchange(static_cast<int>(u), std::memory_order_relaxed);
+            if (previous != static_cast<int>(u))
+                NXLOG_I(kTag, "%s reconstructed %ux%u -> %ux%u", upscaler_name(u), in_img.width, in_img.height,
+                        out_img.width, out_img.height);
             maybe_dump(f, n, *e, c, rm, n.sdk[3].img, out, ro);
             feed_framegen(f, n, prep, in_img, tf.jitter, sdk_reset, tf.depth_inverted, true);
             gpu::hudless_note_scene_drawn();
@@ -883,7 +887,10 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     n.resets += reset ? 1 : 0;
     ++n.evals;
     const Upscaler active = tf.spatial ? Upscaler::Bilinear : Upscaler::Taau;
-    g_in_use.store(static_cast<int>(active), std::memory_order_relaxed);
+    const int previous = g_in_use.exchange(static_cast<int>(active), std::memory_order_relaxed);
+    if (previous != static_cast<int>(active))
+        NXLOG_I(kTag, "%s reconstructed %ux%u -> %ux%u", upscaler_name(active), in_img.width, in_img.height,
+                out_img.width, out_img.height);
     gpu::counters().dispatches.fetch_add(1, std::memory_order_relaxed);
     maybe_dump(f, n, *e, c, rm, dst.img, out, ro);
     feed_framegen(f, n, prep, in_img, tf.jitter, reset, tf.depth_inverted, false);
@@ -907,7 +914,9 @@ void dlss_replay_shutdown() {
         }
         g_nets.clear();
     }
+    extras::temporal_ffx_shutdown();
     extras::Taau::shutdown();
+    g_in_use.store(-1, std::memory_order_relaxed);
 }
 
 void dlss_set_live_impl(const char* upscaler, const char* fsr_version, float sharpness) {

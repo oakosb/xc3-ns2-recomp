@@ -2321,7 +2321,7 @@ void prepare_textures(const ProgLayout& pl) {
             // (spirv_scale_frag_image_atomic, issue #94) also keep their scale when matched 1:1 with the pass's render target.
             // Other written images and compute bindings still go back to 1.
             bool keep = d.nvn_stage == kFragment && !d.shader->refl.bindings[d.index].written;
-            if (!keep && d.nvn_stage == kFragment && render_scale() != 1.0f) {
+            if (!keep && d.nvn_stage == kFragment && attachment_scaling_active()) {
                 static std::unordered_map<const ShaderInfo*, bool> s_atomic_scaled;
                 auto it = s_atomic_scaled.find(d.shader);
                 if (it == s_atomic_scaled.end())
@@ -2406,7 +2406,7 @@ void prepare_textures(const ProgLayout& pl) {
     // so its render targets go back to 1 as well and the two stay texel for texel. XC2 NS2's light list: the list (RG32UI, a colour
     // target) and the registration mask (R32UI, a storage image) are rebuilt into each other (earlyz_mask) and read together; a list at
     // 2x beside a mask at 1x put every other tile's lights in the wrong place (a dot grid over the shadows).
-    if (written_gfx && render_scale() != 1.0f) {
+    if (written_gfx && attachment_scaling_active()) {
         Texture* ts[9];
         uint32_t n = 0;
         for (uint32_t i = 0; i < S.ncolor && i < 8; ++i) if (S.color_tex[i]) ts[n++] = S.color_tex[i].get();
@@ -3648,7 +3648,8 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
 // read their scales after the fragment shader's (frag_scale_count). Storage images are never scaled (tex_rescale), so images read 1.
 void support_for_draw(const ProgLayout& pl, bool compute) {
     g_draw_support = UploadAlloc();
-    if (render_scale() == 1.0f) return;
+    if (!attachment_scaling_active()) return;
+    if ((compute || P.scale == 1.0f) && !has_scaled_non_display_textures()) return;
     float sc[73];
     for (float& v : sc) v = 1.0f;
     int frag_count = 0;
@@ -3678,28 +3679,34 @@ void support_for_draw(const ProgLayout& pl, bool compute) {
     // A fragment shader's storage images an imageLoad reads at a scale (prepare_textures keeps the scale of an image only read): their
     // scales follow the textures' (the harness numbers images after the textures, in binding order).
     if (fs) {
-        int tex_n = 0;
-        std::vector<uint32_t> img_bindings;
-        for (const DescriptorBinding& b : fs->refl.bindings) {
-            if (b.count != 1) continue;
-            if (b.type == DescriptorType::CombinedImageSampler || b.type == DescriptorType::SampledImage || b.type == DescriptorType::UniformTexelBuffer) ++tex_n;
-            else if (b.type == DescriptorType::StorageImage || b.type == DescriptorType::StorageTexelBuffer) img_bindings.push_back(b.set << 16 | b.binding);
-        }
-        std::sort(img_bindings.begin(), img_bindings.end());
+        bool has_fs_img = false;
         for (const BindingDesc& d : pl.bindings) {
-            if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || d.shader != fs) continue;
-            const DescriptorBinding& b = d.shader->refl.bindings[d.index];
-            if (b.count != 1) continue;
-            TexResolved tmp;
-            Texture* tex = resolve_image_ref(d, tmp).tex;
-            if (!tex) continue;
-            const float s = tex_scale(tex);
-            if (s == 1.0f) continue;
-            const auto at = std::find(img_bindings.begin(), img_bindings.end(), b.set << 16 | b.binding);
-            const int slot = 1 + tex_n + static_cast<int>(at - img_bindings.begin());
-            if (at == img_bindings.end() || slot >= 73) continue;
-            sc[slot] = frag_sign(tex, s);
-            any = true;
+            if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && d.shader == fs) { has_fs_img = true; break; }
+        }
+        if (has_fs_img) {
+            int tex_n = 0;
+            std::vector<uint32_t> img_bindings;
+            for (const DescriptorBinding& b : fs->refl.bindings) {
+                if (b.count != 1) continue;
+                if (b.type == DescriptorType::CombinedImageSampler || b.type == DescriptorType::SampledImage || b.type == DescriptorType::UniformTexelBuffer) ++tex_n;
+                else if (b.type == DescriptorType::StorageImage || b.type == DescriptorType::StorageTexelBuffer) img_bindings.push_back(b.set << 16 | b.binding);
+            }
+            std::sort(img_bindings.begin(), img_bindings.end());
+            for (const BindingDesc& d : pl.bindings) {
+                if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || d.shader != fs) continue;
+                const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+                if (b.count != 1) continue;
+                TexResolved tmp;
+                Texture* tex = resolve_image_ref(d, tmp).tex;
+                if (!tex) continue;
+                const float s = tex_scale(tex);
+                if (s == 1.0f) continue;
+                const auto at = std::find(img_bindings.begin(), img_bindings.end(), b.set << 16 | b.binding);
+                const int slot = 1 + tex_n + static_cast<int>(at - img_bindings.begin());
+                if (at == img_bindings.end() || slot >= 73) continue;
+                sc[slot] = frag_sign(tex, s);
+                any = true;
+            }
         }
     }
     for (const BindingDesc& d : pl.bindings) {

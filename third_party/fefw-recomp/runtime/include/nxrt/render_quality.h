@@ -2,6 +2,7 @@
 // [upscale] render_quality: stored as intent; the scene and output scales are derived from it and the output height at start-up.
 #pragma once
 
+#include <cmath>
 #include <cstring>
 
 namespace nxrt {
@@ -22,6 +23,11 @@ inline const RenderQualityMode* render_quality_mode(const char* key) {
     for (const RenderQualityMode& m : kRenderQualityModes)
         if (std::strcmp(m.key, key) == 0) return &m;
     return nullptr;
+}
+
+// The scene dimensions used by titles that set their render size in-engine.
+inline int fixed_render_dimension(int output, double share) {
+    return static_cast<int>(std::lround(output * share / 4.0)) * 4;
 }
 
 // The scales a mode implies at output height out_h. False for the console mode (no scaling, no lock).

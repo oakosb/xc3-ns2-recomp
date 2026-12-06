@@ -10,7 +10,6 @@
 #include <map>
 #include <mutex>
 #include <string>
-#include <system_error>
 #include <vector>
 
 #include "extras/temporal.h"
@@ -62,10 +61,16 @@ std::string find_dll() {
     const std::string cfg = settings().upscale.fsr_dll;
     if (!cfg.empty()) return exists(cfg) ? cfg : std::string();
     const std::string exe = exe_dir();
-    for (const std::string& dir : {exe + "upscalers/fsr3/", exe})
-        for (const char* n : {"amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_vk.dll",
-                              "libamd_fidelityfx_loader_vk.so", "libamd_fidelityfx_upscaler_vk.so", "libamd_fidelityfx_vk.so"})
-            if (exists(dir + n)) return dir + n;
+#ifdef _WIN32
+    constexpr const char* names[] = {"amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_vk.dll"};
+#else
+    constexpr const char* names[] = {"libffx_vk_linux.so", "libamd_fidelityfx_loader_vk.so", "libamd_fidelityfx_upscaler_vk.so",
+                                    "libamd_fidelityfx_vk.so"};
+#endif
+    for (const std::string& dir : {exe + "upscalers/fsr3/", exe}) {
+        for (const char* name : names)
+            if (exists(dir + name)) return dir + name;
+    }
     return {};
 }
 
@@ -338,33 +343,44 @@ class Ffx final : public TemporalBackend {
 public:
     const char* name() const override { return version_.empty() ? "FSR 3" : version_.c_str(); }
 
+    ~Ffx() override {
+        reset_contexts();
+        if (mod_) os::library_free(mod_);
+    }
+
     bool load(gfx::Device& dev) {
         dev_ = &dev;
         const std::string path = find_dll();
         if (path.empty()) {
-            NXLOG_W(kTag, "no FidelityFX DLL: put amd_fidelityfx_loader_vk.dll (39 KB) and amd_fidelityfx_upscaler_vk.dll (36 MB) from the "
-                          "FidelityFX SDK v2.4.0 signedbin in upscalers\\fsr3 next to the executable, or name the DLL in [upscale] fsr_dll; "
-                          "the upscaler alone is enough if that is the only file you have");
+            NXLOG_W(kTag, "no FidelityFX Vulkan provider found in upscalers/fsr3 or [upscale] fsr_dll");
             return false;
         }
         mod_ = os::library_load(path.c_str());
         if (!mod_) {
-            // Error 126 is "module not found" for the DLL *or one of its dependencies*, so name the file that was tried:
-            // a player cannot tell a wrong folder from a missing dependency otherwise (issue #18).
-            const uint32_t err = os::last_error();
-            const std::error_code ec(static_cast<int>(err), std::system_category());
-            NXLOG_E(kTag, "LoadLibrary(%s) failed: %s (error %lu). Error 126 means the file or one of the DLLs it needs is missing",
-                    path.c_str(), ec.message().c_str(), static_cast<unsigned long>(err));
+            NXLOG_E(kTag, "could not load FidelityFX Vulkan provider %s", path.c_str());
             return false;
         }
         // The SDK's entry points (a data pointer from the library becomes a function pointer).
-        auto symbol = [this](const char* name) { return reinterpret_cast<void (*)()>(os::library_symbol(mod_, name)); };
+        auto symbol = [this](const char* name) { return os::library_symbol(mod_, name); };
+#ifndef _WIN32
+        if (auto load = reinterpret_cast<int (*)(const char*)>(symbol("ffxvkLoad"))) {
+            // The bridge's wave64 optimization needs a device that can run 64-wide subgroups.
+            if (dev.limits_ext().max_subgroup_size < 64) setenv("FFXVK_WAVE64", "0", 1);
+            const size_t split = path.find_last_of('/');
+            const std::string dir = split == std::string::npos ? "." : path.substr(0, split + 1);
+            if (load(dir.c_str()) != 0) {
+                const auto error = reinterpret_cast<const char* (*)()>(symbol("ffxvkError"));
+                NXLOG_E(kTag, "FidelityFX Vulkan provider %s could not initialize (%s)", path.c_str(), error ? error() : "unknown error");
+                return false;
+            }
+        }
+#endif
         create_ = reinterpret_cast<PfnFfxCreateContext>(symbol("ffxCreateContext"));
         destroy_ = reinterpret_cast<PfnFfxDestroyContext>(symbol("ffxDestroyContext"));
         query_ = reinterpret_cast<PfnFfxQuery>(symbol("ffxQuery"));
         dispatch_ = reinterpret_cast<PfnFfxDispatch>(symbol("ffxDispatch"));
         if (!create_ || !destroy_ || !query_ || !dispatch_) {
-            NXLOG_E(kTag, "the DLL does not export the FidelityFX API");
+            NXLOG_E(kTag, "the provider does not export the FidelityFX API");
             return false;
         }
         NXLOG_I(kTag, "FidelityFX API loaded from %s", path.c_str());
@@ -621,7 +637,10 @@ private:
             size_t victim = 0;
             for (size_t i = 1; i < slots_.size(); ++i)
                 if (slots_[i].used < slots_[victim].used) victim = i;
-            if (slots_[victim].ctx) destroy_(&slots_[victim].ctx, nullptr);
+            if (slots_[victim].ctx) {
+                dev_->wait_idle();
+                destroy_(&slots_[victim].ctx, nullptr);
+            }
             slots_.erase(slots_.begin() + static_cast<long>(victim));
         }
         slots_.push_back(Slot{});
@@ -668,6 +687,9 @@ private:
     bool failed_ = false;
 };
 
+Ffx* g_instance = nullptr;
+bool g_load_attempted = false;
+
 }  // namespace
 
 void set_ffx_version_live(const char* version) {
@@ -688,15 +710,26 @@ std::string temporal_ffx_active_version() {
 bool temporal_ffx_available() { return !find_dll().empty(); }
 
 TemporalBackend* temporal_ffx(void* gfx_device) {
-    static Ffx* inst = nullptr;
-    static bool tried = false;
-    if (!tried && gfx_device) {
-        tried = true;
+    if (!g_load_attempted && gfx_device) {
+        g_load_attempted = true;
         auto* f = new Ffx();
-        if (f->load(*static_cast<gfx::Device*>(gfx_device))) inst = f;
+        if (f->load(*static_cast<gfx::Device*>(gfx_device))) g_instance = f;
         else delete f;
     }
-    return inst;
+    return g_instance;
+}
+
+void temporal_ffx_shutdown() {
+    delete g_instance;
+    g_instance = nullptr;
+    g_load_attempted = false;
+    g_barrier = nullptr;
+    g_barrier_device = VK_NULL_HANDLE;
+    g_create_image = nullptr;
+    g_destroy_image = nullptr;
+    g_ffx_images.clear();
+    std::lock_guard<std::mutex> lk(g_ver_mu);
+    g_active_version.clear();
 }
 
 }  // namespace nxrt::extras

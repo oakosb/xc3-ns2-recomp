@@ -399,7 +399,10 @@ Game3dSettings hydrate_game3d_from_config() {
     r.res_preset = 0;   // native (100%) default when [upscale] render_quality is unset
     for (int i = 0; i < kRenderQualityCount; ++i)
         if (q == kRenderQuality[i].key) r.res_preset = i;
-    if (q.empty() && config_get_bool("upscale", "lock_render_size", false)) {   // set by hand: the nearest quality to the ini's scales
+    const GamePlay* gp = game_play();
+    if (gp && gp->fixed_render_resolution) {
+        if (kRenderQuality[r.res_preset].share <= 0.0) r.res_preset = 0;
+    } else if (q.empty() && config_get_bool("upscale", "lock_render_size", false)) {   // set by hand: the nearest quality to the ini's scales
         const double scene = config_get_double("gfx", "render_scale", 1.0);
         const double out = config_get_double("gfx", "output_scale", scene);
         const double share = out > 0.0 ? (scene * 720.0) / (out * 1080.0) : 0.0;
