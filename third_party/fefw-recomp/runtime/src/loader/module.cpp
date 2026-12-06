@@ -17,6 +17,7 @@
 #include <unordered_map>
 
 #include "elf.h"
+#include "nxrt/abi.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/gauge.h"
@@ -34,6 +35,15 @@ std::unordered_map<std::string, uint64_t> g_data;
 std::set<std::string> g_overrides;
 uint64_t g_next_base = 0;
 TlsInfo g_tls;
+
+// AAELF64 static TLSDESC resolver: x0 holds the address of the 16-byte GOT slot {resolver, tp_rel_offset}.
+// Returns the TP-relative byte offset (slot[1]) in x0, leaving every other register untouched.
+void tlsdesc_static_resolver(::Ctx* c) {
+    const uint64_t desc = reg(c, 0);
+    uint64_t tp_off = 0;
+    memcpy(&tp_off, reinterpret_cast<const void*>(static_cast<uintptr_t>(desc + 8)), sizeof tp_off);
+    reg(c, 0) = tp_off;
+}
 
 // ---- gauges (include/nxrt/gauge.h); each callback takes g_lock, the lock of the data it counts ----
 // Removes its gauge when this file's statics are torn down (declared after them, so it goes first).
@@ -430,6 +440,39 @@ bool LoaderAccess::link(Module& m, bool guest_relinks) {
                     m.stats_.tls++;
                     uint64_t s = symidx && symidx < m.symbols_.size() && m.symbols_[symidx].defined() ? m.symbols_[symidx].value : 0;
                     *slot = s + static_cast<uint64_t>(r.addend);
+                    break;
+                }
+                case R_AARCH64_TLSDESC: {
+                    if (r.offset + 16 > hi) {
+                        m.stats_.out_of_range++;
+                        NXLOG_W(kTag, "%s: TLSDESC relocation at 0x%llx is outside the image", m.name_.c_str(), (unsigned long long)r.offset);
+                        break;
+                    }
+                    m.stats_.tls++;
+                    if (guest_relinks) written.emplace_back(r.offset + 8, slot[1]);
+                    uint64_t s = 0;
+                    // Static TLS: if this module has no PT_TLS (e.g. an NSO like Switch 2 dlss.nss), place its slot after
+                    // the 16-byte Variant I TCB (and any primary PT_TLS block) inside every thread's zeroed tp_block.
+                    uint64_t tp_base = m.tls_.tp_offset ? m.tls_.tp_offset : align_up(16 + (g_tls.present() ? g_tls.mem_size : 0), 16);
+                    if (symidx && symidx < m.symbols_.size()) {
+                        const ModuleSymbol& sym = m.symbols_[symidx];
+                        if (sym.defined()) {
+                            s = sym.value;
+                        } else if (!sym.name.empty()) {
+                            for (auto& other : g_modules) {
+                                if (other.get() == &m) continue;
+                                for (const ModuleSymbol& os : other->symbols())
+                                    if (os.defined() && os.name == sym.name) {
+                                        s = os.value;
+                                        if (other->tls().tp_offset) tp_base = other->tls().tp_offset;
+                                        break;
+                                    }
+                                if (s) break;
+                            }
+                        }
+                    }
+                    slot[0] = hle_register("__nxrt_tlsdesc_return", tlsdesc_static_resolver);
+                    slot[1] = s + static_cast<uint64_t>(r.addend) + tp_base;
                     break;
                 }
                 default:

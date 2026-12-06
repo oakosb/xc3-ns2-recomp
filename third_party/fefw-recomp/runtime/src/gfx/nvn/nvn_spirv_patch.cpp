@@ -262,21 +262,25 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
     res.insert(res.end(), in.begin(), in.begin() + 5);
     res[3] = bound;
     bool decls_done = false;
+    std::vector<uint32_t> deferred_vars;
     for (const Inst& n : insts) {
         if (n.at == first_type) res.insert(res.end(), decos.begin(), decos.end());
-        // The new vector and pointer types go in front of the first function: every global type and variable precedes it,
-        // so a type the new declarations refer to (an existing vec3 the shader narrows an output to) is defined above them.
-        // They used to go in front of the first output variable that uses one, which is not late enough: XC3 has
-        // fragment shaders whose output variables are declared before their vec3 type, and the driver then rejected
-        // the shader with "requires a previous definition" (20 pipelines of the six-target pass).
+        // Emit any new vector/pointer types and the rewritten output variables right in front of the first function:
+        // every original global type (such as an existing vec3 declared after the output variables in XC3's shaders)
+        // precedes `decls`, and every new or reused pointer type precedes the rewritten OpVariables that use it.
         if (!decls_done && n.op == OpFunction) {
             res.insert(res.end(), decls.begin(), decls.end());
+            res.insert(res.end(), deferred_vars.begin(), deferred_vars.end());
             decls_done = true;
         }
         std::vector<uint32_t> copy(in.begin() + static_cast<std::ptrdiff_t>(n.at), in.begin() + static_cast<std::ptrdiff_t>(n.at + n.len));
-        if (n.op == OpVariable && copy.size() >= 4 && copy[3] == StorageOutput) {
+        if (!decls_done && n.op == OpVariable && copy.size() >= 4 && copy[3] == StorageOutput) {
             auto it = new_ptr.find(copy[2]);
-            if (it != new_ptr.end()) copy[1] = it->second;
+            if (it != new_ptr.end()) {
+                copy[1] = it->second;
+                deferred_vars.insert(deferred_vars.end(), copy.begin(), copy.end());
+                continue;
+            }
         }
         res.insert(res.end(), copy.begin(), copy.end());
         if (n.at + n.len == first_cap_end) res.insert(res.end(), {(2u << 16) | OpCapability, CapTransformFeedback});

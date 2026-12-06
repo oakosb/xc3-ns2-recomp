@@ -365,3 +365,76 @@ NXTEST(malformed_images_are_rejected) {
     }
     reset();
 }
+
+NXTEST(tlsdesc_relocation_resolves_tp_offset) {
+    // Minimal synthetic AArch64 ET_DYN with one R_AARCH64_TLSDESC (type 1031, sym=0, addend=0x20) and no PT_TLS
+    // (the layout Switch 2 NSO modules like dlss.nss have): slot[0] must be a working resolver that loads slot[1]
+    // into x0 without clobbering other registers, and slot[1] must land past the 16-byte Variant I TCB.
+    reset();
+    std::vector<uint8_t> img(0x2000, 0);
+    auto put16 = [&](size_t off, uint16_t v) { std::memcpy(&img[off], &v, 2); };
+    auto put32 = [&](size_t off, uint32_t v) { std::memcpy(&img[off], &v, 4); };
+    auto put64 = [&](size_t off, uint64_t v) { std::memcpy(&img[off], &v, 8); };
+    // ELF64 header
+    img[0] = 0x7f; img[1] = 'E'; img[2] = 'L'; img[3] = 'F';
+    img[4] = 2; img[5] = 1; img[6] = 1;                // 64-bit, little-endian, version 1
+    put16(16, 3);                                      // ET_DYN
+    put16(18, 183);                                    // EM_AARCH64
+    put32(20, 1);                                      // EV_CURRENT
+    put64(32, 64);                                     // e_phoff
+    put16(52, 64);                                     // e_ehsize
+    put16(54, 56);                                     // e_phentsize
+    put16(56, 2);                                      // e_phnum (PT_LOAD + PT_DYNAMIC)
+    // Phdr 0: PT_LOAD covering [0, 0x2000) RW
+    put32(64 + 0, 1);                                  // PT_LOAD
+    put32(64 + 4, 6);                                  // PF_R | PF_W
+    put64(64 + 8, 0);                                  // p_offset
+    put64(64 + 16, 0);                                 // p_vaddr
+    put64(64 + 24, 0);                                 // p_paddr
+    put64(64 + 32, 0x2000);                            // p_filesz
+    put64(64 + 40, 0x2000);                            // p_memsz
+    put64(64 + 48, 0x1000);                            // p_align
+    // Phdr 1: PT_DYNAMIC at 0x1000
+    put32(120 + 0, 2);                                 // PT_DYNAMIC
+    put32(120 + 4, 6);                                 // PF_R | PF_W
+    put64(120 + 8, 0x1000);                            // p_offset
+    put64(120 + 16, 0x1000);                           // p_vaddr
+    put64(120 + 24, 0x1000);                           // p_paddr
+    put64(120 + 32, 0x80);                             // p_filesz
+    put64(120 + 40, 0x80);                             // p_memsz
+    put64(120 + 48, 8);                                // p_align
+    // Dynamic table at 0x1000: DT_RELA=0x1100, DT_RELASZ=24, DT_RELAENT=24, DT_SYMTAB=0x1180, DT_STRTAB=0x11c0, DT_STRSZ=1
+    size_t d = 0x1000;
+    auto dyn = [&](uint64_t tag, uint64_t val) { put64(d, tag); put64(d + 8, val); d += 16; };
+    dyn(7, 0x1100); dyn(8, 24); dyn(9, 24);
+    dyn(6, 0x1180); dyn(11, 24); dyn(5, 0x11c0); dyn(10, 1);
+    dyn(0, 0);
+    // Single Elf64_Rela at 0x1100: r_offset=0x1200, r_info=1031 (R_AARCH64_TLSDESC, sym=0), r_addend=0x20
+    put64(0x1100 + 0, 0x1200);
+    put64(0x1100 + 8, 1031ull);
+    put64(0x1100 + 16, 0x20);
+
+    std::string err;
+    LoadOptions o;
+    o.name = "tlsdesc_test";
+    Module* m = module_load_memory(img.data(), img.size(), o, &err);
+    CHECK_MSG(m != nullptr, err);
+    REQUIRE(m != nullptr);
+    REQUIRE(module_link_all());
+    CHECK_EQ(m->stats().tls, 1u);
+    CHECK_EQ(m->stats().unhandled, 0u);
+
+    const uint64_t slot_addr = m->base() + 0x1200;
+    const uint64_t resolver = peek64(slot_addr);
+    const uint64_t tp_off = peek64(slot_addr + 8);
+    CHECK(resolver != 0u);
+    CHECK_EQ(tp_off, 16u + 0x20u);
+
+    ::Ctx c{};
+    reg(&c, 0) = slot_addr;
+    reg(&c, 8) = 0x123456789abcdef0ull;                // must survive the TLSDESC call (AAELF64 ABI)
+    dispatch_call(&c, resolver);
+    CHECK_EQ(reg(&c, 0), 16u + 0x20u);
+    CHECK_EQ(reg(&c, 8), 0x123456789abcdef0ull);
+    reset();
+}

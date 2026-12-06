@@ -683,3 +683,75 @@ NXTEST(uint_samplers_rewrites_opimage_fetch_pattern) {
     }
 }
 
+NXTEST(xfb_output_declared_before_vec3) {
+    // Regression: XC3 vertex shaders declare their vec4 Output variables before OpTypeVector %float 3.
+    // Narrowing an output to vec3 must emit OpTypePointer Output %v3float AFTER %v3float AND the rewritten
+    // OpVariable AFTER that pointer type (all before OpFunction).
+    const uint32_t magic = 0x07230203u, ver = 0x00010300u, gen = 0u;
+    std::vector<uint32_t> in;
+    auto push = [&](std::initializer_list<uint32_t> ws) { in.insert(in.end(), ws.begin(), ws.end()); };
+    push({magic, ver, gen, 25u, 0u});
+    push({(2u << 16) | 17u, 1u});                             // OpCapability Shader
+    push({(3u << 16) | 14u, 0u, 1u});                         // OpMemoryModel Logical GLSL450
+    push({(6u << 16) | 15u, 0u, 1u, 0x6e69616du, 0u, 8u});    // OpEntryPoint Vertex %1 "main" %8
+    push({(4u << 16) | 71u, 8u, 30u, 0u});                    // OpDecorate %8 Location 0
+    push({(2u << 16) | 19u, 2u});                             // %2 = OpTypeVoid
+    push({(3u << 16) | 33u, 3u, 2u});                         // %3 = OpTypeFunction %2
+    push({(3u << 16) | 22u, 4u, 32u});                        // %4 = OpTypeFloat 32
+    push({(4u << 16) | 23u, 5u, 4u, 4u});                     // %5 = OpTypeVector %4 4
+    push({(4u << 16) | 32u, 6u, 3u, 5u});                     // %6 = OpTypePointer Output %5
+    push({(4u << 16) | 32u, 7u, 3u, 4u});                     // %7 = OpTypePointer Output %4
+    push({(4u << 16) | 59u, 6u, 8u, 3u});                     // %8 = OpVariable %6 Output  <-- BEFORE %v3float!
+    push({(4u << 16) | 21u, 9u, 32u, 0u});                    // %9 = OpTypeInt 32 0
+    push({(4u << 16) | 43u, 9u, 10u, 0u});                    // %10 = OpConstant %9 0
+    push({(4u << 16) | 43u, 9u, 11u, 2u});                    // %11 = OpConstant %9 2 (max comp = 3 -> vec3)
+    push({(4u << 16) | 43u, 4u, 12u, 0u});                    // %12 = OpConstant %4 0.0
+    push({(4u << 16) | 23u, 13u, 4u, 3u});                    // %13 = OpTypeVector %4 3    <-- AFTER %8!
+    push({(5u << 16) | 54u, 2u, 1u, 0u, 3u});                 // %1 = OpFunction %2 None %3
+    push({(2u << 16) | 248u, 14u});                           // %14 = OpLabel
+    push({(5u << 16) | 65u, 7u, 15u, 8u, 10u});               // %15 = OpAccessChain %7 %8 %10
+    push({(3u << 16) | 62u, 15u, 12u});                       // OpStore %15 %12
+    push({(5u << 16) | 65u, 7u, 16u, 8u, 11u});               // %16 = OpAccessChain %7 %8 %11
+    push({(3u << 16) | 62u, 16u, 12u});                       // OpStore %16 %12
+    push({(1u << 16) | 253u});                                // OpReturn
+    push({(1u << 16) | 56u});                                 // OpFunctionEnd
+
+    std::vector<uint32_t> out;
+    std::vector<gpu::SpvXfbOutput> lay;
+    uint32_t stride = 0;
+    REQUIRE(gpu::spirv_add_xfb(in, out, &lay, &stride));
+    REQUIRE(lay.size() == 1);
+    CHECK_EQ(lay[0].location, 0u);
+    CHECK_EQ(lay[0].components, 3u);
+    CHECK_EQ(stride, 12u);
+
+    // Verify def-before-use ordering: %v3float (13) < new ptr type < %8 (OpVariable) < OpFunction.
+    size_t pos_v3 = 0, pos_ptr = 0, pos_var = 0, pos_fn = 0;
+    uint32_t var_ptr_id = 0;
+    for (size_t i = 5; i < out.size();) {
+        const uint32_t op = out[i] & 0xffffu, len = out[i] >> 16;
+        REQUIRE(len > 0 && i + len <= out.size());
+        if (op == 23u && out[i + 1] == 13u) pos_v3 = i;
+        if (op == 32u && out[i + 2] == 3u && out[i + 3] == 13u) {
+            pos_ptr = i;
+            var_ptr_id = out[i + 1];
+        }
+        if (op == 59u && out[i + 2] == 8u) {
+            pos_var = i;
+            CHECK_EQ(out[i + 1], var_ptr_id);
+        }
+        if (op == 54u && !pos_fn) pos_fn = i;
+        i += len;
+    }
+    CHECK(pos_v3 > 0);
+    CHECK(pos_ptr > pos_v3);
+    CHECK(pos_var > pos_ptr);
+    CHECK(pos_fn > pos_var);
+
+    std::error_code ec;
+    if (fs::exists(spirv_val_path(), ec)) {
+        std::string log;
+        CHECK_MSG(run_spirv_val(out, "xfb_decl_order_test", log) == 0, log);
+    }
+}
+
