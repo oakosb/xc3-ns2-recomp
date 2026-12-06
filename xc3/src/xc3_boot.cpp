@@ -141,6 +141,9 @@ int main(int argc, char **argv) {
     if (!nxrt::config_has("nvn", "gob_switch1")) nxrt::config_set("nvn", "gob_switch1", "1");
     // Keep XC3's front-face orientation when replaying its upper-left viewport.
     if (!nxrt::config_has("nvn", "front_face_mode")) nxrt::config_set("nvn", "front_face_mode", "2");
+    // Match XC3's deferred light-probe list writers by attachment format (R32G32_UINT list + R32_UINT mask)
+    // rather than XC2's hardcoded 11-hash default list.
+    if (!nxrt::config_has("nvn", "earlyz_fs")) nxrt::config_set("nvn", "earlyz_fs", "auto");
     nxrt::play::load();
     const nxrt::play::DisplayConfig play_disp = nxrt::play::display();
 
