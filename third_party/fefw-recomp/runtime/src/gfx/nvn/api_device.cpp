@@ -374,6 +374,9 @@ void nvnQueuePresentTexture(NVNqueue* queue, NVNwindow* window, int index) {
     // as the console does (media::movie_tick_guest).
     media::movie_tick_guest(abi::current_ctx());
     be::gpu::present(w, index);
+    // The first presented frame is after the game's start-up probe of the driver's entry points: one line says how
+    // many of the names it asked for are not implemented (the probe is logged nowhere else).
+    report_unknown_requested();
     const auto t1 = GuestNvnProf::clk::now();
     t_gprof.present_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
     if (t_gprof.last_present != GuestNvnProf::clk::time_point{}) {

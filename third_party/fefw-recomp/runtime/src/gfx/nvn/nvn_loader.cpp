@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <set>
+#include <thread>
+#include "nxrt/os.h"
 #include <string>
 #include <unordered_map>
 
@@ -47,6 +50,7 @@ std::unordered_map<std::string, uint64_t> g_unknown_by_name;
 // NVN2-only procs the back end implements (names that are not in the NVN1 table): proc_address hands these out instead of the logging stub.
 std::mutex g_extra_mu;
 std::unordered_map<std::string, HleFn> g_extra_impl;
+std::set<std::string> g_unknown_requested;          // entry points asked for by name that the runtime does not implement
 std::atomic<int> g_unknown_policy{-1};   // -1: not read from the config yet
 std::atomic<bool> g_installed{false};
 std::mutex g_install_mu;
@@ -184,7 +188,15 @@ uint64_t proc_address(const char* name) {
         if (fn) return hle_register(name, fn);
     }
     if (std::strncmp(name, "nvn", 3) == 0 && unknown_policy() == UnknownPolicy::Stub) {
-        NXLOG_W(kTag, "UNKNOWN NVN PROC requested by name: %s (not in the table): handing out a logging stub", name);
+        // A game asks the driver for every entry point it knows and uses the ones it gets: XC3 asks for 115 that this
+        // runtime has no use for (ray tracing, mesh shaders, dirty-tile maps...), three times each, in the two seconds
+        // after start-up, and never calls them. One line per request buried everything else in the log, so the requests
+        // are counted and reported once the game is done asking. A call to one of these is still a real problem, and
+        // the stub says so when it happens.
+        {
+            std::lock_guard<std::mutex> lk(g_extra_mu);
+            g_unknown_requested.insert(name);
+        }
         return hle_register(name, stub_handler);
     }
     NXLOG_W(kTag, "NVN proc %s requested: not in the table, answering null", name);
@@ -221,6 +233,21 @@ size_t implemented_count() {
 // ---- reporting --------------------------------------------------------------------------------------------------------
 uint64_t entry_calls(size_t index) { return index < kEntryCount ? g_calls[index].load() : 0; }
 uint64_t stub_calls_total() { return g_stub_calls.load(); }
+size_t unknown_requested_count() {
+    std::lock_guard<std::mutex> lk(g_extra_mu);
+    return g_unknown_requested.size();
+}
+
+// The one line about entry points the game asked for that are not implemented. Written the first time it is called
+// after the game has presented a frame, which is after its start-up probe. The request path only counts: XC3 asks
+// for 115 such names three times each within two seconds of start-up and never calls one, and a line per request
+// buried everything else in the log.
+void report_unknown_requested() {
+    static std::atomic<bool> reported{false};
+    if (reported.exchange(true, std::memory_order_relaxed)) return;
+    const size_t n = unknown_requested_count();
+    if (n) NXLOG_I(kTag, "%zu NVN entry points the game asked for are not implemented (optional features it then does not use); a call to any of them is reported as a called stub", n);
+}
 
 size_t stubs_called_distinct() {
     size_t n = 0;

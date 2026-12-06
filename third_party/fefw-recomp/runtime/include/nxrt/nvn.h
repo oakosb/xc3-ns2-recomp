@@ -77,6 +77,8 @@ struct CallStat {
 };
 uint64_t entry_calls(size_t index);                // calls of the entry so far (stub or implemented)
 uint64_t stub_calls_total();                       // calls that reached a logging stub
+size_t unknown_requested_count();                 // entry points the game asked for by name that are not implemented
+void report_unknown_requested();                   // logs that count once (after the game's start-up probe)
 size_t stubs_called_distinct();                    // distinct entry points that were called while still stubs
 std::vector<CallStat> called_entries();            // every entry with at least one call, most called first
 // How many calls of each stub are logged at Info before it goes quiet ([nvn] log_first_calls, default 3); all calls are
