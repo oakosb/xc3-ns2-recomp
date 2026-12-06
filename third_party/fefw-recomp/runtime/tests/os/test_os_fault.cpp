@@ -409,8 +409,12 @@ NXTEST(locale_and_time_zone) {
     const time_t now = time(nullptr);
     CHECK(localtime_r(&now, &ltm) != nullptr);
     const int64_t host_min = ltm.tm_gmtoff / 60;
-    CHECK_EQ(diff_min, host_min);
-    CHECK_EQ(diff_min, -static_cast<int64_t>(rule.bias_minutes) - (ltm.tm_isdst > 0 ? rule.daylight_bias_minutes : 0));
+    // Both values are truncated to whole minutes from two reads taken at slightly different instants, so they can
+    // differ by one minute at a boundary. The offsets are whole minutes (some zones use half hours), so anything
+    // larger is a wrong answer.
+    const int64_t rule_min = -static_cast<int64_t>(rule.bias_minutes) - (ltm.tm_isdst > 0 ? rule.daylight_bias_minutes : 0);
+    CHECK((diff_min - host_min) * (diff_min - host_min) <= 1);
+    CHECK((diff_min - rule_min) * (diff_min - rule_min) <= 1);
     int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, ms = 0;
     local_time(&year, &month, &day, &hour, &minute, &second, &ms);
     CHECK(year >= 2026);
