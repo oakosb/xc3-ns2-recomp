@@ -1099,9 +1099,11 @@ int update_hook(::Ctx*, uint64_t, void*) {
     if (overlay_visible && !st.overlay_was_visible) st.engine->release_all(now);
     st.overlay_was_visible = overlay_visible;
 
+    const bool want_stick_cam = gp && gp->mouse_right_stick && st.settings.mouse.camera_capture;
     if (st.window) {
         platform::set_text_input(st.overlay && st.overlay->keyboard_open());   // typed text for the on-screen keyboard only
-        const bool want = st.capture_mouse && platform::focused() && !platform::minimized() && !overlay_visible && playing &&
+        const bool want = st.capture_mouse && platform::focused() && !platform::minimized() && !overlay_visible &&
+                          (playing || want_stick_cam) &&
                           st.capture_state.load() == 0 && !hid::jc2_mouse_wants_pointer() &&
                           !g_external_mouse.load(std::memory_order_relaxed);
         if (want != platform::relative_mouse()) {
@@ -1125,6 +1127,29 @@ int update_hook(::Ctx*, uint64_t, void*) {
             const float dx = std::max(-1.f, std::min(1.f, (pp.x() - px) * k)), dy = std::max(-1.f, std::min(1.f, (pp.y() - py) * k));
             if (pp.held()) { lx = dx; ly = -dy; }
             else { rx = dx; ry = -dy; }
+        }
+        // Right-stick mouse camera for third-person games without direct camera-angle hooks (GamePlay::mouse_right_stick):
+        // maps raw mouse counts to right-stick deflection normalised to 60 Hz using [mouse] stick_scale / invert_x / invert_y.
+        if (want_stick_cam && st.window && platform::relative_mouse() && !overlay_visible) {
+            static double frame_s = 1.0 / 60.0;
+            static double carry_x = 0.0, carry_y = 0.0;
+            if (have && now > last_ns) {
+                const double measured = static_cast<double>(now - last_ns) * 1e-9;
+                if (measured > 0.002 && measured < 0.2) frame_s = frame_s * 0.8 + measured * 0.2;
+            }
+            const input::MouseDelta md = input::mouse_delta_take();
+            const double full = std::max(1.0, st.settings.mouse.stick_scale);
+            const double frame_scale = std::clamp(frame_s * 60.0, 0.25, 3.0);
+            const double mdx = st.settings.mouse.invert_x ? -md.dx : md.dx;
+            const double mdy = st.settings.mouse.invert_y ? -md.dy : md.dy;
+            const double want_x = mdx * frame_scale / full + carry_x;
+            const double want_y = -mdy * frame_scale / full + carry_y;
+            const double out_x = std::clamp(want_x, -1.0, 1.0);
+            const double out_y = std::clamp(want_y, -1.0, 1.0);
+            carry_x = std::clamp(want_x - out_x, -2.0, 2.0);
+            carry_y = std::clamp(want_y - out_y, -2.0, 2.0);
+            rx = static_cast<float>(out_x);
+            ry = static_cast<float>(out_y);
         }
         px = pp.x();
         py = pp.y();
@@ -1171,7 +1196,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
             st.jc2_wheel_x = st.jc2_wheel_y = 0;
         }
     }
-    if (!playing) input::mouse_delta_take();         // aim only counts what arrives while the game is playing (not under one of its menus)
+    if (!playing && !want_stick_cam) input::mouse_delta_take();         // aim only counts what arrives while the game is playing (not under one of its menus)
 
     if (st.log_status && now - st.last_status_ns > 1000 * kMs) {
         st.last_status_ns = now;

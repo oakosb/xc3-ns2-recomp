@@ -1,0 +1,13 @@
+# xc3 hook sites for main. Shipped with the repository.
+#
+# main+0x148d400 is XC3's main-thread per-frame loop body (called in `while (f_710148d400())` inside f_7101481500
+# <- f_7100013260 <- nnMain). Runs once per frame on the main thread: handles suspend polling, clamps frame dt to
+# 1/30 s, updates framework/input/render sync, and runs post-frame listeners. Used by play mode (GamePlay::frame_update)
+# and the test tooling's hook frame source (GameProbes::install_hooks).
+
+entryhook 710148d400
+
+# Notes
+#  - Every line is an address the lifter turns into a hook; no game bytes are here.
+#  - ASCII only: the lifter reads this file with the locale encoding, and a non-ASCII byte breaks the lift.
+#  - Add your own with "entryhook <address>" (called on entry) or "midhook <address>" (called mid-function).

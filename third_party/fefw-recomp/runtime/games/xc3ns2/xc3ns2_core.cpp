@@ -12,7 +12,11 @@
 // Horizon default XC2 uses and is what the boot log will show if the game asks.
 #include "xc3ns2_game.h"
 
+#include "nxrt/config.h"
+#include "nxrt/hooks.h"
+#include "nxrt/log.h"
 #include "nxrt/services.h"
+#include "nxrt/tt.h"
 
 namespace nxrt::games::xc3ns2 {
 
@@ -46,12 +50,37 @@ void title_defaults(services::TitleProfile& p) {
     p.user_uid_lo = 0x5843334e53325263ull;  // "XC3NS2Rc"
 }
 
+uint32_t g_tt_frame_hook = 0;
+
+void install_tt_hooks() {
+    if (g_tt_frame_hook) {
+        hook_remove(g_tt_frame_hook);
+        g_tt_frame_hook = 0;
+    }
+    const uint64_t base = static_cast<uint64_t>(config_get_int("test", "game_base", static_cast<int64_t>(data_info().main_base)));
+    g_tt_frame_hook = hook_add_entry(base + kFrameUpdate, [](::Ctx* c, uint64_t, void*) -> int {
+        tt::frame_boundary(c);
+        return 0;
+    });
+    NXLOG_I("tt", "xc3ns2 frame hook armed at 0x%llx (hook %u)", static_cast<unsigned long long>(base + kFrameUpdate), g_tt_frame_hook);
+}
+
+const tt::GameProbes& probes() {
+    static const tt::GameProbes p = [] {
+        tt::GameProbes g;
+        g.install_hooks = &install_tt_hooks;
+        return g;
+    }();
+    return p;
+}
+
 }  // namespace
 
 const game::Info& core_info() {
     static const game::Info info = [] {
         game::Info g = data_info();
         g.title_defaults = &title_defaults;
+        g.probes = &probes();
         // The game's movie module takes decoded frames from the host codec. The opening uses VP9 on libvpx.
         g.movie_video_decoder = true;
         g.movie_timestamp_return_offset = 0xf9d01c;

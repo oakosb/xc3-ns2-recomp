@@ -131,8 +131,8 @@ int main(int argc, char **argv) {
     if (exefs.empty()) die("--exefs is required: point it at the ExeFS you dumped from your own copy");
     while (!exefs.empty() && (exefs.back() == '\\' || exefs.back() == '/')) exefs.pop_back();
 
-    // The game boundary: identity and title facts. Before nxrt::init, which reads them.
-    nxrt_register_game_xc3ns2_core();
+    // The game boundary: identity, title facts, play-mode frame hook and XC3 defaults. Before nxrt::init, which reads them.
+    nxrt_register_game_xc3ns2();
 
     nxrt::InitOptions opt;
     opt.log_path = logp.empty() ? nullptr : logp.c_str();
