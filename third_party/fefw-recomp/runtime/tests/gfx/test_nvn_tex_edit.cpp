@@ -12,6 +12,7 @@
 #include <nxrt/config.h>
 #include <nxrt/tex_edit.h>
 
+#include "astc2bc7.h"
 #include "nvn_core.h"
 #include "nvn_format.h"
 #include "nvn_texdata.h"
@@ -20,6 +21,17 @@
 #include "test_framework.h"
 #include "os_test_util.h"
 NXTEST_GROUP(gfx_nvn_tex_edit)
+
+namespace {
+
+// Whether this build has the ASTC -> BC7 transcoder (NXRT_ASTC2BC7): the two cases below prepare an ASTC texture, which
+// needs the decode; without the transcoder they are skipped (the build lacks the facility, not the code under test).
+bool astc_transcoder_available() {
+    const char* encoder = nullptr;
+    return a2b_bc7_encoder(&encoder) != A2B_ENCODER_NONE;
+}
+
+}  // namespace
 
 using namespace nxrt;
 using namespace nxrt::nvn;
@@ -109,6 +121,10 @@ size_t files_in(const fs::path& d) {
 }  // namespace
 
 NXTEST(edit_reaches_rgba8_output_and_is_reused) {
+    if (!astc_transcoder_available()) {
+        nxtest::skip("no ASTC transcoder in this build (NXRT_ASTC2BC7=OFF): the case prepares an ASTC texture");
+        return;
+    }
     set_env("NXRT_NVN_BC7_CACHE", "");
     config_set("nvn", "bc7_cache", "");
     Built bt;
@@ -168,6 +184,10 @@ NXTEST(edit_reaches_rgba8_output_and_is_reused) {
 
 // BC7 output: the edit changes the blocks, the sizes stay, and the shared disk cache gets nothing from the edit.
 NXTEST(edited_bc7_stays_out_of_the_disk_cache) {
+    if (!astc_transcoder_available()) {
+        nxtest::skip("no ASTC transcoder in this build (NXRT_ASTC2BC7=OFF): the case prepares an ASTC texture");
+        return;
+    }
     const fs::path dir = fs::temp_directory_path() / ("nxrt_texedit_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code ec;
     fs::create_directories(dir, ec);

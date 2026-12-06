@@ -497,8 +497,10 @@ NXTEST(am_desired_language) {
     REQUIRE(proxy.valid());
     nxsvc::Session app = proxy.sub(proxy.call(20));
     REQUIRE(app.valid());
-    // The default language is AmericanEnglish: "en-US" as the little-endian u64 of its eight bytes (65 6E 2D 55 53 ...).
-    CHECK_EQ(app.call(21).get<uint64_t>(0), 0x53552d6e65ull);
+    // The default language is the profile's: its LanguageCode as the little-endian u64 of its eight bytes ("en-US" is
+    // 65 6E 2D 55 53 ...). Which one it is depends on the host's UI language and the title's list (nxtest::profile_language).
+    const uint64_t want_code = nxrt::services::language_code_u64(static_cast<nxrt::services::Language>(nxtest::profile_language(nxrt::services::profile().supported_languages)));
+    CHECK_EQ(app.call(21).get<uint64_t>(0), want_code);
 
     // Japanese ("ja") when the game supports it.
     config_set("system", "language", "Japanese");

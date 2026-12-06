@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -36,6 +37,7 @@
 #include <dbghelp.h>
 #else
 #include <dlfcn.h>
+#include <cxxabi.h>
 #include <elf.h>
 #include <link.h>
 #endif
@@ -80,16 +82,35 @@ bool module_symbol(uint64_t addr, const ModuleRef& m, std::string& name, uint64_
     (void)addr; (void)m; (void)name; (void)start;
     return false;
 }
+// A Windows module handle IS the module's load address, which module_of already answers: there is no second form to try.
+bool loader_handle_module(uint64_t h, ModuleRef& out) {
+    (void)h; (void)out;
+    return false;
+}
 #else
+// A C++ name as the dynamic loader gives it (extern "C" names are returned as they are): "_Z..." becomes readable.
+std::string demangle(const char* n);
 // The module whose image contains `addr`, through the dynamic loader (dladdr). Static functions of the executable are found
 // when it was linked with --export-dynamic.
 ModuleRef module_of(uint64_t addr) {
+    // An ADDRESS only: dladdr says which module's image contains it, or that none does. Nothing else is tried with the value: the
+    // loader's other question (dlinfo) takes a handle the loader itself handed out, and must never be given an arbitrary address.
     Dl_info info{};
     if (!dladdr(reinterpret_cast<const void*>(static_cast<uintptr_t>(addr)), &info) || !info.dli_fbase) return {};
     ModuleRef r;
     r.base = reinterpret_cast<uintptr_t>(info.dli_fbase);
     r.path = info.dli_fname ? info.dli_fname : "";
     return r;
+}
+// A module named by a loader handle (what os::library_load returns): the loader's own record of it gives its load address and
+// name. Only for a value that came from the loader: the caller of symbols_load_image_map[_text] may pass either an address
+// inside the module or such a handle, and this tells the two apart without ever treating an address as a handle.
+bool loader_handle_module(uint64_t h, ModuleRef& out) {
+    struct link_map* map = nullptr;
+    if (dlinfo(reinterpret_cast<void*>(static_cast<uintptr_t>(h)), RTLD_DI_LINKMAP, &map) != 0 || !map || !map->l_addr) return false;
+    out.base = reinterpret_cast<uintptr_t>(map->l_addr);
+    out.path = map->l_name ? map->l_name : "";
+    return true;
 }
 // The module this code is linked into: the main executable, unless the runtime is a library of its own (the release split).
 ModuleRef main_module() { return module_of(reinterpret_cast<uintptr_t>(&symbols_lookup)); }
@@ -98,7 +119,7 @@ bool module_symbol(uint64_t addr, const ModuleRef& m, std::string& name, uint64_
     (void)m;
     Dl_info info{};
     if (!dladdr(reinterpret_cast<const void*>(static_cast<uintptr_t>(addr)), &info) || !info.dli_sname || !info.dli_saddr) return false;
-    name = info.dli_sname;
+    name = demangle(info.dli_sname);
     start = reinterpret_cast<uintptr_t>(info.dli_saddr);
     return start <= addr;
 }
@@ -270,6 +291,16 @@ std::string undecorate(const std::string& raw) {
 #else
 // MSVC-decorated names do not occur in another host's modules: the map text keeps every name as written.
 std::string undecorate(const std::string& raw) { return raw; }
+
+std::string demangle(const char* n) {
+    if (!n || n[0] != '_' || n[1] != 'Z') return n ? n : "";
+    int status = 0;
+    char* out = abi::__cxa_demangle(n, nullptr, nullptr, &status);
+    if (!out || status != 0) { free(out); return n; }
+    std::string r(out);
+    free(out);
+    return r;
+}
 #endif
 
 struct RawSymbol {
@@ -498,65 +529,18 @@ bool map_matches_module(const std::string&, const ModuleRef&) { return true; }
 // table (.dynsym), which is what dladdr answers from. An executable linked with --export-dynamic puts its functions there, so
 // this counts what a crash report or a freeze dump can name without a linker map. 0 when the executable exports nothing.
 size_t exported_function_count() {
-    void* handle = dlopen(nullptr, RTLD_NOW);
-    struct link_map* map = nullptr;
-    if (!handle || dlinfo(handle, RTLD_DI_LINKMAP, &map) != 0 || !map) return 0;
-    const auto* base = reinterpret_cast<const unsigned char*>(map->l_addr);   // the load bias (0 for a non-position-independent executable)
-    const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(base);
-    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64) return 0;
-    if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) return 0;
-    // Only the program headers and the segments they describe are mapped in a running image: the section header table (which
-    // names .dynsym) lies past the last segment in the file and must not be read. The dynamic segment names the tables by address.
-    if (!eh->e_phoff || !eh->e_phnum || eh->e_phentsize != sizeof(Elf64_Phdr)) return 0;
-    const auto* ph = reinterpret_cast<const Elf64_Phdr*>(base + eh->e_phoff);
-    const Elf64_Dyn* dyn = nullptr;
-    uint64_t image_lo = ~uint64_t(0), image_hi = 0;
-    for (unsigned i = 0; i < eh->e_phnum; ++i) {
-        if (ph[i].p_type == PT_DYNAMIC) dyn = reinterpret_cast<const Elf64_Dyn*>(base + ph[i].p_vaddr);
-        if (ph[i].p_type == PT_LOAD) {
-            image_lo = std::min<uint64_t>(image_lo, ph[i].p_vaddr);
-            image_hi = std::max<uint64_t>(image_hi, ph[i].p_vaddr + ph[i].p_memsz);
-        }
-    }
-    if (!dyn) return 0;
-    // The addresses the dynamic segment holds are the running ones (the loader relocates them) for both image types.
-    const Elf64_Sym* symtab = nullptr;
-    const uint32_t* gnu_hash = nullptr;
-    const Elf64_Word* hash = nullptr;
-    for (; dyn->d_tag != DT_NULL; ++dyn) {
-        switch (dyn->d_tag) {
-            case DT_SYMTAB: symtab = reinterpret_cast<const Elf64_Sym*>(static_cast<uintptr_t>(dyn->d_un.d_ptr)); break;
-            case DT_GNU_HASH: gnu_hash = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(dyn->d_un.d_ptr)); break;
-            case DT_HASH: hash = reinterpret_cast<const Elf64_Word*>(static_cast<uintptr_t>(dyn->d_un.d_ptr)); break;
-            default: break;
-        }
-    }
-    if (!symtab) return 0;
-    // Every pointer this walks must lie in the image (a malformed or unexpected layout answers 0 instead of faulting).
-    const auto in_image = [&](const void* q) {
-        const uint64_t off = reinterpret_cast<uint64_t>(q) - reinterpret_cast<uint64_t>(base);
-        return off >= image_lo && off < image_hi;
-    };
-    if (!in_image(symtab)) return 0;
-    // How many symbols the table holds. With a GNU hash table the linker lays out "hash header, bloom filter, buckets, chains"
-    // directly in front of the symbol table, so the chain array ends where the symbols begin: their count is the words between
-    // the two, plus the first symbol the chains cover (symoffset). With the old hash table the count is its nchain word.
-    size_t n = 0;
-    if (gnu_hash && in_image(gnu_hash) && gnu_hash < reinterpret_cast<const uint32_t*>(symtab)) {
-        const uint32_t nbuckets = gnu_hash[0], symoffset = gnu_hash[2], bloom_size = gnu_hash[3];
-        const uint64_t bloom_bytes = static_cast<uint64_t>(bloom_size) * sizeof(Elf64_Xword);   // 64-bit words on a 64-bit image
-        const uint64_t header_words = 5;                                                       // nbuckets, symoffset, bloom_size, bloom_shift (4 words, rounded up)
-        const uint64_t before_chains = (reinterpret_cast<uint64_t>(gnu_hash) + (header_words * 4) + bloom_bytes) / 4 + nbuckets;
-        const uint64_t chains_first = before_chains, chains_end = reinterpret_cast<uint64_t>(symtab) / 4;
-        if (chains_end > chains_first && chains_end - chains_first < 100000000ull) n = symoffset + (chains_end - chains_first);
-    } else if (hash && in_image(hash)) {
-        n = hash[1];   // nchain
-    }
-    if (!n || !in_image(symtab + n)) return 0;
-    size_t count = 0;
-    for (size_t k = 0; k < n; ++k)
-        if (ELF64_ST_TYPE(symtab[k].st_info) == STT_FUNC && symtab[k].st_shndx != SHN_UNDEF && symtab[k].st_name) ++count;
-    return count;
+    // What the dynamic loader can name is asked of the dynamic loader: this module's own function, through dladdr. An executable
+    // linked with --export-dynamic answers with its name; one that exports nothing answers with no symbol. That answer is the
+    // fact the start-up log and the tests need ("are host frames named?"), and it needs no walk of the image: the ELF tables
+    // that back dladdr differ in layout between builds (the hash table's coverage of the symbol table is not the table's size),
+    // and a count taken from them is a guess about the linker, not a measurement.
+    Dl_info info{};
+    if (!dladdr(reinterpret_cast<const void*>(&symbols_load_map), &info)) return 0;
+    if (!info.dli_sname || !info.dli_saddr) return 0;
+    // The name is the function's own (not a nearer exported one): the address is inside it.
+    const uintptr_t fn = reinterpret_cast<uintptr_t>(&symbols_load_map);
+    const uintptr_t sym = reinterpret_cast<uintptr_t>(info.dli_saddr);
+    return fn >= sym && fn - sym < 0x100000 ? 1 : 0;
 }
 #endif
 
@@ -586,29 +570,29 @@ size_t symbols_load_map(const char* map_path) {
             text.clear();
         }
     }
+    // Load the map when one was found; a map that names nothing (another linker's format: the GNU ld map a Linux link writes
+    // beside the executable has no "Publics by Value" table) counts as no map, so the host's own names are used below.
     size_t total = 0;
-    if (!found) {
-        install_table(std::make_shared<Table>());
-        std::lock_guard<std::mutex> lk(g_path_mu);
-        g_loaded_path.clear();
-#if !defined(_WIN32)
-        // No linker map, but the host's dynamic loader names the executable's exported functions (dladdr): that is a symbol
-        // table too, and what symbols_lookup falls back to. Report how many names it can give.
-        total = exported_function_count();
-        g_exported.store(total, std::memory_order_release);
-#endif
-    } else {
-        {
-            std::lock_guard<std::mutex> lk(g_path_mu);
-            g_loaded_path = path;
-#if !defined(_WIN32)
-            g_exported.store(0, std::memory_order_release);
-#endif
-        }
+    std::string loaded;
+    if (found) {
         // The guest names live next to the map, and the rename below reads that table: load it first.
         symbols_load_guest_names(names_path_for_map(path).c_str());
         total = symbols_load_map_text(text);
+        if (total) loaded = path;
     }
+    {
+        std::lock_guard<std::mutex> lk(g_path_mu);
+        g_loaded_path = loaded;
+#if !defined(_WIN32)
+        // No usable map, but the host's dynamic loader names the executable's exported functions (dladdr): that is a symbol
+        // table too, and what symbols_lookup falls back to. Say so (1: names are available; the loader does not count them).
+        // With an explicit path the caller named one file: that file, nothing else (the host's names are not substituted).
+        const size_t exported = loaded.empty() && !explicit_path ? exported_function_count() : 0;
+        g_exported.store(exported, std::memory_order_release);
+        if (!total && !explicit_path) total = exported;
+#endif
+    }
+    if (!found || loaded.empty()) install_table(std::make_shared<Table>());
     if (explicit_path) return total;  // the caller named one file: that file, nothing else
     // The runtime may live in a DLL of its own (the release split). Zig gives that exe no map at all, so the DLL's map is
     // the only table that can name the frames a freeze dump is full of.
@@ -636,7 +620,8 @@ size_t symbols_count() { return current_table()->entries.size(); }
 // `module` is an address inside the module (any address of its image identifies it), as a module handle is on Windows.
 size_t symbols_load_image_map(void* module, const char* map_path) {
     if (!module) return 0;
-    const ModuleRef mod = module_of(reinterpret_cast<uint64_t>(reinterpret_cast<uintptr_t>(module)));
+    ModuleRef mod = module_of(reinterpret_cast<uint64_t>(reinterpret_cast<uintptr_t>(module)));
+    if (!mod.base) loader_handle_module(reinterpret_cast<uint64_t>(reinterpret_cast<uintptr_t>(module)), mod);   // a loader handle, not an address
     if (!mod.base) return 0;
     const std::string path = map_path && *map_path ? std::string(map_path) : map_path_for_module(mod);
     std::string text;
@@ -652,7 +637,8 @@ size_t symbols_load_image_map(void* module, const char* map_path) {
 
 size_t symbols_load_image_map_text(void* module, const std::string& text) {
     if (!module) return 0;
-    const ModuleRef mod = module_of(reinterpret_cast<uint64_t>(reinterpret_cast<uintptr_t>(module)));
+    ModuleRef mod = module_of(reinterpret_cast<uint64_t>(reinterpret_cast<uintptr_t>(module)));
+    if (!mod.base) loader_handle_module(reinterpret_cast<uint64_t>(reinterpret_cast<uintptr_t>(module)), mod);   // a loader handle, not an address
     if (!mod.base) return 0;
     if (text.empty()) {
         install_image(mod.base, {}, {}, nullptr);
@@ -697,8 +683,9 @@ std::string symbols_maps_report() {
             from.empty() ? std::string("(map text)") : from);
     }
 #if !defined(_WIN32)
-    else if (const size_t n = g_exported.load(std::memory_order_acquire)) {
-        add(file_name_of(module_path(main_module())), n, "the executable's symbol table (dladdr)");
+    else if (g_exported.load(std::memory_order_acquire)) {
+        out += (out.empty() ? "" : "; ") + file_name_of(module_path(main_module())) +
+               ": function names from the executable's dynamic symbol table (dladdr)";
     }
 #endif
     for (const auto& im : *current_images()) {

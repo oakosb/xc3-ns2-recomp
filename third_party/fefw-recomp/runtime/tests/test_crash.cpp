@@ -34,9 +34,18 @@ std::string g_report;                     // filled by crash_test_capture
 
 bool has(const std::string& s, const char* needle) { return s.find(needle) != std::string::npos; }
 
+extern "C" void crash_test_fake_guest_fn(::Ctx* c);
+
+// The host code of this executable can be named: from its linker map (Windows) or from its symbol table through the
+// dynamic loader (Linux: the executable is linked with --export-dynamic). The fake guest function below is the probe.
+bool symbols_available() {
+    if (nxrt::symbols_load_map() > 0) return true;
+    const nxrt::SymbolInfo s = nxrt::symbols_lookup(reinterpret_cast<uint64_t>(&crash_test_fake_guest_fn));
+    return s.symbol.find("crash_test_fake_guest_fn") != std::string::npos;
+}
 void ensure_symbols() {
-    static const bool loaded = (nxrt::symbols_load_map() > 0);
-    CHECK_MSG(loaded, "nxrt_tests.map not loaded (symbols needed for the report)");
+    static const bool loaded = symbols_available();
+    CHECK_MSG(loaded, "the host symbols are not available (a linker map next to the exe, or the exe's exported symbols)");
 }
 
 // The register set and frame chain the fake guest runs with.

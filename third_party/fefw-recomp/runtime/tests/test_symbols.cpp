@@ -22,6 +22,7 @@ const char* other_module_name();   // the name symbols_lookup reports for it
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,6 +43,15 @@ NXRT_NOINLINE int symtest_f1(volatile int* p) { *p += 3; return *p; }
 NXRT_NOINLINE int symtest_f2(volatile int* p) { *p += 5; return *p; }
 NXRT_NOINLINE int symtest_f3(volatile int* p) { *p += 7; return *p; }
 NXRT_NOINLINE int symtest_f4(volatile int* p) { *p += 9; return *p; }
+
+// Whether the host undecorates MSVC names (dbghelp on Windows). Decorated names occur on Linux only in fabricated map text.
+constexpr bool msvc_names_are_undecorated() {
+#if defined(_WIN32)
+    return true;
+#else
+    return false;
+#endif
+}
 
 constexpr uint64_t kPreferred = 0x140000000ull;
 // A map file that exists on no host.
@@ -78,6 +88,17 @@ std::string exe_name() {
     std::string p = exe_path();
     size_t s = p.find_last_of("\\/");
     return s == std::string::npos ? p : p.substr(s + 1);
+}
+
+// Whether the file is a linker map in the format the symboliser reads (link.exe / lld-link: a "Preferred load address" line
+// and a "Publics by Value" table). The GNU linker's map (-Wl,-Map on Linux) is a different format with no symbol table of
+// that kind; the loader's own names are used there instead.
+bool is_msvc_map(const std::string& path) {
+    std::ifstream f(path);
+    std::string line;
+    for (int i = 0; i < 400 && std::getline(f, line); i++)
+        if (line.find("Preferred load address") != std::string::npos || line.find("Publics by Value") != std::string::npos) return true;
+    return false;
 }
 
 std::string map_path() {
@@ -172,7 +193,13 @@ NXTEST(fabricated_map_counts_and_exact_lookups) {
         uint64_t addr;
         const char* needle;
     };
-    const Want wants[] = {{f0, "symtest_f0"}, {f1, "nxtest::fail"}, {f2, "symtest_f2"}, {f3, "symtest_f3"}, {f4, "symtest_f4"}};
+    // nxtest::fail is named by its MSVC-decorated name in the map, which the Windows symboliser undecorates (dbghelp); a host
+    // without that undecorator keeps the name as the map wrote it.
+    const Want wants[] = {{f0, "symtest_f0"},
+                          {f1, msvc_names_are_undecorated() ? "nxtest::fail" : kFailMangled},
+                          {f2, "symtest_f2"},
+                          {f3, "symtest_f3"},
+                          {f4, "symtest_f4"}};
     for (const auto& w : wants) {
         auto at = nxrt::symbols_lookup(w.addr);
         CHECK(at.symbol.find(w.needle) != std::string::npos);
@@ -191,6 +218,10 @@ NXTEST(fabricated_map_counts_and_exact_lookups) {
 }
 
 NXTEST(undecorates_msvc_names) {
+    if (!msvc_names_are_undecorated()) {
+        nxtest::skip("MSVC name undecoration is Windows-only (dbghelp)");
+        return;
+    }
     nxrt::symbols_load_map_text(make_map({{kFailMangled, fn_addr(&symtest_f0)}}));
     auto s = nxrt::symbols_lookup(fn_addr(&symtest_f0));
     CHECK(s.symbol.find("nxtest::fail") != std::string::npos);
@@ -200,6 +231,10 @@ NXTEST(undecorates_msvc_names) {
 NXTEST(real_map_resolves_marker) {
     if (!nxtest::file_exists(map_path())) {
         nxtest::skip("no map");
+        return;
+    }
+    if (!is_msvc_map(map_path())) {
+        nxtest::skip("the linker map next to the exe is not in the MSVC format (no /MAP on this host: names come from the loader)");
         return;
     }
     const size_t n = nxrt::symbols_load_map();
@@ -253,7 +288,8 @@ NXTEST(missing_map_file_gives_zero_and_module_offset_only) {
     CHECK_EQ(nxrt::symbols_count(), 0u);
     const uint64_t a = fn_addr(&nxrt_symtest_marker);
     auto s = nxrt::symbols_lookup(a);
-    CHECK(s.symbol.empty());
+    // Nothing comes from a map. Windows names nothing without one; Linux's loader (dladdr) still names the exported function itself.
+    CHECK(s.symbol.empty() || s.symbol == "nxrt_symtest_marker");
     CHECK(!s.from_map);
     CHECK(s.module == exe_name());
     CHECK_EQ(s.offset, a - exe_base());
@@ -391,7 +427,7 @@ NXTEST(image_map_leaves_the_exe_table_alone) {
 NXTEST(image_map_of_another_build_is_refused) {
     void* k = other_module();
     REQUIRE(k != nullptr);
-    if (!nxtest::file_exists(map_path())) {
+    if (!nxtest::file_exists(map_path()) || !is_msvc_map(map_path())) {
         nxtest::skip("no map");
         return;
     }

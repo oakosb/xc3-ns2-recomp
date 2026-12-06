@@ -10,6 +10,8 @@
 #include <cstring>
 #include <memory>
 #include <new>
+
+#include "os_test_util.h"
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -294,18 +296,25 @@ NXTEST(buffers_round_trip_through_a_and_b) {
     fresh();
     const uint32_t h = get_service(connect("sm:"), "test:svc");
     REQUIRE(h != 0);
-    std::vector<char> src = {'h', 'e', 'l', 'l', 'o', ',', ' ', 'n', 'x', 'r', 't'};
-    std::vector<char> dst(src.size(), 0);
-    CHECK_MSG(reinterpret_cast<uint64_t>(src.data()) < kAddr39 && reinterpret_cast<uint64_t>(dst.data()) < kAddr39,
+    // The buffers live below 2^39 (nxtest::LowMem): a descriptor's address field holds 39 bits, and a host allocator may
+    // place the heap above that (Linux).
+    static const char hello[] = {'h', 'e', 'l', 'l', 'o', ',', ' ', 'n', 'x', 'r', 't'};
+    nxtest::LowMem src_mem(sizeof hello), dst_mem(sizeof hello);
+    REQUIRE(src_mem.valid() && dst_mem.valid());
+    char* src = src_mem.ptr<char>();
+    char* dst = dst_mem.ptr<char>();
+    std::memcpy(src, hello, sizeof hello);
+    std::memset(dst, 0, sizeof hello);
+    CHECK_MSG(reinterpret_cast<uint64_t>(src) < kAddr39 && reinterpret_cast<uint64_t>(dst) < kAddr39,
               "host buffers above 39 bits cannot be described in a message");
     Message m = cmif(6);
-    m.send.push_back(BufDesc{reinterpret_cast<uint64_t>(src.data()), src.size(), 0});
-    m.recv.push_back(BufDesc{reinterpret_cast<uint64_t>(dst.data()), dst.size(), 0});
+    m.send.push_back(BufDesc{reinterpret_cast<uint64_t>(src), sizeof hello, 0});
+    m.recv.push_back(BufDesc{reinterpret_cast<uint64_t>(dst), sizeof hello, 0});
     Buf b;
     CHECK_EQ(send_msg(b, h, m), 0u);
     Reply r = reply_of(b);
     CHECK_EQ(result_of(r), 0u);
-    CHECK(std::string(dst.begin(), dst.end()) == "HELLO, NXRT");
+    CHECK(std::string(dst, sizeof hello) == "HELLO, NXRT");
 }
 
 NXTEST(returned_object_is_a_session_and_copy_handle_comes_back) {

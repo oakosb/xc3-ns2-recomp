@@ -16,6 +16,12 @@
 #include "nxrt/scene.h"
 #include "test_framework.h"
 
+// A screenshot is written on a worker thread (src/gfx/vk_renderer.cpp: the encode takes seconds); this waits until every
+// requested screenshot is on disk. The scene tests call it between a run and load_png_rgba (declared here as tt_core.cpp does).
+namespace nxrt::gfx {
+void wait_screenshot_writes();
+}
+
 namespace gfxtest {
 using namespace nxrt;
 using namespace nxrt::gfx;
@@ -44,6 +50,7 @@ inline void print_result(const char* what, const SceneRunResult& r) {
     if (!r.validation.first_error.empty()) std::printf("      first error: %s\n", r.validation.first_error.c_str());
 }
 
+
 inline bool capture_scene(SceneRunDesc d, std::vector<uint8_t>* px, uint32_t* w, uint32_t* h, SceneRunResult* out = nullptr) {
     const std::string tmp = "capture_tmp.png";
     d.screenshot_frame = 60;
@@ -55,6 +62,7 @@ inline bool capture_scene(SceneRunDesc d, std::vector<uint8_t>* px, uint32_t* w,
         std::printf("    run failed: %s\n", r.error.c_str());
         return false;
     }
+    wait_screenshot_writes();   // the file is complete only once the worker has written it
     return load_png_rgba(tmp, px, w, h);
 }
 

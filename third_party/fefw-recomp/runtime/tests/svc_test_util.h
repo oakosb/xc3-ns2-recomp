@@ -71,10 +71,12 @@ struct Args {
 // The buffers of a request, copied into memory below 2^39. A descriptor's address field holds 39 bits (the guest's address
 // width), so hipc::build refuses the address of a buffer on the test's stack or heap when the host places those above 2^39
 // (Linux: the stack, the heap and large allocations all are). Like a real client, whose buffers are always in the guest's low
-// memory, the request names the copies; what the service writes into them is copied back to the caller's buffers.
+// memory, the request names the copies; what the service writes into them is copied back to the caller's buffers. Every
+// copy starts as the caller's buffer is (an output buffer's fill pattern included: a service that writes four bytes of a
+// sixteen-byte buffer must leave the other twelve as they were), so each copy holds what the caller would have sent.
 class Staged {
 public:
-    // Builds the low copies of `args`'s buffers: input buffers are copied in now.
+    // Builds the low copies of `args`'s buffers, each holding the caller's bytes.
     explicit Staged(const Args& args) {
         size_t total = 0;
         auto need = [&](uint64_t addr, uint64_t n) { return addr != 0 && n != 0 && n <= (1ull << 28) && !(addr < kLimit && addr + n <= kLimit); };
@@ -90,19 +92,18 @@ public:
             return;
         }
         uint64_t free_ = mem_.addr();
-        auto stage = [&](uint64_t addr, uint64_t n, bool input, bool output) {
+        auto stage = [&](uint64_t addr, uint64_t n, bool output) {
             const uint64_t to = free_;
             free_ += static_cast<uint64_t>(n + 16);
-            if (input) std::memcpy(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(addr), static_cast<size_t>(n));
-            else std::memset(reinterpret_cast<void*>(to), 0, static_cast<size_t>(n));
+            std::memcpy(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(addr), static_cast<size_t>(n));
             copies_.push_back({reinterpret_cast<void*>(addr), to, static_cast<size_t>(n), output});
             return to;
         };
-        for (auto& d : a_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, true, false);
-        for (auto& d : x_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, true, false);
-        for (auto& d : b_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, false, true);
-        for (auto& d : c_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, false, true);
-        for (auto& d : w_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, true, true);
+        for (auto& d : a_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, false);
+        for (auto& d : x_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, false);
+        for (auto& d : b_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, true);
+        for (auto& d : c_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, true);
+        for (auto& d : w_) if (need(d.addr, d.size)) d.addr = stage(d.addr, d.size, true);
     }
     // Copies what the service wrote back into the caller's buffers.
     void finish() {

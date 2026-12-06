@@ -199,7 +199,9 @@ void Thread::detach() {
 
 // ---- thread handles ------------------------------------------------------------------------------------------------
 
-void* thread_handle_current() { return posix_detail::handle_of(posix_detail::current_thread_rec()); }
+// DuplicateHandle(GetCurrentThread()): works on every thread of the process, also one the platform layer did
+// not make (its record is created on demand here).
+void* thread_handle_current() { return posix_detail::handle_of(posix_detail::thread_rec()); }
 
 void* thread_handle_dup(void* handle) {
     if (!handle) return nullptr;
@@ -249,9 +251,15 @@ bool set_thread_priority_boost_handle(void* handle, bool disable) {
 uint64_t set_thread_affinity_handle(void* handle, uint64_t mask) {
     if (!handle) return 0;
     auto* h = static_cast<posix_detail::ThreadHandle*>(handle);
-    h->rec->affinity = mask;
-    if (!h->rec->started.load(std::memory_order_acquire)) return process_affinity_mask();
-    return posix_detail::set_affinity_of(h->rec, mask);
+    posix_detail::ThreadRec* r = h->rec;
+    if (!r->started.load(std::memory_order_acquire)) {
+        // The thread has not run yet: the mask is applied when it starts. Answer what was in effect so far
+        // (the process mask for a thread that was never placed), and remember the new one as its affinity.
+        const uint64_t prev = r->affinity ? r->affinity : process_affinity_mask();
+        r->affinity = mask;
+        return prev;
+    }
+    return posix_detail::set_affinity_of(r, mask);
 }
 
 bool set_thread_ideal_processor_handle(void* handle, int cpu) {
@@ -272,7 +280,11 @@ int get_thread_ideal_processor(void* handle) {
 
 uint64_t thread_affinity_of(void* handle) {
     if (!handle) return 0;
-    return posix_detail::affinity_of(static_cast<posix_detail::ThreadHandle*>(handle)->rec);
+    posix_detail::ThreadRec* r = static_cast<posix_detail::ThreadHandle*>(handle)->rec;
+    // A thread that was placed before it runs answers the mask it was given (it is applied at start); a
+    // running one answers what the kernel has for it now.
+    if (!r->started.load(std::memory_order_acquire)) return r->affinity ? r->affinity : posix_detail::affinity_of(r);
+    return posix_detail::affinity_of(r);
 }
 
 bool thread_cpu_times_handle_100ns(void* handle, int64_t* user, int64_t* kernel) {

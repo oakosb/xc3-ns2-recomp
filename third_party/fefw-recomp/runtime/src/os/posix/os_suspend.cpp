@@ -88,7 +88,7 @@ static void ucontext_from_context(const ThreadContext* in, ucontext_t* uc) {
 void suspend_handler(int sig, siginfo_t* info, void* uctx) {
     (void)sig;
     (void)info;
-    ThreadRec* r = current_thread_rec();
+    ThreadRec* r = t_thread_rec;   // the signal handler must not allocate: the record this thread already has
     if (!r || !r->started.load(std::memory_order_acquire)) {
         // A thread the runtime did not start as a guest thread: it cannot be suspended. Say so and go on.
         if (r) r->suspend_failed.store(true, std::memory_order_release);
@@ -216,7 +216,7 @@ bool thread_get_context(void* handle, ThreadContext* out) {
         return false;
     }
     posix_detail::ThreadRec* r = static_cast<posix_detail::ThreadHandle*>(handle)->rec;
-    if (r == posix_detail::current_thread_rec()) {
+    if (r == posix_detail::thread_rec()) {
         // The caller's own registers: a clean sample is not possible from inside; report what the last
         // suspension captured, else only the stack pointer.
         if (r->context.uc_mcontext.gregs[0] || r->context.uc_mcontext.gregs[REG_RIP]) {

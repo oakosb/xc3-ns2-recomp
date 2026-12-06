@@ -48,6 +48,10 @@ extern "C" int __llvm_profile_write_file(void);
 extern "C" int nxrt_no_profile_write(void) { return -1; }
 #if defined(_MSC_VER)
 #pragma comment(linker, "/alternatename:__llvm_profile_write_file=nxrt_no_profile_write")
+#elif defined(__GNUC__) || defined(__clang__)
+// The same alias for ELF/COFF linkers other than MSVC's: a weak definition that an instrumented module's profile
+// runtime (which defines the function strongly) overrides, and that satisfies the reference in every other build.
+extern "C" int __llvm_profile_write_file(void) __attribute__((weak, alias("nxrt_no_profile_write")));
 #endif
 
 namespace nxrt::games::fefw {

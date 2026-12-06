@@ -142,8 +142,14 @@ bool dir_exists(const std::string& path) {
 
 bool file_delete(const std::string& path) {
     std::error_code ec;
-    if (!fs::remove(fs::path(path), ec) && ec) return set_from_fs_error(ec);
-    return !ec;
+    const bool removed = fs::remove(fs::path(path), ec);
+    if (ec) return set_from_fs_error(ec);
+    if (!removed) {
+        // Nothing was there (or it was a folder that is not empty).
+        set_last_error(fs::is_directory(fs::path(path)) ? kErrorAccessDenied : kErrorFileNotFound);
+        return false;
+    }
+    return true;
 }
 
 bool dir_create(const std::string& path) {

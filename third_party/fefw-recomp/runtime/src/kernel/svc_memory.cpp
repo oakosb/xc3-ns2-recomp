@@ -179,6 +179,8 @@ std::mutex g_rel_mu;
 std::condition_variable g_rel_cv, g_rel_done_cv;
 std::vector<uint64_t> g_rel_queue;   // granule bases to release
 bool g_rel_busy = false;             // the thread holds a batch taken off the queue
+bool g_rel_stop = false;             // set at process exit: the thread finishes its batch and leaves
+std::thread g_rel_thread;            // the release thread, joinable so that it can be stopped before the objects above die
 
 void release_thread() {
     std::vector<uint64_t> batch;
@@ -187,7 +189,8 @@ void release_thread() {
             std::unique_lock lk(g_rel_mu);
             g_rel_busy = false;
             g_rel_done_cv.notify_all();
-            g_rel_cv.wait(lk, [] { return !g_rel_queue.empty(); });
+            g_rel_cv.wait(lk, [] { return g_rel_stop || !g_rel_queue.empty(); });
+            if (g_rel_stop && g_rel_queue.empty()) return;   // nothing left that was queued before exit
             batch.swap(g_rel_queue);
             g_rel_busy = true;
         }
@@ -200,11 +203,32 @@ void release_thread() {
 
 void release_later(uint64_t g) {
     static std::once_flag once;
-    std::call_once(once, [] { std::thread(release_thread).detach(); });
+    std::call_once(once, [] {
+        std::lock_guard start(g_rel_mu);
+        g_rel_thread = std::thread(release_thread);
+    });
     std::lock_guard lk(g_rel_mu);
     g_rel_queue.push_back(g);
     g_rel_cv.notify_one();
 }
+
+// Stops the release thread at process exit, before the mutex and the condition variables it waits on are destroyed. Declared AFTER
+// them on purpose: static objects of one file are destroyed in the reverse order of their definition, so this one goes first. A
+// thread still blocked in a condition variable's wait while that variable is destroyed is undefined behaviour (measured: glibc's
+// pthread_cond_destroy then never returns, and the process never exits). The thread was detached before; a host whose condition
+// variables have no destructor (Windows) never needed this, and on such a host this changes nothing but the join.
+namespace {
+struct ReleaseThreadStopper {
+    ~ReleaseThreadStopper() {
+        {
+            std::lock_guard lk(g_rel_mu);
+            g_rel_stop = true;
+        }
+        g_rel_cv.notify_all();
+        if (g_rel_thread.joinable()) g_rel_thread.join();
+    }
+} g_rel_stopper;
+}  // namespace
 
 // Returns once every queued release is done. Cheap when nothing is queued.
 void release_wait() {

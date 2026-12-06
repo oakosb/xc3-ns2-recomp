@@ -225,12 +225,12 @@ uint64_t set_affinity_of(ThreadRec* r, uint64_t mask) {
         set_last_error(kErrorInvalidParameter);
         return 0;
     }
-    const uint64_t prev = affinity_of(r);
+    const uint64_t prev = r->affinity ? r->affinity : affinity_of(r);   // what was in effect before this call
     if (pthread_setaffinity_np(r->pthread, sizeof set, &set) != 0) {
         set_error_from_errno(errno);
         return 0;
     }
-    r->affinity = mask;
+    r->affinity = mask;                             // the thread's effective affinity from now on
     return prev;
 }
 

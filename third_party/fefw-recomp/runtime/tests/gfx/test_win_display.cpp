@@ -1,17 +1,17 @@
-#if defined(_WIN32)
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Windows display HDR query (win_display.h) on this machine: the call does not crash and reports something, the numbers are in range
 // when it is valid, and repeated calls leak no handles. Does not assert hdr_enabled either way, since the monitor's setting decides it.
 // The full result is printed so the run output shows what the query found.
+#include "test_framework.h"
+
+NXTEST_GROUP(win_display)
+
+#if defined(_WIN32)
 #include <windows.h>
 
 #include <cstdio>
 
-#include "test_framework.h"
-
 #include "extras/win_display.h"
-
-NXTEST_GROUP(win_display)
 
 namespace {
 
@@ -59,8 +59,6 @@ NXTEST(repeated_queries_leak_no_handles) {
 }
 
 #else
-// The Windows display HDR query (extras/win_display.cpp) is a Win32-only source; this group exists on Windows only.
-namespace {
-[[maybe_unused]] constexpr int kWinDisplayIsWindowsOnly = 0;
-}
+// The Windows display HDR query (extras/win_display.cpp) is a Win32-only source: this group has its cases on Windows only.
+NXTEST_CASES_ON_WINDOWS_ONLY
 #endif

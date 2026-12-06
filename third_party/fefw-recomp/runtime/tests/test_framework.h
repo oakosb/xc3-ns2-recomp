@@ -22,6 +22,9 @@ struct Child {
 };
 std::vector<Case>& cases();
 std::vector<Child>& children();
+// Groups whose cases exist on Windows only (the group line stays where CMake reads it): `nxrt_tests <group>` answers
+// "its cases are on Windows only" with exit code 0 for them, where an unknown group is exit code 2.
+std::vector<const char*>& windows_only_groups();
 void fail(const char* file, int line, const char* expr, const std::string& detail);
 void skip(const char* why);  // mark the running case as skipped (counts as pass, printed as SKIP)
 struct Registrar {
@@ -29,6 +32,9 @@ struct Registrar {
 };
 struct ChildRegistrar {
     ChildRegistrar(const char* n, int (*f)(int, char**)) { children().push_back({n, f}); }
+};
+struct WindowsOnlyGroupRegistrar {
+    WindowsOnlyGroupRegistrar(const char* g) { windows_only_groups().push_back(g); }
 };
 template <class T>
 std::string to_s(const T& v) {
@@ -49,6 +55,10 @@ std::string to_s(const T& v) {
 }  // namespace nxtest
 
 #define NXTEST_GROUP(name) static constexpr const char* kNxGroup = #name;
+// For a group whose cases exist on Windows only. The NXTEST_GROUP line stays as it is (CMake reads the group name from it on
+// every host); inside the file's `#else` branch (the host without the cases) this line tells the executable that the group has
+// nothing to run there, so `nxrt_tests <group>` answers with exit code 0 where an unknown group is exit code 2.
+#define NXTEST_CASES_ON_WINDOWS_ONLY     static ::nxtest::WindowsOnlyGroupRegistrar nxtest_winonly_##kNxGroup(kNxGroup);
 #define NXTEST(name)                                                                  \
     static void nxtest_##name();                                                      \
     static ::nxtest::Registrar nxtest_reg_##name(kNxGroup, #name, &nxtest_##name);    \

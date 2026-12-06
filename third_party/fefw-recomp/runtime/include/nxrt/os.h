@@ -273,6 +273,11 @@ bool section_create(Section* out, uint64_t size, bool write_watch = false);
 void section_close(Section* s);
 // Maps a view of the section at `addr` (0 = the host picks). The view must be committed before use unless
 // `commit` is set. `at` must be allocation-granularity aligned.
+// `protect` is a section access constant (kFileMapAllAccess, kFileMapRead) on a view that is mapped reserved
+// (commit = false) and committed later through section_commit, and a kPage* protection on a view that is mapped
+// committed (commit = true). The two constant families overlap numerically on Windows (kFileMapRead == kPageReadWrite,
+// kFileMapWrite == kPageReadonly), so a backend must not interpret one as the other: the access constants say what
+// section_commit will grant, the page protection says what the mapping gets now.
 uint64_t section_view(Section* s, uint64_t offset, uint64_t size, uint64_t at, uint32_t protect, bool commit);
 bool section_unmap(uint64_t addr);
 // Commit / decommit pages of a view that was mapped reserved (Windows: the section pages are shared by every view

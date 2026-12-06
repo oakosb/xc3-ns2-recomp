@@ -20,6 +20,10 @@ std::vector<Child>& children() {
     static std::vector<Child> v;
     return v;
 }
+std::vector<const char*>& windows_only_groups() {
+    static std::vector<const char*> v;
+    return v;
+}
 static thread_local int t_failures = 0;
 static thread_local bool t_skipped = false;
 void fail(const char* file, int line, const char* expr, const std::string& detail) {
@@ -77,6 +81,11 @@ int main(int argc, char** argv) {
         }
     }
     if (!ran) {
+        for (const char* g : windows_only_groups())
+            if (!std::strcmp(g, want)) {
+                std::printf("group '%s' has its cases on Windows only: nothing to run on this host\n", want);
+                return 0;
+            }
         std::printf("no test matches '%s'\n", want);
         return 2;
     }

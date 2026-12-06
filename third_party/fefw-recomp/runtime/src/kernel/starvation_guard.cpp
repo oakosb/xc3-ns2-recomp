@@ -59,6 +59,8 @@ struct Seen {
     uint64_t cpu_100ns = 0;         // kernel + user time of the thread at the previous poll
     bool have = false;              // the previous poll had the thread's scheduler state (its switch count is comparable)
     bool have_cpu = false;          // the previous poll had the thread's CPU time (it is comparable)
+    uint64_t streak_cpu = 0;        // the thread's CPU time when its current ready streak began (0 when no streak is running)
+    bool streak_has_cpu = false;    // that first reading existed
     int ready_polls = 0;
     int boost_polls = 0;
     bool boosted = false;
@@ -97,7 +99,7 @@ std::string placement(const KThread& t) {
     return buf;
 }
 
-void log_starvation(const KThread& t, const std::string& where, int ready_ms, const CpuSnap& a, const CpuSnap& b, uint64_t boost_no) {
+void log_starvation(const KThread& t, const std::string& where, int ready_ms, const char* rule, const CpuSnap& a, const CpuSnap& b, uint64_t boost_no) {
     std::unordered_map<uint32_t, std::string> names;
     for (const ThreadRecord& r : diag_threads()) names[r.host_tid] = r.name;
     std::vector<std::pair<uint64_t, uint32_t>> mine;
@@ -122,13 +124,13 @@ void log_starvation(const KThread& t, const std::string& where, int ready_ms, co
         std::snprintf(pct, sizeof pct, " (all threads of this process used %.0f ms)", static_cast<double>(mine_sum) / 10000.0);
         other += pct;
     }
-    NXLOG_W("sched", "starved: %s (console cores 0x%llx, band %s; %s) was ready for %d ms without running: boosted for %d ms (boost %llu). CPU ms in that window: "
+    NXLOG_W("sched", "starved: %s (console cores 0x%llx, band %s; %s) was ready for %d ms without running: boosted for %d ms (boost %llu; rule: %s). CPU ms in that window: "
             "busiest threads of this process: %s; busiest other processes: %s",
             t.name.c_str(), static_cast<unsigned long long>(t.core_mask), band_name(sched_host_priority(t.prio)), where.c_str(), ready_ms, kBoostMs,
-            static_cast<unsigned long long>(boost_no), busy.empty() ? "none" : busy.c_str(), other.empty() ? "none" : other.c_str());
+            static_cast<unsigned long long>(boost_no), rule && *rule ? rule : "ready and never run", busy.empty() ? "none" : busy.c_str(), other.empty() ? "none" : other.c_str());
 }
 
-void loop(Guard* g, int poll_ms, int need_polls) {
+void loop(Guard* g, int poll_ms, int need_polls, int starve_share_percent) {
     log_set_thread_name("starve-guard");
     os::set_thread_priority(os::kPriorityHighest);        // it must run when everything else is starved
     std::unordered_map<uint32_t, Seen> seen;       // by host thread id
@@ -174,27 +176,44 @@ void loop(Guard* g, int poll_ms, int need_polls) {
         for (const ThreadSnap& ts : snaps) {
             KThread& t = *ts.t;
             Seen& s = seen[t.host_tid];
-            bool ready;
-            if (ts.can_say) {
-                // Runnable now, and neither one context switch nor any processor time since the previous poll: ready and never
-                // run. The scheduler state alone cannot tell that apart everywhere: "runnable" also covers the thread that IS on a
-                // processor (Linux reports 'R' for both), and a thread spinning on a processor makes no context switch either, so
-                // the CPU time is what excludes it (measured: the guard boosted main every second while main was using the whole
-                // window's processor time). Where the host reports the ready state alone (Windows) the CPU time of such a thread
-                // does not advance either, so the extra condition changes nothing there.
-                const bool no_switches = !s.have || ts.switches == s.switches;
-                const bool no_cpu = !ts.have_cpu || !s.have_cpu || ts.cpu == s.cpu_100ns;
-                ready = ts.ready && no_switches && no_cpu;
-            } else {
-                // The host cannot say: a thread whose CPU time stands still while it is not parked in a kernel wait is taken for ready.
-                if (!ts.have_cpu) {                               // nothing to go on at all
-                    s = Seen{};
-                    continue;
-                }
-                ready = ts.cpu == s.cpu_100ns && !ts.parked;
+            // The streak: how many polls in a row the thread has been asking for the processor (runnable). It grows on every such
+            // poll, whatever the verdict below, and only a poll on which the thread is not runnable ends it.
+            const bool runnable = ts.can_say ? ts.ready : ts.have_cpu && ts.cpu == s.cpu_100ns && !ts.parked;
+            if (runnable && s.ready_polls == 0) {   // the streak begins: the CPU readings of the window start here
+                s.streak_cpu = ts.cpu;
+                s.streak_has_cpu = ts.have_cpu;
             }
-            if (ready) s.ready_polls++;
-            else s.ready_polls = ready ? 1 : 0;
+            if (runnable) s.ready_polls++;
+            else s.ready_polls = 0;
+            const int streak = s.ready_polls;        // polls in the streak so far, this one included
+
+            // The verdict for this poll, once the streak is a whole window long: is the thread starved?
+            bool ready = false;
+            const char* rule = "";
+            if (streak >= need_polls) {
+                if (ts.can_say) {
+                    const bool no_switches = !s.have || ts.switches == s.switches;
+                    const bool no_cpu = !ts.have_cpu || !s.have_cpu || ts.cpu == s.cpu_100ns;
+                    const bool never_ran = no_switches && no_cpu;
+                    // The share rule: runnable throughout the window and given less than starve_share percent of ONE processor in it.
+                    // A host whose scheduler always hands a low-priority thread a small share (Linux CFS: a nice +5 thread beside
+                    // nice 0 ones keeps a few percent) never shows flat CPU time, although the thread is starved for the game's
+                    // purposes. Measured over the streak from the CPU reading it began with.
+                    bool starved_share = false;
+                    if (ts.have_cpu && s.streak_has_cpu && starve_share_percent > 0) {
+                        const int64_t window_ns = static_cast<int64_t>(streak) * static_cast<int64_t>(poll_ms) * 1000000;
+                        const int64_t used_ns = static_cast<int64_t>(ts.cpu - s.streak_cpu) * 100;   // 100 ns units
+                        starved_share = used_ns * 100 < window_ns * starve_share_percent;
+                    }
+                    ready = never_ran || starved_share;
+                    rule = !ready ? "" : never_ran ? "ready and never run" : "under its share of a processor";
+                } else {
+                    // The host cannot report the scheduler state: a runnable thread whose CPU time stood still over the window is taken
+                    // for starved.
+                    ready = ts.have_cpu && s.streak_has_cpu && ts.cpu == s.streak_cpu;
+                    rule = ready ? "ready and never run" : "";
+                }
+            }
             s.switches = ts.switches;
             s.cpu_100ns = ts.cpu;
             s.have_cpu = ts.have_cpu;
@@ -207,7 +226,7 @@ void loop(Guard* g, int poll_ms, int need_polls) {
                     s.boosted = false;
                     s.ready_polls = 0;
                 }
-            } else if (s.ready_polls >= need_polls) {
+            } else if (ready) {                           // a whole window of being runnable, and starved in it (the verdict above)
                 const std::string where = placement(t);
                 const SchedInfo si = sched_info();
                 if (si.active && si.pool) {                     // strict: any idle processor of the pool; soft: already the pool
@@ -224,7 +243,7 @@ void loop(Guard* g, int poll_ms, int need_polls) {
                     last_line = now;
                     if (quiet) NXLOG_W("sched", "(%llu more starvation boosts since the last line)", static_cast<unsigned long long>(quiet));
                     quiet = 0;
-                    log_starvation(t, where, (s.ready_polls - 1) * poll_ms, hist.front(), hist.back(), n);
+                    log_starvation(t, where, (streak - 1) * poll_ms, rule, hist.front(), hist.back(), n);
                 } else {
                     ++quiet;
                 }
@@ -249,10 +268,16 @@ void starvation_guard_start() {
     const int ms = static_cast<int>(std::max<int64_t>(1, config_get_int("sched", "starvation_ms", 100)));
     const int poll = static_cast<int>(std::clamp<int64_t>(config_get_int("sched", "starvation_poll_ms", 50), 10, 1000));
     const int need = (ms + poll - 1) / poll + 1;
+    // [sched] starvation_cpu_share (default 25): a runnable thread given less than this percent of ONE processor over the same
+    // window counts as starved as well; 0 leaves only the "ready, never run" rule. Measured on Linux CFS: a lowest-band thread
+    // pinned beside six ordinary spinners gets about 14% of the processor (the scheduler always hands it a small share, so its
+    // CPU time is never flat), while a thread that merely spins with the processor to itself runs at 100%. The default sits
+    // between the two.
+    const int share = static_cast<int>(std::clamp<int64_t>(config_get_int("sched", "starvation_cpu_share", 25), 0, 90));
     g.stop = false;
-    g.th = std::thread(loop, &g, poll, need);
-    NXLOG_I("sched", "starvation guard on: a guest thread ready for %d ms without running (polled every %d ms) is boosted to top priority on the whole processor pool for %d ms (debug note 422)",
-            (need - 1) * poll, poll, kBoostMs);
+    g.th = std::thread(loop, &g, poll, need, share);
+    NXLOG_I("sched", "starvation guard on: a guest thread ready for %d ms without running (polled every %d ms), or given under %d%% of a processor for that long, is boosted to top priority on the whole processor pool for %d ms (debug note 422)",
+            (need - 1) * poll, poll, share, kBoostMs);
 }
 
 void starvation_guard_stop() {

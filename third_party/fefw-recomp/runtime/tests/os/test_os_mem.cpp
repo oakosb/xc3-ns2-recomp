@@ -156,7 +156,8 @@ NXTEST(section_reserved_view_then_commit) {
     CHECK_EQ(*reinterpret_cast<const volatile uint32_t*>(v + 0x1000), 77u);
     CHECK(section_decommit(v + 0x1000, 0x1000));
     CHECK(!read_memory(v + 0x1000, &got, 4));
-    CHECK(read_memory(v + 0x1800, &got, 4));         // the rest of the commit is still there
+    CHECK(!read_memory(v + 0x1800, &got, 4));        // inside the decommitted page
+    CHECK(read_memory(v + 0x800, &got, 4));          // the rest of the commit (below it) is still there
     CHECK(section_unmap(v));
     section_close(&section);
 }
@@ -185,6 +186,41 @@ NXTEST(section_commit_in_one_view_reaches_the_others) {
     CHECK(section_unmap(primary));
     CHECK(section_unmap(alias));
     section_close(&section);
+}
+
+NXTEST(section_committed_view_is_writable) {
+    // A view made with commit = true is usable at once, whichever constant the caller names it with. The page
+    // protections and the section accesses overlap numerically (kPageReadWrite == kFileMapRead, kPageReadonly ==
+    // kFileMapWrite), so this is the case that a translation by value alone gets wrong.
+    const uint32_t constants[3] = {kPageReadWrite, kFileMapAllAccess, 0};
+    for (uint32_t protect : constants) {
+        Section section{};
+        REQUIRE(section_create(&section, 0x10000, false));
+        const uint64_t v = section_view(&section, 0, 0x10000, 0, protect, true);
+        REQUIRE(v != 0);
+        uint32_t value = 0x11223344, got = 0;
+        CHECK(write_memory(v, &value, 4));
+        CHECK(read_memory(v, &got, 4));
+        CHECK_EQ(got, 0x11223344u);
+        CHECK(write_memory(v + 0x8000, &value, 4));             // the whole view, not only its first page
+        std::memset(reinterpret_cast<void*>(v), 0x5A, 0x10000);  // as the tests and the runtime fill new pools
+        CHECK_EQ(*reinterpret_cast<const volatile uint8_t*>(v + 0xffff), 0x5Au);
+        MemoryInfo info{};
+        CHECK(vm_query(v, &info));
+        CHECK_EQ(info.state, kMemCommit);
+        CHECK(section_unmap(v));
+        section_close(&section);
+    }
+    // A read-only page protection is honoured.
+    Section ro{};
+    REQUIRE(section_create(&ro, 0x10000, false));
+    const uint64_t r = section_view(&ro, 0, 0x10000, 0, kPageReadonly, true);
+    REQUIRE(r != 0);
+    uint32_t value = 1, got = 0;
+    CHECK(read_memory(r, &got, 4));
+    CHECK(!write_memory(r, &value, 4));
+    section_unmap(r);
+    section_close(&ro);
 }
 
 NXTEST(section_view_at_taken_address_fails) {

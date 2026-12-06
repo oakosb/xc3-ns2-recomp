@@ -255,8 +255,18 @@ struct ViewRec {
     uint64_t offset;        // the view's first offset in the section
     int section;            // the memfd descriptor
 };
+// The state of a section's pages, whatever view committed them: the protection of each committed range of
+// offsets. A view mapped later starts with the state its offsets already have.
+struct SectionRange {
+    uint64_t offset;
+    uint64_t size;
+    int prot;               // PROT_*
+};
 extern std::mutex g_views_mu;
 extern std::vector<ViewRec> g_views;
+extern std::map<int, std::vector<SectionRange>> g_section_state;   // by section (memfd descriptor)
+// Records the protection of the section offsets backing [addr, addr + size) (the view the address lies in).
+void section_state_set(uint64_t addr, uint64_t size, int prot);
 
 // ---- write watch (os_write_watch.cpp) -------------------------------------------------------------------------------
 // Forgets the armed / written marks of [addr, addr + size) (the range went away or is writable again).
@@ -266,13 +276,35 @@ void section_protect_siblings(uint64_t addr, uint64_t size, int prot);
 
 // ---- faults --------------------------------------------------------------------------------------------------------
 // The per-thread fault state. The dispatcher sets `in_fault` for the duration of the handler calls.
+// A registered fault handler: its list node is the token fault_handler_add returns.
+struct HandlerNode {
+    FaultHandler handler;
+    bool linked = true;
+    bool operator<(const HandlerNode& o) const { return this < &o; }
+};
+// The handlers in call order (an intrusive list: the token stays valid to look up until it is removed).
+struct HandlerList {
+    std::vector<HandlerNode*> order;
+    void push_front(HandlerNode* n) { order.insert(order.begin(), n); }
+    void push_back(HandlerNode* n) { order.push_back(n); }
+    void erase(HandlerNode* n) {
+        for (size_t i = 0; i < order.size(); ++i)
+            if (order[i] == n) {
+                order.erase(order.begin() + i);
+                return;
+            }
+    }
+};
+extern std::mutex g_fault_mu;
+extern HandlerList g_handlers;
+extern std::set<HandlerNode*> g_live_tokens;   // the tokens fault_handler_add handed out and not removed
+
 struct FaultState {
     std::atomic<bool> in_handler{false};
 };
 FaultState& fault_state();
 // Internal entry of the SIGSEGV & co. dispatcher for a fault at `addr` with `write` / `execute` flags: the
 // write-watch lookup. Returns true when the fault was a write to an armed page (the page is writable again).
-bool write_watch_fault(uint64_t addr, bool write, uint64_t pc);
 // Builds the FaultInfo of a synchronous signal from its ucontext.
 void fault_info_from_ucontext(int sig, siginfo_t* info, void* uctx, FaultInfo* out);
 void context_from_ucontext(const ucontext_t* uc, ThreadContext* out);

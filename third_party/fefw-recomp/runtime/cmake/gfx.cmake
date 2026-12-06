@@ -91,8 +91,12 @@ endforeach()
 
 if(NXRT_BUILD_TESTS)
     file(GLOB_RECURSE NXRT_GFX_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/*.cpp")
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/mpr")   # the prompt icon test reads Metroid's paks through games/mpr's pak reader
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/mpr")
+        # The prompt icon test reads Metroid's paks through games/mpr's pak reader, and the play-mode tests are written
+        # against games/mpr's default bindings and prompts (GameDefaults: "fire", "beam_1", ...). No game module in this
+        # tree provides those defaults, so those tests have nothing to measure here.
         list(FILTER NXRT_GFX_TEST_SOURCES EXCLUDE REGEX "test_prompts[.]cpp$")
+        list(FILTER NXRT_GFX_TEST_SOURCES EXCLUDE REGEX "test_play_(config|engine|pad|pad_live|ui)[.]cpp$")
     endif()
     # The tests of the registered test game's own code (games/<id>/tests) run in the same executable (docs/GAME_BOUNDARY.md).
     if(NXRT_TEST_GAME)

@@ -172,8 +172,15 @@ if(NXRT_BUILD_TESTS)
     list(REMOVE_DUPLICATES NXRT_GROUPS)
     foreach(g ${NXRT_GROUPS})
         add_test(NAME ${g} COMMAND nxrt_tests ${g} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
-        set_tests_properties(${g} PROPERTIES TIMEOUT 120)
+        set_tests_properties(${g} PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
     endforeach()
+    # RUN_SERIAL for every group of this executable: the core tests share the machine in ways a parallel ctest run breaks. Some
+    # measure scheduling (kernel_threads counts the scheduler's samples per processor in a fixed time: it fails with too few samples
+    # whenever other test processes run alongside, and passes every time it runs alone), some pin guest threads to fixed host
+    # processors or raise their priority class (kernel_sync, kernel_busy_mutex), and several start child processes of this
+    # executable. Measured: 5 of 83 groups do not pass with `ctest -j8`, 4 of 83 one after another, and the extra one is a timing
+    # test (the 4 fail both ways). The whole group set takes about a minute serially. The graphics tests (cmake/gfx.cmake) stay
+    # parallel except the two that already are marked.
     message(STATUS "nxrt test groups: ${NXRT_GROUPS}")
 
     # Lifted-code integration tests (tests/lift): need the recompiler, its Python environment and the AArch64 clang.

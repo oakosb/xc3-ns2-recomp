@@ -134,23 +134,26 @@ NXTEST(mouse_is_wanted_only_over_the_menu) {
     REQUIRE(rig.make(false));
     Overlay& o = *rig.overlay;
     o.set_visible(true);
-    for (int i = 0; i < 3; ++i) rig.frame();    // ImGui learns where its window is (16,16, 420 wide)
-    o.handle_event(motion(100, 60));
+    for (int i = 0; i < 3; ++i) rig.frame();    // ImGui learns where its window is
+    // The diagnostics window sits at the top right, 420 wide and folded up to its title bar (overlay.cpp: x from
+    // frame width - 436 to width - 16, y 16..48 at the UI scale of this rig): the pointer goes onto that bar.
+    constexpr float kFrameW = 800.f, kBarX = kFrameW - 100.f, kBarY = 30.f;
+    o.handle_event(motion(kBarX, kBarY));
     rig.frame();
     std::printf("    pointer over the menu: wants_mouse %d\n", o.wants_mouse());
     CHECK(o.wants_mouse());
     input::Event click;
     click.type = input::EventType::MouseButtonDown;
-    click.u.button = {1, 1, 100.f, 60.f};
+    click.u.button = {1, 1, kBarX, kBarY};
     CHECK(o.handle_event(click));               // a click on the menu is the menu's
     click.type = input::EventType::MouseButtonUp;
     CHECK(o.handle_event(click));
-    o.handle_event(motion(780, 430));           // bottom right corner: nothing there
+    o.handle_event(motion(kFrameW - 20.f, 430.f));   // bottom right corner: below the folded-up bar, nothing there
     for (int i = 0; i < 4; ++i) rig.frame();    // ImGui trickles queued mouse events in, one change per frame
     std::printf("    pointer outside the menu: wants_mouse %d\n", o.wants_mouse());
     CHECK(!o.wants_mouse());
     click.type = input::EventType::MouseButtonDown;
-    click.u.button = {1, 1, 780.f, 430.f};
+    click.u.button = {1, 1, kFrameW - 20.f, 430.f};
     CHECK(!o.handle_event(click));              // the game gets it
     click.type = input::EventType::MouseButtonUp;
     CHECK(!o.handle_event(click));

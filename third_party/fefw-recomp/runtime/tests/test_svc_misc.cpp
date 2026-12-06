@@ -167,10 +167,16 @@ NXTEST(misc_aoc_skips_non_hex_unicode_entries_without_throwing) {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir / "0100e95004039001" / "romfs", ec);
-    // Non-ASCII folder name and an unpaired surrogate UTF-16 folder name (issue #25).
+    // A non-ASCII folder name, and one that is not valid text: an unpaired UTF-16 surrogate on Windows (issue #25), a byte
+    // sequence that is not UTF-8 on a host whose names are byte strings. Neither may make the listing throw.
     std::filesystem::create_directories(dir / L"\u4e2d\u6587\u76ee\u5f55", ec);
+#if defined(_WIN32)
     const std::wstring bad_utf16 = std::wstring(L"dlc_") + static_cast<wchar_t>(0xD800) + L"_folder";
     std::filesystem::create_directories(dir / bad_utf16, ec);
+#else
+    const std::string bad_utf8 = std::string("dlc_") + "\xf0\x80\x80\x80" + "_folder";   // an overlong encoding: invalid UTF-8
+    std::filesystem::create_directories(dir / std::filesystem::path(bad_utf8), ec);
+#endif
     config_set("process", "program_id", "0x0100E95004038000");
     config_set("aoc", "dir", dir.string().c_str());
     config_set("aoc", "list", "1");

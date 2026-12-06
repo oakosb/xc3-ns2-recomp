@@ -39,6 +39,7 @@ NXTEST(environment_switches_force_headless_and_capture) {
     REQUIRE(r.ok);
     CHECK_EQ(r.renderer.presents, 0ull);        // ... but the environment made it offscreen: no swapchain, no present
     CHECK_EQ(r.renderer.screenshots, 1ull);
+    nxrt::gfx::wait_screenshot_writes();   // written on a worker
     std::vector<uint8_t> px;
     uint32_t w = 0, h = 0;
     CHECK(load_png_rgba("env_shot.png", &px, &w, &h));
@@ -141,6 +142,7 @@ NXTEST(same_scene_on_the_integrated_gpu) {
         return;
     }
     CHECK_EQ(r.validation.errors, 0ull);
+    nxrt::gfx::wait_screenshot_writes();   // written on a worker
     REQUIRE(load_png_rgba(tmp, &px, &w, &h));
     std::vector<uint8_t> ref;
     uint32_t rw = 0, rh = 0;

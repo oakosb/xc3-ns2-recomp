@@ -67,7 +67,8 @@ NXTEST(set_get_language_code) {
     REQUIRE(s.valid());
     nxsvc::Reply r = s.call(0);
     CHECK_EQ(r.result, 0u);
-    CHECK(out_is_code(r, "en-US"));   // the profile's default language, AmericanEnglish
+    CHECK(out_is_code(r, nxrt::services::language_code(static_cast<nxrt::services::Language>(
+        nxtest::profile_language(nxrt::services::profile().supported_languages)))));   // the profile's default language
 }
 
 // MakeLanguageCode(Language): index 0 is Japanese, 17 BrazilianPortuguese (10.1.0+); 18 is out of range.

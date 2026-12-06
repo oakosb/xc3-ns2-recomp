@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The XAudio2 host sink (src/services/audio_xaudio2.cpp). Device-dependent cases skip when open() fails (no audio device).
+// XAudio2 is a Windows API: the sink exists there only, and so does this group. Other hosts' sinks are covered by the
+// audio sink option and pacing tests (svc_audio_sink_opts, svc_audio_paced).
+#include "test_framework.h"
+
+#if defined(_WIN32)
 #include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
 
 #include "nxrt/audio_sink.h"
-#include "test_framework.h"
+#endif
 
 NXTEST_GROUP(svc_xaudio2)
+
+#if defined(_WIN32)
 
 using namespace nxrt;
 
@@ -122,3 +129,7 @@ NXTEST(xaudio2_rejects_bad_channel_count) {
     CHECK(!s->open(kRate, 4));
     CHECK_EQ(s->write(nullptr, 0), 0u);
 }
+
+#else
+NXTEST_CASES_ON_WINDOWS_ONLY
+#endif

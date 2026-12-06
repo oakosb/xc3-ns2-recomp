@@ -35,6 +35,25 @@
 #include "os_test_util.h"
 NXTEST_GROUP(gfx_nvn_texdata)
 
+namespace {
+
+// Whether this build has the ASTC -> BC7 transcoder (cmake: NXRT_ASTC2BC7). Without it every ASTC decode and transcode fails
+// with A2B_ERR_NO_ASTC_LIB, so the cases that need one are skipped rather than failed: the host's build, not the code under
+// test, lacks the facility.
+bool astc_transcoder_available() {
+    const char* encoder = nullptr;
+    return a2b_bc7_encoder(&encoder) != A2B_ENCODER_NONE;
+}
+#define SKIP_WITHOUT_ASTC()                                                                                            \
+    do {                                                                                                               \
+        if (!astc_transcoder_available()) {                                                                            \
+            nxtest::skip("no ASTC transcoder in this build (NXRT_ASTC2BC7=OFF): the ASTC cases need it");              \
+            return;                                                                                                    \
+        }                                                                                                              \
+    } while (0)
+
+}  // namespace
+
 using namespace nxrt;
 using namespace nxrt::nvn;
 using namespace nxrt::nvn::be;
@@ -386,6 +405,7 @@ NXTEST(pitch_linear_copies_tight_rows) {
 // ---- ASTC -------------------------------------------------------------------------------------------------------------------
 
 NXTEST(astc_transcode_bc7_keep_and_decode) {
+    SKIP_WITHOUT_ASTC();
     no_cache();
     const int formats[] = {NVN_FORMAT_RGBA_ASTC_5x4,      NVN_FORMAT_RGBA_ASTC_5x4_SRGB, NVN_FORMAT_RGBA_ASTC_5x5,
                            NVN_FORMAT_RGBA_ASTC_5x5_SRGB, NVN_FORMAT_RGBA_ASTC_8x5,      NVN_FORMAT_RGBA_ASTC_8x5_SRGB};
@@ -454,6 +474,7 @@ NXTEST(astc_transcode_bc7_keep_and_decode) {
 }
 
 NXTEST(astc_odd_size_two_layers) {
+    SKIP_WITHOUT_ASTC();
     no_cache();
     // 61x37 with 8x5 blocks (partial blocks at both edges), 2 layers, 2 levels
     const TextureBuilderInfo info = make_info(NVN_TEXTURE_TARGET_2D_ARRAY, 61, 37, 2, 2, NVN_FORMAT_RGBA_ASTC_8x5);
@@ -484,6 +505,7 @@ NXTEST(astc_odd_size_two_layers) {
 // ---- disk cache -------------------------------------------------------------------------------------------------------------
 
 NXTEST(bc7_disk_cache_hit_and_truncated_file) {
+    SKIP_WITHOUT_ASTC();
     const fs::path dir = fs::temp_directory_path() /
                          ("nxrt_texdata_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code ec;
@@ -660,6 +682,7 @@ void build_astc(Built& bt, const TextureBuilderInfo& info, uint32_t seed) {
 
 // ASTC 4x4 UNORM with a hand-made RGBA8 entry: the entry is used (format, from_cache, data); caps that want BC7 ignore it.
 NXTEST(cache_entry_rgba8_is_used) {
+    SKIP_WITHOUT_ASTC();
     std::error_code ec;
     const fs::path dir = new_cache_dir("rgba8");
     const TextureBuilderInfo info = make_info(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 3, NVN_FORMAT_RGBA_ASTC_4x4);
@@ -714,6 +737,7 @@ NXTEST(cache_entry_rgba8_is_used) {
 // ASTC 4x4 UNORM with a hand-made BC5 entry: used for default caps and for a BC5 image; not for an RGBA8 image (decoded instead).
 // An sRGB texture does not use a BC5 entry (BC5 is for non-sRGB data only): it stays BC7.
 NXTEST(cache_entry_bc5_is_used) {
+    SKIP_WITHOUT_ASTC();
     std::error_code ec;
     const fs::path dir = new_cache_dir("bc5");
     const TextureBuilderInfo info = make_info(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 3, NVN_FORMAT_RGBA_ASTC_4x4);
@@ -794,6 +818,7 @@ NXTEST(cache_entry_bc5_is_used) {
 
 // The RGBA8 entry of an sRGB texture is the _SRGB variant: an entry declared UNORM is not used, the _SRGB one is.
 NXTEST(cache_entry_srgb_rgba8) {
+    SKIP_WITHOUT_ASTC();
     std::error_code ec;
     const fs::path dir = new_cache_dir("srgb");
     Built bt;
@@ -910,6 +935,7 @@ NXTEST(failures_return_false_without_crashing) {
 }
 
 NXTEST(caps_select_output_format) {
+    SKIP_WITHOUT_ASTC();
     no_cache();
     const TextureBuilderInfo info = make_info(NVN_TEXTURE_TARGET_2D, 32, 32, 1, 1, NVN_FORMAT_RGBA_ASTC_5x5);
     Built bt;
@@ -973,6 +999,7 @@ NXTEST(astc_quality_setting_parses) {
 
 // The banded encoder (used by the background upgrade, so it can stop between bands) gives the same blocks as one whole-image encode.
 NXTEST(banded_bc7_encode_equals_whole_image_encode) {
+    SKIP_WITHOUT_ASTC();
     const uint32_t w = 22, h = 70;
     const std::vector<uint8_t> px = sample_rgba(w, h);
     const size_t bytes = static_cast<size_t>(div_up(w, 4)) * div_up(h, 4) * 16;

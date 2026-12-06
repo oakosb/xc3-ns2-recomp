@@ -122,11 +122,11 @@ NXTEST(device_get_integer_known_and_unknown_values) {
     CHECK(v == 256);
     get(&dev, NVN_DEVICE_INFO_MAX_TEXTURE_SIZE, &v);
     CHECK(v == 16384);
-    const bool nvn2 = nxrt::game::info().platform == nxrt::game::Platform::Switch2;   // NVN2 (Switch 2 SDK 20.5) is 231.30, NVN1 55.15
+    const bool nvn2 = nxrt::game::info().platform == nxrt::game::Platform::Switch2;   // NVN2 (Switch 2) is 231.<the game's driver>, NVN1 55.15
     get(&dev, NVN_DEVICE_INFO_API_MAJOR_VERSION, &v);
     CHECK(v == (nvn2 ? 231 : 55));
     get(&dev, NVN_DEVICE_INFO_API_MINOR_VERSION, &v);
-    CHECK(v == (nvn2 ? 30 : 15));
+    CHECK(v == (nvn2 ? static_cast<int>(nxrt::game::info().nvn_api_minor) : 15));   // the registered game's SDK driver (Pokopia 30, SDK 22.2 40)
     get(&dev, NVN_DEVICE_INFO_TEXTURE_BINDINGS_PER_STAGE, &v);
     CHECK(v == 32);
     get(&dev, NVN_DEVICE_INFO_MAX_TEXTURE_LAYERS, &v);

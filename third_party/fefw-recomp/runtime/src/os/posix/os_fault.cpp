@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <set>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -33,14 +34,16 @@ namespace posix_detail {
 
 thread_local ThreadContext t_fault_context;
 thread_local bool t_fault_context_valid = false;
+std::mutex g_fault_mu;
+HandlerList g_handlers;
+std::set<HandlerNode*> g_live_tokens;
+
 thread_local uint32_t t_raised_code = 0;          // raise_fault_contained: the code the handlers report
 thread_local bool t_in_crash_handler = false;    // the crash handler runs: a fault now ends the process at once
 
 thread_local FaultState t_fault_state;
 FaultState& fault_state() { return t_fault_state; }
 
-std::mutex g_fault_mu;
-static std::vector<FaultHandler> g_handlers;          // in call order
 static std::atomic<CrashHandler> g_crash{nullptr};
 
 void fault_handler(int sig, siginfo_t* info, void* uctx);
@@ -129,7 +132,7 @@ void fault_info_from_ucontext(int sig, siginfo_t* info, void* uctx, FaultInfo* o
 
 // Whether the calling thread has a guarded_run region, and the jump buffer to unwind to (the innermost one).
 bool guarded_take_jump(void** jmp_out) {
-    ThreadRec* r = current_thread_rec();
+    ThreadRec* r = t_thread_rec;   // no allocation here: the record guarded_run registered on this thread
     if (!r || r->guard_top <= 0) return false;
     if (jmp_out) *jmp_out = r->guards[r->guard_top - 1];
     return true;
@@ -142,14 +145,14 @@ static bool dispatch(const FaultInfo& fi, bool can_continue) {
         // A fault inside a handler: the handler itself crashed. Nothing more may run on this stack.
         return false;
     }
-    ThreadRec* r = current_thread_rec();
+    ThreadRec* r = t_thread_rec;   // set for Thread::start threads and for any thread that called thread_rec()
     if (r) r->in_fault.store(true, std::memory_order_release);
     bool handled = false;
     // The handlers, in registration order. The list may change under us: copy it first.
     std::vector<FaultHandler> list;
     {
         std::lock_guard<std::mutex> lk(g_fault_mu);
-        list = g_handlers;
+        for (const HandlerNode* n : g_handlers.order) list.push_back(n->handler);
     }
     for (FaultHandler h : list) {
         if (h(fi) == FaultResult::Continue && can_continue) {
@@ -164,6 +167,7 @@ static bool dispatch(const FaultInfo& fi, bool can_continue) {
             // `in_fault` stays set until the body has been left (guarded_run resets it after the longjmp).
             fs.in_handler.store(false, std::memory_order_release);
             t_fault_context_valid = false;
+            t_raised_code = 0;                         // a pending raise leaves with the body: it must not stay behind
             siglongjmp(*static_cast<sigjmp_buf*>(jmp), 1);
         }
     }
@@ -178,9 +182,12 @@ void resume_noop(int) {}
 void fault_handler(int sig, siginfo_t* info, void* uctx) {
     FaultInfo fi;
     fault_info_from_ucontext(sig, info, uctx, &fi);
-    // raise_fault_contained: a synchronous SIGTRAP carrying a code (address 0, pc 0).
-    if (t_raised_code) {
-        fi.code = t_raised_code;
+    // raise_fault_contained: a synchronous SIGTRAP carrying a code (address 0, pc 0). The code belongs to
+    // this fault alone: it is taken here, so a later fault on the thread is never mislabelled by it.
+    const uint32_t raised = t_raised_code;
+    t_raised_code = 0;
+    if (raised) {
+        fi.code = raised;
         fi.address = 0;
         fi.pc = 0;
         fi.write = false;
@@ -197,21 +204,14 @@ void fault_handler(int sig, siginfo_t* info, void* uctx) {
         run_crash_path(fi, false);
         return;
     }
-    // Write watch: a store to an armed page resumes the store.
-    if (fi.code == kFaultAccessViolation && write_watch_fault(fi.address, fi.write, fi.pc)) {
-        t_fault_context_valid = false;
-        return;
-    }
     if (dispatch(fi, true)) {
         t_fault_context_valid = false;
-        t_raised_code = 0;
         return;
     }
     // Nobody handled it: the crash path decides between ending quietly and dying by the default disposition.
-    if (t_raised_code) {
-        t_raised_code = 0;
-        run_crash_path(fi, false);   // a raise is not a hardware fault: it ends here (abort) unless the crash
-                                    // handler ends the process
+    if (raised) {
+        // A raise that nobody handled: the crash handler path (it ends the process, or this does).
+        run_crash_path(fi, false);
     }
     run_crash_path(fi, true);
 }
@@ -267,28 +267,28 @@ void run_crash_path(const FaultInfo& fi, bool reraise) {
 void* fault_handler_add(FaultHandler handler, bool first) {
     using namespace posix_detail;
     if (!handler) return nullptr;
-    install_fault_signals();
-    ThreadRec* r = thread_rec();                         // makes sure this thread has an alternate stack
-    (void)r;
-    void* token = new FaultHandler(handler);
-    std::lock_guard<std::mutex> lk(g_fault_mu);
-    if (first) g_handlers.insert(g_handlers.begin(), *static_cast<FaultHandler*>(token));
-    else g_handlers.push_back(handler);
-    return token;
+    posix_detail::install_fault_signals();
+    thread_rec();                                      // makes sure this thread has an alternate stack
+    auto* node = new posix_detail::HandlerNode{handler, first};
+    std::lock_guard<std::mutex> lk(posix_detail::g_fault_mu);
+    if (first) posix_detail::g_handlers.push_front(node);
+    else posix_detail::g_handlers.push_back(node);
+    posix_detail::g_live_tokens.insert(node);
+    return node;
 }
 
 bool fault_handler_remove(void* token) {
     using namespace posix_detail;
+    // Only a token that is registered now is touched: an unknown one (never given out, or removed earlier)
+    // answers false. The token is the handler's list node.
     if (!token) return false;
-    FaultHandler handler = *static_cast<FaultHandler*>(token);
-    delete static_cast<FaultHandler*>(token);
     std::lock_guard<std::mutex> lk(g_fault_mu);
-    for (size_t i = 0; i < g_handlers.size(); ++i)
-        if (g_handlers[i] == handler) {
-            g_handlers.erase(g_handlers.begin() + i);
-            return true;
-        }
-    return false;
+    auto* node = static_cast<HandlerNode*>(token);
+    if (g_live_tokens.find(node) == g_live_tokens.end()) return false;
+    g_live_tokens.erase(node);
+    g_handlers.erase(node);
+    delete node;
+    return true;
 }
 
 CrashHandler set_crash_handler(CrashHandler handler) {

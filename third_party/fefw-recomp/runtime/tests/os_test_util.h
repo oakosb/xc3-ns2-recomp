@@ -15,6 +15,7 @@
 #include "test_framework.h"
 
 #include "nxrt/os.h"
+#include "nxrt/services.h"
 
 #include <algorithm>
 #include <atomic>
@@ -260,6 +261,54 @@ inline bool access_probe_fn(void* arg) {
 inline int touch(uint64_t addr, bool write) {
     detail::AccessProbe p{addr, write};
     return nxrt::os::guarded_run(&detail::access_probe_fn, &p) ? 1 : 0;
+}
+
+// ---- the host's language, as the services pick it -----------------------------------------------------------------------------------
+// The language a title answers without a configured choice (common.cpp, profile_reload): the host's UI language when the
+// title lists it or a sibling of it, else American English. os::user_ui_language answers a Win32 LANGID on every host; the
+// identifiers are Win32's (a primary language, and a sublanguage in the high ten bits). Mirrored here so that a test does not
+// depend on the machine it runs on.
+inline uint32_t profile_language(uint32_t supported_languages) {
+    using L = nxrt::services::Language;
+    auto has = [supported_languages](L l) { return (supported_languages >> static_cast<uint32_t>(l)) & 1u; };
+    auto sibling = [](L l) -> L {
+        switch (l) {
+            case L::AmericanEnglish: return L::BritishEnglish;
+            case L::BritishEnglish: return L::AmericanEnglish;
+            case L::French: return L::CanadianFrench;
+            case L::CanadianFrench: return L::French;
+            case L::Spanish: return L::LatinAmericanSpanish;
+            case L::LatinAmericanSpanish: return L::Spanish;
+            case L::Portuguese: return L::BrazilianPortuguese;
+            case L::BrazilianPortuguese: return L::Portuguese;
+            case L::SimplifiedChinese: return L::Chinese;
+            case L::Chinese: return L::SimplifiedChinese;
+            case L::TraditionalChinese: return L::Taiwanese;
+            case L::Taiwanese: return L::TraditionalChinese;
+            default: return L::Count;
+        }
+    };
+    const uint16_t id = nxrt::os::user_ui_language();
+    const uint16_t sub = static_cast<uint16_t>(id >> 10);
+    L want = L::AmericanEnglish;
+    switch (id & 0x3ff) {
+        case 0x11: want = L::Japanese; break;
+        case 0x09: want = (sub == 1 || sub == 6) ? L::AmericanEnglish : L::BritishEnglish; break;
+        case 0x0c: want = sub == 3 ? L::CanadianFrench : L::French; break;
+        case 0x07: want = L::German; break;
+        case 0x10: want = L::Italian; break;
+        case 0x0a: want = (sub == 1 || sub == 2) ? L::Spanish : L::LatinAmericanSpanish; break;
+        case 0x12: want = L::Korean; break;
+        case 0x13: want = L::Dutch; break;
+        case 0x16: want = sub == 1 ? L::BrazilianPortuguese : L::Portuguese; break;
+        case 0x19: want = L::Russian; break;
+        case 0x04: want = (sub == 1 || sub == 3 || sub == 2) ? L::TraditionalChinese : L::SimplifiedChinese; break;
+        default: return static_cast<uint32_t>(L::AmericanEnglish);
+    }
+    if (has(want)) return static_cast<uint32_t>(want);
+    const L alt = sibling(want);
+    if (alt != L::Count && has(alt)) return static_cast<uint32_t>(alt);
+    return static_cast<uint32_t>(L::AmericanEnglish);
 }
 
 // ---- processes --------------------------------------------------------------------------------------------------------

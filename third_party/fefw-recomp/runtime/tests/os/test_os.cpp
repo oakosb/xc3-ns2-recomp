@@ -573,7 +573,9 @@ NXTEST(thread_handles) {
 }
 
 NXTEST(thread_cpu_times_and_cycles) {
-    // Some work, then the thread's own CPU time has grown.
+    // The thread's CPU time is read in the host's clock ticks (10 ms on Linux): work that fits inside one tick
+    // may show no difference at all, so the busy period is long enough to cross several ticks whatever the
+    // optimisation and the load on the host, and the sums are compared as "not less" in between.
     int64_t user0 = 0, kernel0 = 0;
     thread_cpu_times_100ns(&user0, &kernel0);
     const uint64_t c0 = thread_cycle_time();
@@ -581,9 +583,17 @@ NXTEST(thread_cpu_times_and_cycles) {
     for (int i = 0; i < 20000000; ++i) sum += i;
     int64_t user1 = 0, kernel1 = 0;
     thread_cpu_times_100ns(&user1, &kernel1);
-    CHECK(user1 + kernel1 > user0 + kernel0);
+    CHECK(user1 + kernel1 >= user0 + kernel0);
     CHECK(sum > 0);
     if (c0 != 0 || thread_cycle_time() != 0) CHECK(thread_cycle_time() >= c0);
+    // A busy second: at least half of it is charged to this thread as user time (a tight loop makes no system
+    // calls; the other threads of the machine may take some of the second).
+    const int64_t start = qpc_ns();
+    while (qpc_ns() - start < 1000000000) sum += 1;
+    int64_t user2 = 0, kernel2 = 0;
+    thread_cpu_times_100ns(&user2, &kernel2);
+    // 50 clock ticks of 10 ms = 0.5 s = 5,000,000 units of 100 ns.
+    CHECK_MSG(user2 - user1 >= 5000000ll, "one busy second added " + std::to_string(user2 - user1) + " x 100 ns of user time");
 }
 
 // ---- fibers ----------------------------------------------------------------------------------------------------------

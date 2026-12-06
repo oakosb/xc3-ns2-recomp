@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <map>
 #include <vector>
 
 namespace {
@@ -24,6 +25,7 @@ namespace posix_detail {
 
 std::mutex g_views_mu;
 std::vector<ViewRec> g_views;
+std::map<int, std::vector<SectionRange>> g_section_state;
 
 // The views that back [addr, addr + size), and the same section offsets in each of them.
 struct Sibling {
@@ -55,6 +57,42 @@ void section_protect_siblings(uint64_t addr, uint64_t size, int prot) {
     }
 }
 
+// The section offsets that back [addr, addr + size): the view the address lies in.
+static bool view_of(uint64_t addr, uint64_t* offset, int* section) {
+    std::lock_guard<std::mutex> lk(g_views_mu);
+    for (const ViewRec& v : g_views) {
+        if (addr < v.base || addr >= v.base + v.size) continue;
+        *offset = v.offset + (addr - v.base);
+        *section = v.section;
+        return true;
+    }
+    return false;
+}
+
+// Records the protection of a range of section offsets (the last change wins, per page).
+static void section_range_set(int section, uint64_t offset, uint64_t size, int prot) {
+    std::lock_guard<std::mutex> lk(g_views_mu);
+    std::vector<SectionRange>& st = g_section_state[section];
+    std::vector<SectionRange> kept;
+    const uint64_t lo = offset, hi = offset + size;
+    for (const SectionRange& r : st) {
+        if (r.offset + r.size <= lo || r.offset >= hi) {
+            kept.push_back(r);
+        } else {
+            if (r.offset < lo) kept.push_back(SectionRange{r.offset, lo - r.offset, r.prot});
+            if (r.offset + r.size > hi) kept.push_back(SectionRange{hi, r.offset + r.size - hi, r.prot});
+        }
+    }
+    kept.push_back(SectionRange{lo, hi - lo, prot});
+    st.swap(kept);
+}
+
+void section_state_set(uint64_t addr, uint64_t size, int prot) {
+    uint64_t offset = 0;
+    int section = -1;
+    if (view_of(addr, &offset, &section)) section_range_set(section, offset, size, prot);
+}
+
 }  // namespace posix_detail
 
 
@@ -82,7 +120,16 @@ bool section_create(Section* out, uint64_t size, bool write_watch) {
 
 void section_close(Section* s) {
     if (!s || !s->handle) return;
-    close(int(intptr_t(s->handle)));
+    const int fd = int(intptr_t(s->handle));
+    {
+        // The state of its pages goes with it (the descriptor number is reused by the next section).
+        std::lock_guard<std::mutex> lk(posix_detail::g_views_mu);
+        posix_detail::g_section_state.erase(fd);
+        for (auto it = posix_detail::g_views.begin(); it != posix_detail::g_views.end();)
+            if (it->section == fd) it = posix_detail::g_views.erase(it);
+            else ++it;
+    }
+    close(fd);
     s->handle = nullptr;
     s->size = 0;
 }
@@ -99,9 +146,27 @@ uint64_t section_view(Section* s, uint64_t offset, uint64_t size, uint64_t at, u
         return 0;
     }
     const int fd = int(intptr_t(s->handle));
-    const int prot = commit ? prot_from_win32(protect) : PROT_NONE;
+    // `protect` reaches this function with two meanings, and the two overlap numerically: kPageReadWrite ==
+    // kFileMapRead (0x04) and kPageReadonly == kFileMapWrite (0x02). The callers tell them apart by `commit`:
+    // a view that is committed here and now carries a kPage* protection (the tests: kPageReadWrite), while a
+    // reserved view that is committed later through section_commit carries a kFileMap* access (the runtime's
+    // heap and alias views, always commit = false). So a committed view is mapped by its page protection,
+    // with kPageNoAccess / an unknown value taken as read-write (a view asked for "committed" must be
+    // usable), and kFileMapAllAccess (a value of its own) always means read-write.
+    uint32_t page_protect = protect;
+    if (protect == kFileMapAllAccess) page_protect = kPageReadWrite;
+    if (commit && (page_protect & (kPageReadonly | kPageReadWrite | kPageExecute | kPageExecuteRead | kPageExecuteReadWrite)) == 0)
+        page_protect = kPageReadWrite;
+    const int prot = commit ? prot_from_win32(page_protect) : PROT_NONE;
     int flags = MAP_SHARED;
     if (at) flags |= MAP_FIXED_NOREPLACE;
+    // The offsets this view shows may be committed already (through another view): it starts with their state.
+    std::vector<posix_detail::SectionRange> inherited;
+    {
+        std::lock_guard<std::mutex> lk(posix_detail::g_views_mu);
+        auto it = posix_detail::g_section_state.find(fd);
+        if (it != posix_detail::g_section_state.end()) inherited = it->second;
+    }
     void* p = mmap(reinterpret_cast<void*>(at), size, prot, flags, fd, off_t(offset));
     if (p == MAP_FAILED) {
         if (errno == EEXIST) set_last_error(kErrorInvalidAddress);
@@ -113,6 +178,15 @@ uint64_t section_view(Section* s, uint64_t offset, uint64_t size, uint64_t at, u
         std::lock_guard<std::mutex> lk(posix_detail::g_views_mu);
         posix_detail::g_views.push_back(posix_detail::ViewRec{uint64_t(p), size, offset, fd});
     }
+    // The state those offsets already had (a commit through another view) applies to the new view too.
+    for (const posix_detail::SectionRange& r : inherited) {
+        const uint64_t lo = std::max(r.offset, offset), hi = std::min(r.offset + r.size, offset + size);
+        if (lo >= hi || r.prot == PROT_NONE) continue;
+        const uint64_t at_view = uint64_t(p) + (lo - offset);
+        if (mprotect(reinterpret_cast<void*>(at_view), hi - lo, r.prot) == 0)
+            mem_record(at_view, hi - lo, kMemCommit, protect_from_prot(r.prot), kMemMapped, uint64_t(p));
+    }
+    if (commit) posix_detail::section_state_set(uint64_t(p), size, prot);
     return uint64_t(p);
 }
 
@@ -154,6 +228,7 @@ bool section_commit(uint64_t addr, uint64_t size, uint32_t protect) {
     }
     mem_commit_range(base, sz, protect, kMemMapped);
     posix_detail::section_protect_siblings(base, sz, prot_from_win32(protect));   // the same pages, seen through another view
+    posix_detail::section_state_set(base, sz, prot_from_win32(protect));            // and for views mapped later
     return true;
 }
 
@@ -169,6 +244,7 @@ bool section_decommit(uint64_t addr, uint64_t size) {
     }
     mem_reserve_range(base, sz, kMemMapped);
     posix_detail::section_protect_siblings(base, sz, PROT_NONE);
+    posix_detail::section_state_set(base, sz, PROT_NONE);
     drop_write_watch(base, sz);
     return true;
 }

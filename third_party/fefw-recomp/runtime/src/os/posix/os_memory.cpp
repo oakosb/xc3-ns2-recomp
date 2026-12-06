@@ -28,6 +28,10 @@ namespace posix_detail {
 
 std::mutex g_mem_mu;
 static std::map<uint64_t, Seg> g_segs;                       // by base address
+// Each vm_reserve as one entry (base -> size), so vm_release finds a reservation's extent in O(log n) instead of
+// scanning the whole table. The table holds millions of page-sized segments while a game maps its address region
+// granule by granule, and a scan per release made the SDK's rollback of that region take hours.
+static std::map<uint64_t, uint64_t> g_reservations;
 static std::atomic<uint64_t> g_map_generation{1};            // bumped on every host mapping change
 thread_local std::string t_maps;                             // the /proc/self/maps snapshot (per thread)
 thread_local uint64_t t_maps_ns = 0;
@@ -39,14 +43,9 @@ size_t page_size_cached() {
 }
 
 int prot_from_win32(uint32_t protect) {
-    // `protect` is a kPage* protection, but callers may pass a section access (kFileMapAllAccess /
-    // kFileMapWrite / kFileMapRead) where the runtime used to give MapViewOfFileEx its access: those mean
-    // read-write / read-write / read. Only the bits that mean something are looked at.
-    if (protect & (kFileMapWrite | kFileMapAllAccess)) {
-        if (protect & kPageGuard) return PROT_NONE;
-        return PROT_READ | PROT_WRITE;
-    }
-    if (protect & kFileMapRead) return PROT_READ;
+    // `protect` is a kPage* protection. The section access constants (kFileMap*) are NOT accepted here: they are
+    // not a separate bit space on this host's numbering (kFileMapWrite == kPageReadonly and kFileMapRead ==
+    // kPageReadWrite), so a section view's access is translated by the caller (section_prot_from_access).
     // A guard page faults on access: PROT_NONE answers that (the handler sees an access violation whose address
     // is in the range, and the segment table keeps the guard bit for vm_query).
     const uint32_t page_bits = kPageNoAccess | kPageReadonly | kPageReadWrite | kPageExecute | kPageExecuteRead | kPageExecuteReadWrite;
@@ -84,6 +83,8 @@ void mem_record(uint64_t base, uint64_t size, uint32_t state, uint32_t protect, 
     mem_bump_generation();
 }
 
+static void merge_locked(uint64_t base);
+
 // Forgets the table's knowledge of [base, base + size), cutting the segments that overlap its edges.
 static void drop_locked(uint64_t base, uint64_t size) {
     const uint64_t end = base + size;
@@ -101,12 +102,41 @@ static void drop_locked(uint64_t base, uint64_t size) {
         }
         const Seg s = it->second;
         it = g_segs.erase(it);
-        if (b < base) g_segs[b] = Seg{base - b, s.state, s.protect, s.type, s.alloc_base};
-        if (e > end) g_segs[end] = Seg{e - end, s.state, s.protect, s.type, s.alloc_base};
+        if (b < base) { g_segs[b] = Seg{base - b, s.state, s.protect, s.type, s.alloc_base}; merge_locked(b); }
+        if (e > end) { g_segs[end] = Seg{e - end, s.state, s.protect, s.type, s.alloc_base}; merge_locked(end); }
     }
 }
 
 // Sets state / protect of [base, base + size), keeping the allocation base and type of what was there.
+// True when two touching segments describe the same kind of memory and may be one entry.
+static bool same_seg(const Seg& a, const Seg& b) {
+    return a.state == b.state && a.protect == b.protect && a.type == b.type && a.alloc_base == b.alloc_base;
+}
+
+// Coalesces the segment at `base` with its predecessor and successor when they are the same kind of memory. The
+// game maps its address region page by page inside 64 KiB granules and unmaps it the same way: without this the
+// table grows to millions of page-sized entries (every commit, decommit and release a map operation on all of
+// them), which made the SDK's rollback of that region take minutes. With it a granule is one entry however it
+// was committed. g_mem_mu held.
+static void merge_locked(uint64_t base) {
+    auto it = g_segs.find(base);
+    if (it == g_segs.end()) return;
+    // successor
+    auto next = std::next(it);
+    if (next != g_segs.end() && next->first == it->first + it->second.size && same_seg(it->second, next->second)) {
+        it->second.size += next->second.size;
+        g_segs.erase(next);
+    }
+    // predecessor
+    if (it != g_segs.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second.size == it->first && same_seg(prev->second, it->second)) {
+            prev->second.size += it->second.size;
+            g_segs.erase(it);
+        }
+    }
+}
+
 static void set_locked(uint64_t base, uint64_t size, uint32_t state, uint32_t protect, uint32_t type_if_new, uint64_t alloc_if_new) {
     // Remember the segments hit before dropping them (their alloc base / type carry over).
     struct Hit { uint64_t base; Seg seg; };
@@ -142,6 +172,7 @@ static void set_locked(uint64_t base, uint64_t size, uint32_t state, uint32_t pr
     s.type = type;
     s.alloc_base = alloc;
     g_segs[base] = s;
+    merge_locked(base);
     mem_bump_generation();
 }
 
@@ -238,6 +269,7 @@ void mem_commit_range(uint64_t base, uint64_t size, uint32_t protect, uint32_t t
 void mem_reserve_range(uint64_t base, uint64_t size, uint32_t type) {
     std::lock_guard<std::mutex> lk(g_mem_mu);
     set_locked(base, size, kMemReserve, kPageNoAccess, type, base);
+    g_reservations[base] = size;
 }
 
 void mem_drop_unlocked(uint64_t base, uint64_t size) {
@@ -295,6 +327,7 @@ uint64_t vm_reserve(uint64_t addr, uint64_t size, uint32_t protect, bool top_dow
         s.type = kMemPrivate;
         s.alloc_base = base;
         g_segs[base] = s;
+        g_reservations[base] = sz;
         mem_bump_generation();
     }
     return base;
@@ -316,6 +349,7 @@ bool vm_commit(uint64_t addr, uint64_t size, uint32_t protect) {
         set_locked(base, sz, kMemCommit, protect, kMemPrivate, base);
     }
     section_protect_siblings(base, sz, prot_from_win32(protect));   // a view: the same section pages, every view
+    section_state_set(base, sz, prot_from_win32(protect));   // the same state for views mapped later
     return true;
 }
 
@@ -352,27 +386,45 @@ bool vm_decommit(uint64_t addr, uint64_t size) {
 bool vm_release(uint64_t addr) {
     using namespace posix_detail;
     std::lock_guard<std::mutex> lk(g_mem_mu);
-    // The whole reservation that contains `addr` (MEM_RELEASE semantics: the size is ignored).
+    // The whole reservation that contains `addr` (MEM_RELEASE semantics: the size is ignored): one lookup in the
+    // reservation table, never a scan of the page segments.
     auto it = seg_at_locked(addr);
     if (it == g_segs.end()) {
         set_last_error(kErrorInvalidAddress);
         return false;
     }
     const uint64_t alloc = it->second.alloc_base;
-    // The reservation: every segment with this allocation base.
-    uint64_t lo = alloc, hi = alloc;
-    for (const auto& [b, s] : g_segs)
-        if (s.alloc_base == alloc) {
-            lo = std::min(lo, b);
-            hi = std::max(hi, b + s.size);
+    auto res = g_reservations.find(alloc);
+    if (res == g_reservations.end()) {
+        // A view or a mapping this backend did not reserve: unmap exactly the segment's run.
+        if (munmap(reinterpret_cast<void*>(it->first), it->second.size) != 0) {
+            set_error_from_errno(errno);
+            return false;
         }
-    if (munmap(reinterpret_cast<void*>(lo), hi - lo) != 0) {
+        drop_locked(it->first, it->second.size);
+        mem_bump_generation();
+        return true;
+    }
+    const uint64_t lo = res->first, sz = res->second;
+    if (munmap(reinterpret_cast<void*>(lo), sz) != 0) {
         set_error_from_errno(errno);
         return false;
     }
-    drop_locked(lo, hi - lo);
+    g_reservations.erase(res);
+    drop_locked(lo, sz);
+    // Leave a free record over the released range: the table has seen this address, so a query here (the next
+    // granule's release, the runtime's map of the guest address space) is answered from the table. Erasing the
+    // range instead made every later query fall through to /proc/self/maps, which is re-read on every mapping
+    // change: that turned a granule-by-granule rollback into a quadratic one.
+    Seg f;
+    f.size = sz;
+    f.state = kMemFree;
+    f.protect = kPageNoAccess;
+    f.type = 0;
+    f.alloc_base = 0;
+    g_segs[lo] = f;
     mem_bump_generation();
-    drop_write_watch(lo, hi - lo);
+    drop_write_watch(lo, sz);
     return true;
 }
 
@@ -394,6 +446,7 @@ bool vm_protect(uint64_t addr, uint64_t size, uint32_t protect, uint32_t* old_pr
     }
     set_locked(base, sz, it != g_segs.end() ? it->second.state : kMemCommit, protect, kMemPrivate, base);
     section_protect_siblings(base, sz, prot_from_win32(protect));
+    section_state_set(base, sz, prot_from_win32(protect));   // the same state for views mapped later
     return true;
 }
 
