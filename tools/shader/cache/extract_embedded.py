@@ -33,11 +33,40 @@ import threading
 import time
 import zlib
 
+try:
+    import zstandard as _zstandard
+except ImportError:
+    _zstandard = None
+
+try:
+    from compression import zstd as _stdlib_zstd
+except ImportError:
+    _stdlib_zstd = None
+
 CONTROL_MAGIC = b"\x34\x12\x76\x98"
 CONTROL_SIZE = 0xd8
 CONTROL_ID = 201
+HCPS_MAGIC = b"HCPS"
+SLCT_MAGIC = b"SLCT"
+ARC_MAGIC = b"ARC\x00"
+CMP_MAGIC = b"cmp\x00"
 NDSR_MAGIC = b"NDSR"   # ndsr.pck: an opcode stream, code before the control table
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 HEADER = 0x30
+
+
+def decompress_payload(raw, unc=0, zstd_dctx=None):
+    """Decompress a single xbc1 payload (v1 zlib or v3 zstd)."""
+    if raw[:4] == ZSTD_MAGIC:
+        if zstd_dctx is not None:
+            return zstd_dctx.decompress(raw, max_output_size=unc) if unc else zstd_dctx.decompress(raw)
+        if _zstandard is not None:
+            d = _zstandard.ZstdDecompressor()
+            return d.decompress(raw, max_output_size=unc) if unc else d.decompress(raw)
+        if _stdlib_zstd is not None:
+            return _stdlib_zstd.decompress(raw)
+        raise RuntimeError("zstd xbc1 payload requires zstandard (pip install zstandard) or Python 3.14+")
+    return zlib.decompress(raw)
 
 STAGE = {0: "vertex", 1: "fragment", 2: "geometry", 3: "tess_control", 4: "tess_eval", 5: "compute"}
 
@@ -76,10 +105,11 @@ def check_pair(ard, recs, sample=24):
     step = max(1, len(recs) // sample)
     ok = bad = 0
     with open(ard, "rb") as f:
+        dctx = _zstandard.ZstdDecompressor() if _zstandard is not None else None
         for off, name, unc, comp in recs[::step][:sample]:
             f.seek(off + HEADER)
             try:
-                if len(zlib.decompress(f.read(comp))) == unc:
+                if len(decompress_payload(f.read(comp), unc, dctx)) == unc:
                     ok += 1
                 else:
                     bad += 1
@@ -109,19 +139,131 @@ def pair_programs_from_stages(items):
     return out
 
 
-def parse_record(data):
+def parse_record(data, zstd_dctx=None):
     """Return (groups, ndsr_record, ndsr_blocks, entries, programs) for one inflated archive record.
 
     Each entry is (code_bytes, ctrl_bytes, sha1_16, row_str); each program is (vs_u64, fs_u64, gs_u64).
+    Supports:
+      1. HCPS (SPCH) shader containers via exact SLCT control/code tables (XC3 .wishp and embedded SPCH).
+      2. Firehawk ARC\\0 standalone shader blocks and nested cmp\\0zlib/zstd BlShaderArchive streams (.wipac/.wiefxa).
+      3. NDSR opcode-stream containers (ndsr.pck).
+      4. Contiguous 0xd8 control runs with 0x1000-aligned code (XC2 / fallback for non-HCPS records).
     """
+    groups = 0
+    ndsr_rec = 0
+    ndsr_blk = 0
+    entries = []
+    programs = []
+    covered_ctrls = set()
+
+    def build_entry(buf, code_off, size, ctrl_off):
+        code = buf[code_off:code_off + size]
+        ctrl = buf[ctrl_off:ctrl_off + CONTROL_SIZE]
+        h = hashlib.sha1(code).hexdigest()[:16]
+        st = struct.unpack_from("<H", ctrl, 0x56)[0]
+        prog_end = struct.unpack_from("<I", ctrl, 0x38)[0]
+        const_size = struct.unpack_from("<I", ctrl, 0x3c)[0]
+        const_off = struct.unpack_from("<I", ctrl, 0x40)[0]
+        row = ("run_%s\t%s\t0x0\t0x%x\t0x0\t0xd8\t0x%x\t0x%x\t0x%x\t0x%x\t%s\tcode_%s.bin\tctrl_%s.bin\n"
+               % (h, STAGE.get(st, "unknown"), size, prog_end, prog_end, const_off, const_size, h, h, h))
+        return st, int(h, 16), (code, ctrl, h, row)
+
+    def extract_firehawk(buf, track_covered):
+        nonlocal groups
+        items = []
+        j = buf.find(CONTROL_MAGIC)
+        while j >= 0:
+            if ((not track_covered or j not in covered_ctrls)
+                    and j + 0xe0 <= len(buf)
+                    and struct.unpack_from("<I", buf, j + 4)[0] == CONTROL_ID):
+                cs = struct.unpack_from("<I", buf, j + 0x44)[0]
+                f0, f1 = struct.unpack_from("<II", buf, j + 0xd8)
+                rel = (f0 + f1 + 7) & ~7
+                if 0xe0 <= rel <= 0x2000 and cs > 0 and j + rel + cs <= len(buf):
+                    st, h_int, ent = build_entry(buf, j + rel, cs, j)
+                    entries.append(ent)
+                    items.append((st, h_int))
+                    if track_covered:
+                        covered_ctrls.add(j)
+            j = buf.find(CONTROL_MAGIC, j + 4)
+        if items:
+            groups += 1
+            programs.extend(pair_programs_from_stages(items))
+
+    # 1. HCPS (SPCH) shader containers: walk exact SLCT tables so inter-SLCT code padding never drifts.
+    j = data.find(HCPS_MAGIC)
+    while j >= 0:
+        if j + 0x38 <= len(data):
+            (_, _ver, slct_tbl, slct_cnt, _u4, _u4c, slct_sec, slct_sz,
+             code_sec, code_sz, ctrl_sec, ctrl_sz) = struct.unpack_from("<12I", data, j)
+            if (0 < slct_cnt < 100000
+                    and j + slct_tbl + slct_cnt * 8 <= len(data)
+                    and j + slct_sec + slct_sz <= len(data)
+                    and j + ctrl_sec + ctrl_sz <= len(data)
+                    and j + code_sec + code_sz <= len(data)
+                    and slct_sz > 0 and ctrl_sz > 0 and code_sz > 0):
+                for i in range(slct_cnt):
+                    so = struct.unpack_from("<I", data, j + slct_tbl + i * 8)[0]
+                    sp = j + slct_sec + so
+                    if sp + 0x38 > len(data) or data[sp:sp + 4] != SLCT_MAGIC:
+                        continue
+                    s_ctrl_off, s_ctrl_sz, s_code_off, s_code_sz = struct.unpack_from("<IIII", data, sp + 0x28)
+                    cpos = j + ctrl_sec + s_ctrl_off
+                    kpos = j + code_sec + s_code_off
+                    cend = cpos + s_ctrl_sz
+                    kend = kpos + s_code_sz
+                    if cend > len(data) or kend > len(data):
+                        continue
+                    slct_items = []
+                    while cpos + CONTROL_SIZE <= cend:
+                        if (data[cpos:cpos + 4] != CONTROL_MAGIC
+                                or struct.unpack_from("<I", data, cpos + 4)[0] != CONTROL_ID):
+                            break
+                        cs = struct.unpack_from("<I", data, cpos + 0x44)[0]
+                        if cs == 0 or kpos + cs > kend:
+                            break
+                        st, h_int, ent = build_entry(data, kpos, cs, cpos)
+                        entries.append(ent)
+                        slct_items.append((st, h_int))
+                        covered_ctrls.add(cpos)
+                        cpos += CONTROL_SIZE
+                        kpos += (cs + 0xff) & ~0xff
+                    if slct_items:
+                        groups += 1
+                        programs.extend(pair_programs_from_stages(slct_items))
+        j = data.find(HCPS_MAGIC, j + 4)
+
+    # 2. Firehawk ARC\0 records: uncompressed standalone shaders + nested cmp\0zlib/zstd BlShaderArchive blocks.
+    if data[:4] == ARC_MAGIC:
+        if CONTROL_MAGIC in data:
+            extract_firehawk(data, track_covered=True)
+        p = data.find(CMP_MAGIC)
+        while p >= 0:
+            if p + 16 <= len(data):
+                codec = data[p + 4:p + 8]
+                csz, usz = struct.unpack_from("<II", data, p + 8)
+                if codec in (b"zlib", b"zstd") and csz > 0 and p + 16 + csz <= len(data):
+                    payload = data[p + 16:p + 16 + csz]
+                    try:
+                        sub = (decompress_payload(payload, usz, zstd_dctx) if codec == b"zstd"
+                               else zlib.decompress(payload))
+                    except Exception:
+                        sub = b""
+                    if CONTROL_MAGIC in sub:
+                        extract_firehawk(sub, track_covered=False)
+            p = data.find(CMP_MAGIC, p + 4)
+
+    # 3. Remaining control blocks not handled by HCPS / Firehawk (XC2 contiguous runs + NDSR).
     ctrls = []
     j = data.find(CONTROL_MAGIC)
     while j >= 0:
-        if j + CONTROL_SIZE <= len(data) and struct.unpack_from("<I", data, j + 4)[0] == CONTROL_ID:
+        if (j not in covered_ctrls
+                and j + CONTROL_SIZE <= len(data)
+                and struct.unpack_from("<I", data, j + 4)[0] == CONTROL_ID):
             ctrls.append(j)
         j = data.find(CONTROL_MAGIC, j + 4)
     if not ctrls:
-        return 0, 0, 0, [], []
+        return groups, ndsr_rec, ndsr_blk, entries, programs
 
     runs, cur = [], [ctrls[0]]
     for c in ctrls[1:]:
@@ -131,24 +273,6 @@ def parse_record(data):
             runs.append(cur)
             cur = [c]
     runs.append(cur)
-
-    groups = 0
-    ndsr_rec = 0
-    ndsr_blk = 0
-    entries = []
-    programs = []
-
-    def build_entry(code_off, size, ctrl_off):
-        code = data[code_off:code_off + size]
-        ctrl = data[ctrl_off:ctrl_off + CONTROL_SIZE]
-        h = hashlib.sha1(code).hexdigest()[:16]
-        st = struct.unpack_from("<H", ctrl, 0x56)[0]
-        prog_end = struct.unpack_from("<I", ctrl, 0x38)[0]
-        const_size = struct.unpack_from("<I", ctrl, 0x3c)[0]
-        const_off = struct.unpack_from("<I", ctrl, 0x40)[0]
-        row = ("run_%s\t%s\t0x0\t0x%x\t0x0\t0xd8\t0x%x\t0x%x\t0x%x\t0x%x\t%s\tcode_%s.bin\tctrl_%s.bin\n"
-               % (h, STAGE.get(st, "unknown"), size, prog_end, prog_end, const_off, const_size, h, h, h))
-        return st, int(h, 16), (code, ctrl, h, row)
 
     for run in runs:
         end = run[-1] + CONTROL_SIZE
@@ -161,7 +285,7 @@ def parse_record(data):
             cs = struct.unpack_from("<I", data, c + 0x44)[0]
             if cs == 0 or pos + cs > len(data):
                 break
-            st, h_int, ent = build_entry(pos, cs, c)
+            st, h_int, ent = build_entry(data, pos, cs, c)
             entries.append(ent)
             run_items.append((st, h_int))
             pos += (cs + 0xff) & ~0xff
@@ -184,7 +308,7 @@ def parse_record(data):
             if size == 0 or code_off + size > len(data):
                 continue
             ndsr_blk += 1
-            st, h_int, ent = build_entry(code_off, size, ctrl)
+            st, h_int, ent = build_entry(data, code_off, size, ctrl)
             entries.append(ent)
             ndsr_items.append((st, h_int))
         programs.extend(pair_programs_from_stages(ndsr_items))
@@ -251,8 +375,10 @@ def main(argv):
         if f is None:
             f = open(a.ard, "rb")
             tls.f = f
+            tls.zstd = _zstandard.ZstdDecompressor() if _zstandard is not None else None
             with lock:
                 handles.append(f)
+        zstd_dctx = getattr(tls, "zstd", None)
         l_groups = 0
         l_inflate_fail = 0
         l_ndsr_rec = 0
@@ -261,14 +387,14 @@ def main(argv):
         l_known_hit = 0
         l_entries = []
         l_progs = []
-        for idx, off, _name, _unc, comp in batch_items:
+        for idx, off, _name, unc, comp in batch_items:
             f.seek(off + HEADER)
             try:
-                data = zlib.decompress(f.read(comp))
+                data = decompress_payload(f.read(comp), unc, zstd_dctx)
             except Exception:
                 l_inflate_fail += 1
                 continue
-            groups, ndsr_rec, ndsr_blk, entries, programs = parse_record(data)
+            groups, ndsr_rec, ndsr_blk, entries, programs = parse_record(data, zstd_dctx)
             l_groups += groups
             l_ndsr_rec += ndsr_rec
             l_ndsr_blk += ndsr_blk

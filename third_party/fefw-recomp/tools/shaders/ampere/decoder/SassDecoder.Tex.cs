@@ -90,6 +90,8 @@ namespace Nx.Shaders.Ampere
         // and the emitter reads them, so nothing is lost to a spelling here. 0x595 is the compare-and-swap form.
         Op12(0x593, c => Suatom(c, false));
         Op12(0x595, c => Suatom(c, true));
+        // SURED: bound surface reduction (atomic on an image through a handle whose old value is discarded; SM86 0x59f).
+        Op12(0x59f, c => Sured(c));
         }
 
         static string Channels(int m)
@@ -109,6 +111,15 @@ namespace Nx.Shaders.Ampere
             c.Dst = 1;
             c.Add(c.R(16));                                    // Rd: the value the image held
             c.Add(MemOp(c, c.I(24, 8), null, -1, 0), c.R(32));  // [Ra] address, Rb the operand (CAS: compare, then new value)
+            TexHandle(c, false);                               // bank, handle
+        }
+
+        static void Sured(Ctx c)
+        {
+            c.Op = "SURED";
+            c.Mod(ImgDim[c.I(61, 3)]);
+            c.Dst = 0;
+            c.Add(MemOp(c, c.I(24, 8), null, -1, 0), c.R(32));  // [Ra] address, Rb the operand
             TexHandle(c, false);                               // bank, handle
         }
 

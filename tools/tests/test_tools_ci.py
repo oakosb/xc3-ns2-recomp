@@ -40,6 +40,40 @@ class ShaderAndCiToolsTests(unittest.TestCase):
         f_bad = io.BytesIO((b"\x00" * ard_index.HEADER) + (b"\xff\x00\x11\x22" * 16))
         self.assertFalse(ard_index.looks_valid(f_bad, 0, 64))
 
+    def test_ard_index_looks_valid_accepts_zstd_v3_and_rejects_bad_zstd(self):
+        import io
+        try:
+            import zstandard
+            payload = zstandard.ZstdCompressor().compress(b"xbc1 v3 zstd payload " * 16)
+        except ImportError:
+            from compression import zstd
+            payload = zstd.compress(b"xbc1 v3 zstd payload " * 16)
+
+        f_good = io.BytesIO((b"\x00" * ard_index.HEADER) + payload)
+        self.assertTrue(ard_index.looks_valid(f_good, 0, len(payload)))
+        self.assertEqual(ard_index.decompress_payload(payload), b"xbc1 v3 zstd payload " * 16)
+        f_bad = io.BytesIO((b"\x00" * ard_index.HEADER) + ard_index.ZSTD_MAGIC + (b"\xff" * 60))
+        self.assertFalse(ard_index.looks_valid(f_bad, 0, 64))
+
+    def test_extract_embedded_parses_firehawk_cmp_zlib(self):
+        import hashlib
+        import zlib
+        import extract_embedded
+
+        code = bytes(range(256))
+        ctrl = bytearray(extract_embedded.CONTROL_SIZE)
+        ctrl[0:4] = extract_embedded.CONTROL_MAGIC
+        struct.pack_into("<I", ctrl, 4, extract_embedded.CONTROL_ID)
+        struct.pack_into("<I", ctrl, 0x44, len(code))
+        struct.pack_into("<H", ctrl, 0x56, 1)  # fragment
+        sub = bytes(ctrl) + struct.pack("<II", 0xe0, 0) + code
+        comp = zlib.compress(sub)
+        arc = b"ARC\x00" + b"\x00" * 12 + b"cmp\x00zlib" + struct.pack("<II", len(comp), len(sub)) + comp
+        groups, _nr, _nb, entries, _progs = extract_embedded.parse_record(arc)
+        self.assertEqual(groups, 1)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0][2], hashlib.sha1(code).hexdigest()[:16])
+
     def test_ci_invariants_helpers(self):
         self.assertFalse(check_invariants.check_private_not_tracked(["work/foo.txt", "README.md"])[0])
         self.assertTrue(check_invariants.check_private_not_tracked(["README.md", "docs/images/a.jpg"])[0])

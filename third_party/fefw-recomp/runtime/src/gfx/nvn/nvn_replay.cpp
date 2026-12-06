@@ -3445,8 +3445,10 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                 if (!ii.imageView) { q.format = VK_FORMAT_UNDEFINED; q.component = 0; ii.imageView = tex_sampled_view(r.tex, q); }
             }
             if (!ii.imageView) {
-                if (r.tex) NXLOG_W(kTag, "storage image: texture %u (%s %dx%dx%d) has no storage view (gpu %d, storage usage %d)", r.tex->id, r.tex->fmt ? r.tex->fmt->name : "?",
-                                   r.tex->b.width, r.tex->b.height, r.tex->b.depth, tex_gpu(r.tex) ? 1 : 0, tex_has_storage(r.tex) ? 1 : 0);
+                if (r.tex && first_time_key("storage-image-noview " + d.shader->hash + " " + b.name + " " + std::to_string(r.tex->id)))
+                    NXLOG_W(kTag, "storage image: texture %u (%s %dx%dx%d) has no storage view (gpu %d, storage usage %d): shader %s binding %s",
+                            r.tex->id, r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height, r.tex->b.depth,
+                            tex_gpu(r.tex) ? 1 : 0, tex_has_storage(r.tex) ? 1 : 0, d.shader->hash.c_str(), b.name.c_str());
                 log_once("storage-image-dummy", "a storage image binding has no usable texture: a dummy storage image is bound");
                 ii.imageView = dummy_storage_view(view_type_for(b), shader_fmt);
             }
@@ -4438,13 +4440,14 @@ void earlyz_mask_plan(const ProgLayout& pl) {
         return v;
     }();
     if (!on || !pl.has_storage_writes || !S.stage[kFragment]) return;
-    // The storage image first: only a shader that writes one can be a list writer, so the "not in earlyz_fs" note stays useful
-    // instead of firing for every material in the frame (HANDOVER 90: the list defaults to the eleven NS1-era hashes).
+    // Match earlyz_mask_rebuild()'s format gate here so shaders reading float storage images in ordinary colour passes
+    // do not trip the "not in earlyz_fs" warning (e.g. XC3 OpImageRead-only post/G-buffer fragment shaders).
+    if (P.color_fmt[0] != VK_FORMAT_R32G32_UINT) return;
     Texture* img = nullptr;
     for (const BindingDesc& d : pl.bindings) {
         if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) continue;
         const TexResolved r = resolve_image(d);
-        if (r.tex) { img = r.tex; break; }
+        if (r.tex && tex_vk_format(r.tex) == VK_FORMAT_R32_UINT) { img = r.tex; break; }
     }
     if (!img) return;
     if (!fs_list_matches("earlyz_fs")) {

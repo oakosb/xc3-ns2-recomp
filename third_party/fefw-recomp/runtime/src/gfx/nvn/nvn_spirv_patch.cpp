@@ -1115,8 +1115,13 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
             var_ptr[w[2]] = w[1];
         }
     }
-    if (entries != 1 || !first_function || out_vars.empty()) return false;
-    if (in[entry_at + 1] != ModelFragment) return false;
+    if (entries != 1 || !first_function) return fail("no single entry point");
+    if (in[entry_at + 1] != ModelFragment) return fail("not a fragment shader");
+    if (out_vars.empty()) {
+        // Depth/stencil-only or no-op fragment shader: writes no colour outputs, so it is already compatible with integer attachments.
+        out = in;
+        return true;
+    }
 
     uint32_t uint_scalar = 0, float_scalar = 0;
     for (const auto& kv : scalars) {

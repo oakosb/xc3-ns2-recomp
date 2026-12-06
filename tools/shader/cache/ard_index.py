@@ -26,19 +26,43 @@ which gets renamed when the archive is swapped. A stale pair failed silently - 5
 failed to inflate and the tool reported zero rows as success.
 """
 import argparse
+import io
 import os
 import struct
 import sys
 import time
 import zlib
 
+try:
+    import zstandard as _zstandard
+except ImportError:
+    _zstandard = None
+
+try:
+    from compression import zstd as _stdlib_zstd
+except ImportError:
+    _stdlib_zstd = None
+
 MAGIC = b"xbc1"
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 HEADER = 0x30
 CHUNK = 64 * 1024 * 1024
+_ZSTD_DCTX = _zstandard.ZstdDecompressor() if _zstandard is not None else None
+
+
+def decompress_payload(raw, unc=0):
+    """Decompress a single xbc1 payload (v1 zlib or v3 zstd)."""
+    if raw[:4] == ZSTD_MAGIC:
+        if _ZSTD_DCTX is not None:
+            return _ZSTD_DCTX.decompress(raw, max_output_size=unc) if unc else _ZSTD_DCTX.decompress(raw)
+        if _stdlib_zstd is not None:
+            return _stdlib_zstd.decompress(raw)
+        raise RuntimeError("zstd xbc1 payload requires zstandard (pip install zstandard) or Python 3.14+")
+    return zlib.decompress(raw)
 
 
 def looks_valid(f, off, comp):
-    """Cheap check that the payload really is a zlib stream.
+    """Cheap check that the payload really is a zlib (v1) or zstd (v3) stream.
 
     The four magic bytes can occur by chance inside compressed data (2 of 75,648 on the retail archive).
     Decompressing the first 64 output bytes is enough to tell a real record from a coincidence, and it
@@ -47,7 +71,17 @@ def looks_valid(f, off, comp):
     pos = f.tell()
     try:
         f.seek(off + HEADER)
-        raw = f.read(min(comp, 4096))
+        head4 = f.read(min(comp, 4))
+        if head4 == ZSTD_MAGIC:
+            # A zstd compressed block can be up to 128 KiB; reading 132 KiB guarantees at least one full block.
+            raw = head4 + f.read(min(comp, 132096) - len(head4))
+            if _ZSTD_DCTX is not None:
+                with _ZSTD_DCTX.stream_reader(io.BytesIO(raw), read_across_frames=False) as r:
+                    return bool(r.read(64))
+            if _stdlib_zstd is not None:
+                return bool(_stdlib_zstd.ZstdDecompressor().decompress(raw, max_length=64))
+            return False
+        raw = head4 + f.read(min(comp, 4096) - len(head4))
         d = zlib.decompressobj()
         return bool(d.decompress(raw, 64))
     except Exception:
@@ -100,7 +134,7 @@ def verify(path, records, count):
         for off, name, unc, comp, _ck in records[::step][:count]:
             f.seek(off + HEADER)
             try:
-                if len(zlib.decompress(f.read(comp))) == unc:
+                if len(decompress_payload(f.read(comp), unc)) == unc:
                     ok += 1
                 else:
                     bad += 1

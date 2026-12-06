@@ -452,6 +452,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 case "SUST": EmitSustAmpere(ctx, i); return;
             case "SUATOM": EmitSuatomAmpere(ctx, i, false); return;
             case "SUATOM.CAS": EmitSuatomAmpere(ctx, i, true); return;
+            case "SURED": EmitSuredAmpere(ctx, i); return;
                 case "SULD": EmitSuldAmpere(ctx, i); return;
 
                 // ---- warp
@@ -1863,6 +1864,43 @@ namespace Ryujinx.Graphics.Shader.Instructions
             SetBindingPair binding = ctx.ResourceManager.GetTextureOrImageBinding(Instruction.ImageAtomic, type, format, flags, CbufSlotOf(ctx, bank), handle);
             IrOperand res = ctx.ImageAtomic(type, format, flags, binding, sources.ToArray());
             if (res != null) Dst(ctx, o[0], res);
+        }
+
+        static void EmitSuredAmpere(EmitterContext ctx, SassInst i)
+        {
+            // SURED [Ra], Rb, bank, handle: bound surface reduction (atomic on an image whose old value is discarded; SM86 0x59f).
+            IReadOnlyList<Op> o = i.Operands;
+            if (o.Count < 4 || o[0].Kind != OperandKind.Mem || o[1].Kind != OperandKind.Reg) throw Unsup("form");
+            string dim = i.Mods.FirstOrDefault(m => m is "1D" or "2D" or "3D" or "1D_BUFFER" or "1D_ARRAY" or "2D_ARRAY") ?? throw Unsup("shape");
+            SamplerType type = dim switch
+            {
+                "1D" => SamplerType.Texture1D, "2D" => SamplerType.Texture2D, "3D" => SamplerType.Texture3D, "1D_BUFFER" => SamplerType.TextureBuffer,
+                "1D_ARRAY" => SamplerType.Texture1D | SamplerType.Array, _ => SamplerType.Texture2D | SamplerType.Array,
+            };
+            int ra = o[0].Reg;
+            if (ra >= 255 || o[0].IndexReg >= 0 || o[0].Offset != 0) throw Unsup("address");
+            int bank = (int)o[2].ImmBits, handle = (int)o[3].ImmBits;
+            TextureFlags flags = (int)((i.Hi >> 23) & 0xf) switch
+            {
+                1 => TextureFlags.Minimum, 2 => TextureFlags.Maximum, 3 => TextureFlags.Increment, 4 => TextureFlags.Decrement,
+                5 => TextureFlags.BitwiseAnd, 6 => TextureFlags.BitwiseOr, 7 => TextureFlags.BitwiseXor, 8 => TextureFlags.Swap,
+                _ => TextureFlags.Add,
+            };
+            List<IrOperand> sources = [];
+            int k = 0;
+            for (int c = 0; c < type.Dimensions; c++) sources.Add(ctx.Copy(Gpr(ra + k++)));
+            if (Sample1DAs2D && (type & SamplerType.Mask) == SamplerType.Texture1D)
+            {
+                sources.Add(Const(0));
+                type = SamplerType.Texture2D | (type & SamplerType.Array);
+            }
+            if (type.HasFlag(SamplerType.Array)) sources.Add(ctx.Copy(Gpr(ra + k++)));
+            int rb = o[1].Reg;
+            if (rb >= 255) throw Unsup("value in RZ");
+            sources.Add(ctx.Copy(Gpr(rb)));
+            TextureFormat format = Ryujinx.Graphics.Shader.StructuredIr.ShaderProperties.GetTextureFormatAtomic(ctx.TranslatorContext.GpuAccessor, handle);
+            SetBindingPair binding = ctx.ResourceManager.GetTextureOrImageBinding(Instruction.ImageAtomic, type, format, flags, CbufSlotOf(ctx, bank), handle);
+            ctx.ImageAtomic(type, format, flags, binding, sources.ToArray());
         }
 
         static void EmitSuldAmpere(EmitterContext ctx, SassInst i)

@@ -500,10 +500,17 @@ VkShaderModule fs_int_output_module(const ShaderInfo* fs) {
     auto it = g_int_out_mod.find(fs);
     if (it != g_int_out_mod.end()) return it->second;
     std::vector<uint32_t> patched;
-    VkShaderModule m = spirv_outputs_to_uint(fs->spirv, patched) ? create_module(patched, fs->hash.c_str()) : VK_NULL_HANDLE;
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (spirv_outputs_to_uint(fs->spirv, patched)) {
+        if (patched == fs->spirv) {
+            m = shader_module(fs);
+        } else {
+            m = create_module(patched, fs->hash.c_str());
+        }
+    }
     if (!m) NXLOG_W(kTag, "%s: no integer-output variant (%s; the integer target is written through its float alias instead)",
                         fs->hash.c_str(), spirv_outputs_to_uint_reason());
-    else {
+    else if (patched != fs->spirv) {
         NXLOG_I(kTag, "%s: integer-output variant (%zu words)", fs->hash.c_str(), patched.size());
         if (const char* dir = std::getenv("NXRT_NVN_DUMP_INT_OUT")) {   // diagnostic: the rewritten module, for spirv-val
             std::error_code ec;
@@ -996,7 +1003,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
         if (spirv_outputs_to_private(cur, tmp, keep_mask)) { cur = std::move(tmp); changed = true; }
     }
     if (want_int_out) {
-        if (spirv_outputs_to_uint(cur, tmp)) { cur = std::move(tmp); changed = true; }
+        if (spirv_outputs_to_uint(cur, tmp) && tmp != cur) { cur = std::move(tmp); changed = true; }
     } else if (key.dual_src) {
         if (spirv_dual_source_output(cur, tmp)) { cur = std::move(tmp); changed = true; }
     } else if (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536) {

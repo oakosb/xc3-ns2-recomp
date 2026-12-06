@@ -755,3 +755,25 @@ NXTEST(xfb_output_declared_before_vec3) {
     }
 }
 
+// Regression test: a no-op / depth-only fragment shader with zero Output variables (such as XC3's
+// e66bea550a81c984) writes no colour outputs, so spirv_outputs_to_uint must succeed as a passthrough
+// rather than failing and forcing an integer render pass onto a float-alias fallback.
+NXTEST(outputs_to_uint_noop_fragment_passes_through) {
+    std::vector<uint32_t> in = {0x07230203u, 0x00010300u, 0u, 5u, 0u};
+    auto push = [&](std::initializer_list<uint32_t> w) { in.insert(in.end(), w.begin(), w.end()); };
+    push({(2u << 16) | 17u, 1u});                             // OpCapability Shader
+    push({(3u << 16) | 14u, 0u, 1u});                         // OpMemoryModel Logical GLSL450
+    push({(5u << 16) | 15u, 4u, 1u, 0x6e69616du, 0u});        // OpEntryPoint Fragment %1 "main"
+    push({(3u << 16) | 16u, 1u, 7u});                         // OpExecutionMode %1 OriginUpperLeft
+    push({(2u << 16) | 19u, 2u});                             // %2 = OpTypeVoid
+    push({(3u << 16) | 33u, 3u, 2u});                         // %3 = OpTypeFunction %2
+    push({(5u << 16) | 54u, 2u, 1u, 0u, 3u});                 // %1 = OpFunction %2 None %3
+    push({(2u << 16) | 248u, 4u});                            // %4 = OpLabel
+    push({(1u << 16) | 253u});                                // OpReturn
+    push({(1u << 16) | 56u});                                 // OpFunctionEnd
+
+    std::vector<uint32_t> out;
+    REQUIRE(gpu::spirv_outputs_to_uint(in, out));
+    CHECK(out == in);
+}
+
