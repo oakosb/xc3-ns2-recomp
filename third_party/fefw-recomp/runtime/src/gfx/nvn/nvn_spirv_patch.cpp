@@ -264,8 +264,12 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
     bool decls_done = false;
     for (const Inst& n : insts) {
         if (n.at == first_type) res.insert(res.end(), decos.begin(), decos.end());
-        // the new vector and pointer types go in front of the first variable that uses one (every type precedes its users)
-        if (!decls_done && ((n.op == OpVariable && n.len >= 4 && in[n.at + 3] == StorageOutput && new_ptr.count(in[n.at + 2])) || n.op == OpFunction)) {
+        // The new vector and pointer types go in front of the first function: every global type and variable precedes it,
+        // so a type the new declarations refer to (an existing vec3 the shader narrows an output to) is defined above them.
+        // They used to go in front of the first output variable that uses one, which is not late enough: XC3 has
+        // fragment shaders whose output variables are declared before their vec3 type, and the driver then rejected
+        // the shader with "requires a previous definition" (20 pipelines of the six-target pass).
+        if (!decls_done && n.op == OpFunction) {
             res.insert(res.end(), decls.begin(), decls.end());
             decls_done = true;
         }
