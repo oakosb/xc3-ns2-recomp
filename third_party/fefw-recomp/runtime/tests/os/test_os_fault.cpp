@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The platform layer's own tests: fault handlers, guarded execution, files, strings, system and locale
 // (nxrt::os, include/nxrt/os.h). The other groups are in test_os.cpp and test_os_mem.cpp (same group).
+#include <cstdlib>
 #include "test_framework.h"
 
 #include "nxrt/os.h"
@@ -401,22 +402,15 @@ NXTEST(locale_and_time_zone) {
     const uint64_t utc = wall_filetime_100ns();
     uint64_t local = 0;
     CHECK(filetime_utc_to_local(utc, &local));
-    // The host's rule: the same instant read back as local wall-clock time agrees with the converted one.
-    int ly = 0, lmo = 0, ld = 0, lh = 0, lmi = 0, ls = 0, lms = 0;
-    local_time(&ly, &lmo, &ld, &lh, &lmi, &ls, &lms);
-    // local wall-clock (minutes since the epoch, by calendar arithmetic) of the converted FILETIME
-    auto days_from_civil = [](int y, int m, int d) {
-        y -= m <= 2;
-        const int era = (y >= 0 ? y : y - 399) / 400;
-        const unsigned yoe = static_cast<unsigned>(y - era * 400);
-        const unsigned doy = (153u * static_cast<unsigned>(m + (m > 2 ? -3 : 9)) + 2u) / 5u + static_cast<unsigned>(d) - 1u;
-        const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-        return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
-    };
-    const int64_t local_filetime_min = int64_t(local) / 10000000 / 60 - 62135596800ll / 60;   // minutes since 1970
-    const int64_t wall_min = days_from_civil(ly, lmo, ld) * 1440 + lh * 60 + lmi;
-    const int64_t d = local_filetime_min - wall_min;
-    CHECK(d * d <= 4);   // within a few minutes (the two reads are not the same instant)
+    // The host's rule: the local value is the UTC value shifted by the offset in force at that instant. The
+    // offset is read back from the host for the same instant, so the check does not depend on the machine's zone.
+    const int64_t diff_min = (static_cast<int64_t>(local) - static_cast<int64_t>(utc)) / 10000000 / 60;
+    std::tm ltm{};
+    const time_t now = time(nullptr);
+    CHECK(localtime_r(&now, &ltm) != nullptr);
+    const int64_t host_min = ltm.tm_gmtoff / 60;
+    CHECK_EQ(diff_min, host_min);
+    CHECK_EQ(diff_min, -static_cast<int64_t>(rule.bias_minutes) - (ltm.tm_isdst > 0 ? rule.daylight_bias_minutes : 0));
     int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, ms = 0;
     local_time(&year, &month, &day, &hour, &minute, &second, &ms);
     CHECK(year >= 2026);

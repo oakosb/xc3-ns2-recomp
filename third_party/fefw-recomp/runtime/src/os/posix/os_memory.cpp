@@ -68,7 +68,13 @@ uint32_t protect_from_prot(int prot) {
 
 static inline uint64_t round_up(uint64_t n, uint64_t unit) { return (n + unit - 1) & ~(unit - 1); }
 
-void mem_bump_generation() { g_map_generation.fetch_add(1, std::memory_order_release); }
+// The /proc/self/maps snapshot describes what this backend did NOT map (libraries, thread stacks, the executable),
+// and its cache key is time: it is re-read at most once a second. It used to be discarded on every mapping the
+// runtime itself made, which threw away the snapshot for every one of the ten thousand granules the game maps
+// while it sets up its address region, so each lookup of a not-yet-mapped granule re-read and re-parsed the whole
+// file. A mapping the runtime made is already in the segment table and never needs the file. Mappings made by
+// something else (a library loaded at run time, a new thread's stack) arrive within the second this allows.
+void mem_bump_generation() {}
 
 void mem_record(uint64_t base, uint64_t size, uint32_t state, uint32_t protect, uint32_t type, uint64_t alloc_base) {
     std::lock_guard<std::mutex> lk(g_mem_mu);
@@ -321,6 +327,12 @@ uint64_t vm_reserve(uint64_t addr, uint64_t size, uint32_t protect, bool top_dow
     const uint64_t base = uint64_t(p);
     {
         std::lock_guard<std::mutex> lk(g_mem_mu);
+        // Cut the range out of whatever record covers it first: a reservation is normally made inside a range the
+        // table already holds as free (the alias window is reserved whole at start and released before the game maps
+        // its granules into it). Writing the new segment over a free record that still spans it left two overlapping
+        // entries, and a query then depended on map order: it could miss the free record of the gap that follows and
+        // fall through to /proc/self/maps, which reported the gap as running to the top of the address space.
+        drop_locked(base, sz);
         Seg s;
         s.size = sz;
         s.state = kMemReserve;
@@ -471,6 +483,38 @@ bool vm_query(uint64_t addr, MemoryInfo* info) {
             info->protect = s.state == kMemCommit ? s.protect : (s.state == kMemReserve ? kPageNoAccess : 0);
             info->type = s.type;
             return true;
+        }
+        // Not inside a segment, but inside a range the table has seen: a reservation that was released leaves a
+        // free record, and the gap between two of the table's own ranges cannot hold anything the kernel would
+        // describe differently without the table knowing. Answering that from the table matters: the game maps its
+        // address region one 64 KiB granule at a time and asks whether the next granule is free before each one,
+        // and reading /proc/self/maps for that (a thousand lines by then) cost milliseconds per granule.
+        auto next = g_segs.upper_bound(addr);
+        if (next != g_segs.end() && next->first > addr) {
+            auto prev = next;
+            const bool have_prev = next != g_segs.begin();
+            if (have_prev) --prev;
+            // the gap lies between the end of the previous segment and the start of the next one; it is only
+            // known to the table when a released reservation or an earlier query has covered the address
+            bool covered = false;
+            if (have_prev) {
+                const Seg& ps = prev->second;
+                covered = ps.state == kMemFree && prev->first <= addr && addr < prev->first + ps.size;
+            }
+            if (!covered) {
+                // beyond the last of the table's ranges, inside the window the runtime reserved at start? no record:
+                // fall through to the kernel's map
+            } else {
+                info->base_address = addr;
+                info->allocation_base = 0;
+                info->allocation_protect = 0;
+                const uint64_t end = std::min(next->first, prev->first + prev->second.size);
+                info->region_size = end > addr ? end - addr : 0;
+                info->state = kMemFree;
+                info->protect = kPageNoAccess;
+                info->type = 0;
+                return true;
+            }
         }
     }
     // Not one of ours: a thread stack, the executable, a shared library. Read the kernel's map.
