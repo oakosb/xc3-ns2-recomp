@@ -27,6 +27,7 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
+#include "nxrt/game.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
@@ -287,14 +288,17 @@ void frame_timestamp(::Ctx* c) {   // (VideoFrame*, nn::TimeSpan* out): what clo
     const uint64_t fn = fn_get_ts();
     if (!fn) { A(0) = 0; return; }
     const uint64_t r = call_original(c, fn);
-    // When RenderThread (f_7100722ba0, lr 0x7100722bfc) drops a frame because its PTS is >40 ms behind the initial wall-clock
-    // anchor, a CPU decode (dav1d on 4K AV1) that has no pre-decoded backlog in d->ready cannot catch up by dropping frames and
-    // would otherwise drop 100% of remaining frames until the user pauses and unpausing sets player[+644]=1 (#35, #17).
-    // Setting player[+644]=1 here runs f_7100722ba0's own native clock re-anchor (f_7100724ee0) two instructions later.
+    // The movie renderer drops frames that miss the presentation window. After a load stalls playback,
+    // every frame can miss the old clock anchor. Ask the renderer to reset its clock on the next frame,
+    // using the same flag as its pause/resume path. Only the profiled caller keeps the player in x22.
+    const game::Info& title = game::info();
     const int drops = g_consecutive_drops.load(std::memory_order_relaxed);
-    if (drops > 0 && (!media_decoder_has_backlog() || drops >= 6)) {
+    if (title.movie_timestamp_return_offset && lr == title.main_base + title.movie_timestamp_return_offset &&
+        drops > 0 && (drops >= 6 || !media_decoder_has_backlog())) {
         const uint64_t player = c->x[22];
-        if (lr == 0x7100722bfcull && heap_address(player) && rd8(player + 819) == 1 && heap_address(rd64(player + 664))) {
+        const uint64_t ready = player + title.movie_clock_ready_offset;
+        if (player && mem::is_mapped(player + 644, 28) && mem::is_mapped(ready, 1) && rd8(ready) == 1 &&
+            mem::is_mapped(rd64(player + 664), sizeof(uint64_t))) {
             wr8(player + 644, 1);
             g_consecutive_drops.store(0, std::memory_order_relaxed);
             if (g_on && seen(g_any_seen, 0x5000, 40))

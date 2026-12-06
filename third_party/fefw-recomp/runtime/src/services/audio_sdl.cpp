@@ -262,8 +262,7 @@ void SdlSink::note_level(uint32_t q) {
         }
     } else if (submitted_frames_.load(std::memory_order_relaxed) > rate_ / 2) {
         // Dry: the lowest level there is.
-        uint32_t low = queue_low_frames_.load(std::memory_order_relaxed);
-        while (queue_low_frames_.compare_exchange_weak(low, 0, std::memory_order_relaxed)) {}
+        queue_low_frames_.store(0, std::memory_order_relaxed);
         if (!starved_.exchange(true)) underruns_.fetch_add(1, std::memory_order_relaxed);
     }
 }

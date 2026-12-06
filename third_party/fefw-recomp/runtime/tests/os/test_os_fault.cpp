@@ -281,10 +281,19 @@ NXTEST(utf8_round_trip) {
     const std::string utf8 = "abc \xC3\xA9\xE2\x82\xAC \xF0\x9F\x98\x80 z";   // ASCII, é, €, an emoji, z
     std::wstring wide;
     CHECK(utf8_to_wide(utf8, wide));
+#if defined(_WIN32)
+    // wchar_t is UTF-16 on Windows: the code point outside the BMP is a surrogate pair.
+    CHECK_EQ(wide.size(), size_t(11));
+    CHECK_EQ(uint32_t(wide[4]), 0xE9u);
+    CHECK_EQ(uint32_t(wide[5]), 0x20ACu);
+    CHECK_EQ(uint32_t(wide[7]), 0xD83Du);              // high surrogate of U+1F600
+    CHECK_EQ(uint32_t(wide[8]), 0xDE00u);              // low surrogate
+#else
     CHECK_EQ(wide.size(), size_t(10));                 // one wchar_t per code point
     CHECK_EQ(uint32_t(wide[4]), 0xE9u);
     CHECK_EQ(uint32_t(wide[5]), 0x20ACu);
     CHECK_EQ(uint32_t(wide[7]), 0x1F600u);             // a 4-byte sequence: one code point
+#endif
     std::string back;
     CHECK(wide_to_utf8(wide, back));
     CHECK(back == utf8);
@@ -392,13 +401,22 @@ NXTEST(locale_and_time_zone) {
     const uint64_t utc = wall_filetime_100ns();
     uint64_t local = 0;
     CHECK(filetime_utc_to_local(utc, &local));
-    const int64_t diff_min = int64_t(local) / 10000000 / 60 - int64_t(utc) / 10000000 / 60;   // 100 ns -> minutes (signed)
-    // The rule the host applies to this very instant: the local offset localtime reports for it.
-    const time_t now = time(nullptr);
-    std::tm lt{};
-    localtime_r(&now, &lt);
-    const int64_t host_min = lt.tm_gmtoff / 60;
-    CHECK(diff_min == host_min || (diff_min - host_min) * (diff_min - host_min) <= 1);   // within a minute's rounding
+    // The host's rule: the same instant read back as local wall-clock time agrees with the converted one.
+    int ly = 0, lmo = 0, ld = 0, lh = 0, lmi = 0, ls = 0, lms = 0;
+    local_time(&ly, &lmo, &ld, &lh, &lmi, &ls, &lms);
+    // local wall-clock (minutes since the epoch, by calendar arithmetic) of the converted FILETIME
+    auto days_from_civil = [](int y, int m, int d) {
+        y -= m <= 2;
+        const int era = (y >= 0 ? y : y - 399) / 400;
+        const unsigned yoe = static_cast<unsigned>(y - era * 400);
+        const unsigned doy = (153u * static_cast<unsigned>(m + (m > 2 ? -3 : 9)) + 2u) / 5u + static_cast<unsigned>(d) - 1u;
+        const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+        return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+    };
+    const int64_t local_filetime_min = int64_t(local) / 10000000 / 60 - 62135596800ll / 60;   // minutes since 1970
+    const int64_t wall_min = days_from_civil(ly, lmo, ld) * 1440 + lh * 60 + lmi;
+    const int64_t d = local_filetime_min - wall_min;
+    CHECK(d * d <= 4);   // within a few minutes (the two reads are not the same instant)
     int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, ms = 0;
     local_time(&year, &month, &day, &hour, &minute, &second, &ms);
     CHECK(year >= 2026);

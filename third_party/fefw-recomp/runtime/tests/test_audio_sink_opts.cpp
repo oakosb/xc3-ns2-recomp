@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The audio sink options: the WAV writer and the tee sink behind [audio] wav_dump (src/services/audio_wav.cpp), the master volume
-// and the output device listing (src/services/audio_devices.cpp). No real output device is opened here.
+// and the output device listing (src/services/audio_devices.cpp). The underrun test uses SDL's dummy driver.
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -9,9 +10,11 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "nxrt/audio_sink.h"
+#include "os_test_util.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(svc_audio_sink_opts)
@@ -114,6 +117,30 @@ bool samples_equal(const std::vector<uint8_t>& b, size_t offset, const std::vect
 }
 
 }  // namespace
+
+NXTEST_CHILD(sdl_queue_underrun) {
+    nxtest::set_env("SDL_AUDIO_DRIVER", "dummy");
+    auto sink = nxrt::audio::make_sdl_sink();
+    if (!sink->open(kRate, 2)) return 1;
+
+    constexpr uint32_t frames = kRate / 2 + 1024;
+    const std::vector<int16_t> pcm(frames * 2, 0);
+    if (sink->write(pcm.data(), frames) != frames) return 2;
+
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (sink->queued_frames() != 0) {
+        if (std::chrono::steady_clock::now() >= deadline) return 3;
+        std::this_thread::sleep_for(10ms);
+    }
+    const auto stats = sink->stats();
+    if (stats.queued_low_frames != 0 || stats.underruns != 1) return 4;
+    return sink->write(pcm.data(), 1024) == 1024 ? 0 : 5;
+}
+
+NXTEST(sdl_queue_recovers_after_underrun) {
+    CHECK_EQ(nxtest::run_child("sdl_queue_underrun", {}, 5000), 0);
+}
 
 NXTEST(wav_stereo_header_and_samples) {
     const std::string path = temp_wav("stereo");

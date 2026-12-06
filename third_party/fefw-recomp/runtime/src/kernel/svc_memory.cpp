@@ -833,7 +833,7 @@ void map_physical_memory(::Ctx* c) {
             // Write watch: the write tracker reads which pages the CPU wrote (os::write_watch_poll) instead of making them read-only; a
             // protection change under a live GPU import of these pages hung the NVIDIA GPU once the CPU and GPU overlapped (write_watch.cpp).
             // The granule is reserved here and armed once its first pages are committed (below).
-            if (os::vm_reserve(g, kGranule, os::kPageReadWrite) != g) {
+            if (os::vm_reserve(g, kGranule, os::kPageReadWrite, false, /*write_watch*/ true) != g) {
                 NXLOG_E(kTag, "MapPhysicalMemory: reserving %llx failed, error %lu", U(g), static_cast<unsigned long>(os::last_error()));
                 svc_ret(c, kernel::kOutOfMemory);
                 return;

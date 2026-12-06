@@ -176,7 +176,11 @@ void guard_loop(Settings s) {
 uint64_t memguard_footprint() {
     os::ProcessMemory pm{};
     if (!os::process_memory_info(&pm)) return 0;
-    return pm.private_bytes;
+    // The commit charge is what the host really holds for this process. PrivateUsage would be the same number on
+    // Windows, but a Windows emulation layer reports the whole reserved address space there (the runtime reserves
+    // 128 GiB for the guest's alias window and the SDK maps a 60 GiB address region inside it), which reads as a
+    // 669 GB footprint and trips the limit before the first frame. PagefileUsage is the charged commit in both.
+    return pm.pagefile_usage ? pm.pagefile_usage : pm.private_bytes;
 }
 
 void memguard_set_discount(uint64_t (*gpu_bytes)()) { g_discount.store(gpu_bytes); }

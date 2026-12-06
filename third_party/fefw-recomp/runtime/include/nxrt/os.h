@@ -250,7 +250,9 @@ struct MemoryInfo {          // MEMORY_BASIC_INFORMATION
 };
 // `addr` 0 picks the address. Reserve: address space only, no pages. Commit: pages, readable per `protect`.
 // Returns the base address or 0 (last_error says why). A commit at an address inside a reservation commits there.
-uint64_t vm_reserve(uint64_t addr, uint64_t size, uint32_t protect = kPageNoAccess, bool top_down = false);
+// `write_watch`: the pages will be armed with write_watch_arm (Windows needs the flag on the reservation:
+// MEM_WRITE_WATCH; Linux records it and needs nothing from the mapping).
+uint64_t vm_reserve(uint64_t addr, uint64_t size, uint32_t protect = kPageNoAccess, bool top_down = false, bool write_watch = false);
 bool vm_commit(uint64_t addr, uint64_t size, uint32_t protect);
 bool vm_decommit(uint64_t addr, uint64_t size);
 // Releases the whole reservation that contains `addr` (MEM_RELEASE semantics: size is ignored).

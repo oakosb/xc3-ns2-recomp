@@ -52,10 +52,10 @@ const game::Info& core_info() {
     static const game::Info info = [] {
         game::Info g = data_info();
         g.title_defaults = &title_defaults;
-        // XC3's movies are AV1 .webm (romfs/movie/mv*.webm, plus the DLC's in dlc0x/movie/), and the game's player
-        // takes movie::VideoDecoder from its movie module, exactly as XC2 does; the host one (media/movie_vdec.cpp,
-        // dav1d) hands it CPU frames. Without this flag those movies fail to open and the player aborts.
+        // The game's movie module takes decoded frames from the host codec. The opening uses VP9 on libvpx.
         g.movie_video_decoder = true;
+        g.movie_timestamp_return_offset = 0xf9d01c;
+        g.movie_clock_ready_offset = 811;
         return g;
     }();
     return info;

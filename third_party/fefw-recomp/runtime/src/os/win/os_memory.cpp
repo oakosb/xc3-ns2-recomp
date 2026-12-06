@@ -11,13 +11,19 @@ namespace nxrt::os {
 
 static DWORD mem_protect(uint32_t protect) { return DWORD(protect); }
 
-uint64_t vm_reserve(uint64_t addr, uint64_t size, uint32_t protect, bool top_down) {
+uint64_t vm_reserve(uint64_t addr, uint64_t size, uint32_t protect, bool top_down, bool write_watch) {
     if (size == 0) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        SetLastError(kErrorInvalidParameter);
         return 0;
     }
-    DWORD flags = MEM_RESERVE | (top_down ? MEM_TOP_DOWN : 0);
+    DWORD flags = MEM_RESERVE | (write_watch ? MEM_WRITE_WATCH : 0) | (top_down ? MEM_TOP_DOWN : 0);
     void* p = VirtualAlloc(reinterpret_cast<LPVOID>(addr), SIZE_T(size), flags, mem_protect(protect));
+    if (!p) {
+        // The address is taken, or there is no room: what the caller needs to know is that the reservation did not
+        // happen (the contract's code), not which Win32 error VirtualAlloc chose.
+        SetLastError(kErrorNotEnoughMemory);
+        return 0;
+    }
     return uint64_t(p);
 }
 
@@ -58,7 +64,9 @@ bool vm_query(uint64_t addr, MemoryInfo* info) {
     info->allocation_protect = mbi.AllocationProtect;
     info->region_size = uint64_t(mbi.RegionSize);
     info->state = mbi.State;
-    info->protect = mbi.Protect;
+    // VirtualQuery reports no protection for a reserved (MEM_RESERVE) region and for free memory; the contract is
+    // a kPage* value, and a reserved page is one the guest cannot access.
+    info->protect = mbi.State == kMemReserve ? kPageNoAccess : (mbi.State == kMemFree ? 0 : mbi.Protect);
     info->type = mbi.Type;
     return true;
 }

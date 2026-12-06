@@ -197,9 +197,12 @@ WaitResult wait_any(void* const* handles, size_t n, uint32_t timeout_ms, size_t*
             }
         }
         if (again) continue;
-        int wait_ms = int(std::min<int64_t>(INT32_MAX, (deadline - now + 999999) / 1000000));
-        if (fds.empty()) wait_ms = std::min(wait_ms, 1);   // only named objects: poll their files
-        const int rc = poll(fds.data(), nfds_t(fds.size()), wait_ms);
+        // The wait ends at the deadline to the nanosecond (ppoll takes a timespec): a millisecond-rounded timeout
+        // made every short timer wait up to a whole millisecond too long, and the frame limiter started each 60 Hz
+        // frame about half a millisecond late.
+        timespec ts{static_cast<time_t>((deadline - now) / 1000000000ll), static_cast<long>((deadline - now) % 1000000000ll)};
+        if (fds.empty()) { ts.tv_sec = 0; ts.tv_nsec = std::min<long>(ts.tv_nsec, 1000000L); }   // only named objects: poll their files
+        const int rc = ppoll(fds.data(), nfds_t(fds.size()), &ts, nullptr);
         if (rc < 0 && errno != EINTR) {
             posix_detail::set_error_from_errno(errno);
             return WaitResult::Failed;

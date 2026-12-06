@@ -299,7 +299,7 @@ uint64_t mem_alloc_end(uint64_t addr, uint64_t alloc_base) {
 
 // ---- private memory -------------------------------------------------------------------------------------------------
 
-uint64_t vm_reserve(uint64_t addr, uint64_t size, uint32_t protect, bool top_down) {
+uint64_t vm_reserve(uint64_t addr, uint64_t size, uint32_t protect, bool top_down, bool write_watch) {
     using namespace posix_detail;
     if (size == 0) {
         set_last_error(kErrorInvalidParameter);
@@ -311,6 +311,7 @@ uint64_t vm_reserve(uint64_t addr, uint64_t size, uint32_t protect, bool top_dow
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
     if (want) flags |= MAP_FIXED_NOREPLACE;
     (void)top_down;
+    (void)write_watch;   // soft-dirty bits need nothing from the mapping
     void* p = mmap(reinterpret_cast<void*>(want), sz, PROT_NONE, flags, -1, 0);
     if (p == MAP_FAILED) {
         // EEXIST: the place is taken. What the caller needs to know is that the reservation did not happen.
