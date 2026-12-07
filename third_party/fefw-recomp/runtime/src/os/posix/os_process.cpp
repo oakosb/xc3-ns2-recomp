@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,7 @@
 namespace fs = std::filesystem;
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -116,6 +118,67 @@ bool system_memory_status(MemoryStatus* out) {
     return true;
 }
 
+// The private commit, from /proc/self/smaps_rollup. Reading that file walks every one of the process's mappings, and a recomp's
+// address space is enormous and extremely fragmented (33 GiB over ~700k mappings here: the guest's 1 TiB sparse memfd reservations
+// plus the driver's own), so one read costs ~38 ms on this machine. The memory guard polls this 4x a second and used to pay it every
+// time, and the test tools' per-frame trace paid it every 30 frames. Cache it: the value moves by megabytes, not gigabytes, so a
+// two-second-old reading is as good for a 16 GB guard as a fresh one, and a caller in between gets the statm estimate.
+namespace {
+struct PrivateSample {
+    uint64_t bytes = 0;
+    int64_t at_ns = 0;
+};
+PrivateSample g_private_cache;
+std::mutex g_private_mu;
+
+int64_t private_cache_ns() {
+    // This file is the bottom of the platform layer (nxrt_os does not link nxrt), so the interval is an environment variable
+    // rather than a [memory] key: NXRT_SMAPS_ROLLUP_MS (default 2000, 0 = 2000 as well, since reading it every call is the cost).
+    static const int64_t s = [] {
+        const char* e = std::getenv("NXRT_SMAPS_ROLLUP_MS");
+        const int64_t ms = e && *e ? std::atoll(e) : 2000;
+        return (ms <= 0 ? 2000 : ms) * 1000000;
+    }();
+    return s;
+}
+
+int64_t now_ns_steady() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// The exact private bytes (Private_Clean + Private_Dirty + Swap), read from smaps_rollup and cached for [memory] smaps_rollup_ms.
+bool private_bytes_exact(uint64_t* out) {
+    const int64_t now = now_ns_steady();
+    {
+        std::lock_guard<std::mutex> lk(g_private_mu);
+        if (g_private_cache.bytes && now - g_private_cache.at_ns < private_cache_ns()) {
+            *out = g_private_cache.bytes;
+            return true;
+        }
+    }
+    FILE* g = fopen("/proc/self/smaps_rollup", "r");
+    if (!g) return false;
+    char line[256];
+    unsigned long long priv = 0, rss = 0, swap = 0;
+    while (fgets(line, sizeof line, g)) {
+        unsigned long long v = 0;
+        if (sscanf(line, "Private_Clean: %llu kB", &v) == 1) priv += v;
+        if (sscanf(line, "Private_Dirty: %llu kB", &v) == 1) priv += v;
+        if (sscanf(line, "Rss: %llu kB", &v) == 1) rss = v;
+        if (sscanf(line, "Swap: %llu kB", &v) == 1) swap = v;
+    }
+    fclose(g);
+    if (!rss && !priv && !swap) return false;
+    {
+        std::lock_guard<std::mutex> lk(g_private_mu);
+        g_private_cache.bytes = (priv + swap) * 1024;
+        g_private_cache.at_ns = now;
+    }
+    *out = (priv + swap) * 1024;
+    return true;
+}
+}  // namespace
+
 bool process_memory_info(ProcessMemory* out) {
     if (!out) return false;
     *out = ProcessMemory();
@@ -126,26 +189,12 @@ bool process_memory_info(ProcessMemory* out) {
         if (fscanf(f, "%lu %lu %lu %lu %lu %lu", &size, &resident, &shared, &text, &lib, &data) >= 6) {
             out->working_set = uint64_t(resident) * uint64_t(ps);
             // The private bytes: what is resident and not shared with another process, plus the swapped-out
-            // private pages (smaps_rollup gives both exactly where it exists).
-            bool exact = false;
-            if (FILE* g = fopen("/proc/self/smaps_rollup", "r")) {
-                char line[256];
-                unsigned long long priv = 0, rss = 0, swap = 0;
-                while (fgets(line, sizeof line, g)) {
-                    unsigned long long v = 0;
-                    if (sscanf(line, "Private_Clean: %llu kB", &v) == 1) priv += v;
-                    if (sscanf(line, "Private_Dirty: %llu kB", &v) == 1) priv += v;
-                    if (sscanf(line, "Rss: %llu kB", &v) == 1) rss = v;
-                    if (sscanf(line, "Swap: %llu kB", &v) == 1) swap = v;
-                }
-                fclose(g);
-                if (rss || priv || swap) {
-                    exact = true;
-                    out->private_bytes = (priv + swap) * 1024;
-                    out->peak_pagefile_usage = out->private_bytes;
-                }
-            }
-            if (!exact) {
+            // private pages (smaps_rollup gives both exactly; it is cached, see private_bytes_exact).
+            uint64_t exact_bytes = 0;
+            if (private_bytes_exact(&exact_bytes)) {
+                out->private_bytes = exact_bytes;
+                out->peak_pagefile_usage = out->private_bytes;
+            } else {
                 out->private_bytes = uint64_t(data) * uint64_t(ps);
                 out->peak_pagefile_usage = out->private_bytes;
             }

@@ -681,7 +681,18 @@ namespace {
 
 enum class MirrorMode { Off, On };
 constexpr uint64_t kPageBytes = 4096;
-constexpr uint64_t kMaxBindPages = (64ull << 20) / kPageBytes;      // a binding over more than 64 MiB stays in the pool
+// [nvn] mirror_bind_max_mb (default 64): a binding larger than this stays in the pool instead of being served from the copy.
+// XC3's prologue cutscene binds two 100 MiB vertex storage buffers on every character draw. They used to exceed the cap and
+// escape to live guest memory, which is what forces [nvn] present_ahead = 0 for the whole title (the comment in xc3_boot.cpp
+// says so): a guest a frame ahead would overwrite the bytes the GPU is still reading. With the cap raised past 100 MiB those
+// binds come from the copy like every other buffer, so a frame of lead is safe again.
+uint64_t max_bind_pages() {
+    static const uint64_t s = [] {
+        const int64_t mb = std::clamp<int64_t>(config_get_int("nvn", "mirror_bind_max_mb", 64), 64, 1024);
+        return (static_cast<uint64_t>(mb) << 20) / kPageBytes;
+    }();
+    return s;
+}
 constexpr uint64_t kCopyBudget = 64ull << 20;                        // bytes copied per submission at most (an area load can want hundreds of MiB)
 constexpr uint8_t kHotHits = 2;                                      // two copies in a row overwritten before any draw read them: the page is hot ...
 constexpr uint32_t kHotHold = 600;                                   // ... and is not copied for 600 presents, twice that the next time, ...
@@ -1452,7 +1463,7 @@ BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool
     // hand-written chain did: after the page cap, before the chunk lookup.
     VkBuffer cb = VK_NULL_HANDLE;
     const BindPlan plan = plan_bind(poff, size, out.avail, m ? m->pool_bytes : 0, m ? m->npages : 0, kPageBytes,
-                                    granule_bytes(), mirror_capture_overlap(), kMaxBindPages,
+                                    granule_bytes(), mirror_capture_overlap(), max_bind_pages(),
                                     [&](uint64_t first) { cb = mirror_chunk(*m, first); return cb != VK_NULL_HANDLE; });
     if (!plan.ok()) {
         switch (plan.escape) {
@@ -1798,7 +1809,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
     if (!g_mirror_on) return out;
     if (!out.ok || !pg || !size) { g_use_skip[use % 3]++; g_skip_why[0]++; return out; }
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
-    if (last - first + 1 > kMaxBindPages) { g_use_skip[use % 3]++; g_skip_why[1]++; return out; }
+    if (last - first + 1 > max_bind_pages()) { g_use_skip[use % 3]++; g_skip_why[1]++; return out; }
     Mirror* m = mirror_for(pg, mp);
     if (!m || last >= m->npages) { g_use_skip[use % 3]++; g_skip_why[2]++; return out; }
     const uint64_t chunk_pages = granule_bytes() / kPageBytes;
@@ -1904,7 +1915,7 @@ MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size) {
     const BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff);
     if (!out.ok || !pg) return s;
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
-    if (last - first + 1 > kMaxBindPages) return s;
+    if (last - first + 1 > max_bind_pages()) return s;
     Mirror* m = mirror_for(pg, mp);
     if (!m || last >= m->npages) return s;
     const uint64_t chunk_pages = granule_bytes() / kPageBytes;
@@ -1952,7 +1963,7 @@ bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64
     Mirror& m = *pg->mirror;
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
     const uint64_t chunk_pages = granule_bytes() / kPageBytes;
-    if (last >= m.npages || last - first + 1 > kMaxBindPages || first / chunk_pages != last / chunk_pages) return false;
+    if (last >= m.npages || last - first + 1 > max_bind_pages() || first / chunk_pages != last / chunk_pages) return false;
     const VkBuffer chunk = mirror_chunk(m, first);
     if (!chunk) return false;
     uint64_t src_base = 0;
@@ -2552,7 +2563,7 @@ bool out_servable(uint64_t addr, uint64_t size) {
     const Mirror& m = *pg->mirror;
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
     const uint64_t chunk_pages = granule_bytes() / kPageBytes;
-    if (last >= m.npages || last - first + 1 > kMaxBindPages || first / chunk_pages != last / chunk_pages) return false;
+    if (last >= m.npages || last - first + 1 > max_bind_pages() || first / chunk_pages != last / chunk_pages) return false;
     if (!m.chunks[static_cast<size_t>(first / chunk_pages)].buffer) return false;
     return range_valid(m, first, last - first + 1) || new_servable(m, first, last);
 }

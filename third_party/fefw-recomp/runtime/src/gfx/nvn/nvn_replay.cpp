@@ -3609,6 +3609,62 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
     }
     if (use_tpl) {
         if (const VkDescriptorSet hit = g_set_cache.find(key)) { ++g_rs.set_hits; return hit; }
+        if (rs_on()) {   // replay_stats: what differs from the last set made for this layout (the template path's own census)
+            struct D { uint32_t binding, type; uint64_t a, b, c; };
+            static std::unordered_map<VkDescriptorSetLayout, std::vector<D>> last;
+            static std::vector<D> cur;                       // reused: the stats line must not allocate per miss
+            cur.clear();
+            const std::vector<uint32_t>& bidx = pl.set_binding_idx[set];
+            for (uint32_t i = 0; i < tpl_idx && i < bidx.size(); ++i) {
+                const BindingDesc& db = pl.bindings[bidx[i]];
+                D d{db.binding, static_cast<uint32_t>(db.type), 0, 0, 0};
+                if (db.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || db.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+                    d.a = reinterpret_cast<uint64_t>(tpl_slots[i].buf.buffer);
+                    d.b = tpl_slots[i].buf.offset;
+                    d.c = tpl_slots[i].buf.range;
+                } else if (db.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                    d.a = reinterpret_cast<uint64_t>(tpl_slots[i].img.imageView);
+                    d.b = reinterpret_cast<uint64_t>(tpl_slots[i].img.sampler);
+                    d.c = tpl_slots[i].img.imageLayout;
+                } else {
+                    d.a = reinterpret_cast<uint64_t>(tpl_slots[i].texel);
+                }
+                cur.push_back(d);
+            }
+            std::vector<D>& l = last[pl.sets[set]];
+            if (l.size() != cur.size()) ++g_rs.miss_first;
+            else {
+                bool ofs = false, buf = false, tex = false, other = false;
+                for (size_t i = 0; i < cur.size(); ++i) {
+                    const D& x = cur[i]; const D& y = l[i];
+                    if (x.binding != y.binding || x.type != y.type) { other = true; continue; }
+                    if (x.a == y.a && x.b == y.b && x.c == y.c) continue;
+                    if (x.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || x.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                        (x.a == y.a ? ofs : buf) = true;          // same buffer, new offset: the upload ring moved
+                    else if (x.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) tex = true;
+                    else other = true;
+                }
+                if (other) ++g_rs.miss_other;
+                else if (tex) ++g_rs.miss_tex;
+                else if (buf) ++g_rs.miss_ubo;
+                else if (ofs) {
+                    ++g_rs.miss_uboofs;
+                    static const bool setkey_dbg = std::getenv("NXRT_SETKEY_DBG") != nullptr;   // cached: getenv per miss is not free
+                    if (setkey_dbg) {   // which set/binding/type moved its offset, and to what
+                        for (size_t i = 0; i < cur.size(); ++i) {
+                            const D& x = cur[i]; const D& y = l[i];
+                            if (x.a != y.a || x.b != y.b || x.c != y.c)
+                                NXLOG_W("nvn.setkey", "set %u binding %u type %u: offset %llu -> %llu (buffer %llx, range %llu)",
+                                        set, x.binding, x.type, static_cast<unsigned long long>(y.b),
+                                        static_cast<unsigned long long>(x.b), static_cast<unsigned long long>(x.a),
+                                        static_cast<unsigned long long>(x.c));
+                        }
+                    }
+                }
+                else ++g_rs.miss_first;        // the same set as the last one (a new submission, or a re-used entry)
+            }
+            l.assign(cur.begin(), cur.end());
+        }
         VkDescriptorSet ds = F->alloc_set(pl.sets[set]);
         if (!ds) return VK_NULL_HANDLE;
         g_rs.set_writes += tpl_idx;
