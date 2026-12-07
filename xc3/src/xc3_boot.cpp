@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -58,6 +59,7 @@
 #include "nxrt/runtime.h"
 #include "nxrt/services_api.h"
 #include "nxrt/svc.h"
+#include "xc3_prompts.h"
 
 #include <nxrecomp/ctx.h>
 
@@ -244,6 +246,16 @@ int main(int argc, char **argv) {
 
     // The game boundary: identity, title facts, play-mode frame hook and XC3 defaults. Before nxrt::init, which reads them.
     nxrt_register_game_xc3ns2();
+    // Keep nvn-render on P-cores (apart from main's physical core) so hybrid CPUs do not spill replay onto E-cores.
+    // Must be set via env before nxrt::init(), because nxrt::init() calls config_load_file() (clearing config_set)
+    // and then starts install_host_placement(). Override with NXRT_SCHED_RENDER_PLACE=off.
+    if (!std::getenv("NXRT_SCHED_RENDER_PLACE")) {
+#ifdef _WIN32
+        _putenv_s("NXRT_SCHED_RENDER_PLACE", "apart");
+#else
+        setenv("NXRT_SCHED_RENDER_PLACE", "apart", 0);
+#endif
+    }
 
     nxrt::InitOptions opt;
     opt.log_path = logp.empty() ? nullptr : logp.c_str();
@@ -261,9 +273,6 @@ int main(int argc, char **argv) {
     if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "auto");
     // Keep graphics-stage storage writes in the mirror copy (same as XC2 NS2): avoids ~70-115 MiB / 10 s GPU->CPU writeback.
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
-    // Keep nvn-render on P-cores (apart from main's physical core) so hybrid CPUs do not spill replay onto E-cores.
-    if (!nxrt::config_has("sched", "render_place")) nxrt::config_set("sched", "render_place", "apart");
-    if (!nxrt::config_has("am", "resolution")) nxrt::config_set("am", "resolution", "1920x1080");
     if (!nxrt::config_has("upscale", "render_quality")) nxrt::config_set("upscale", "render_quality", "native");
 #ifndef _WIN32
     // Issue #49 (vkGetPipelineCacheData crash on Intel igvk64) is Windows-only; on Linux Mesa ANV
@@ -278,24 +287,27 @@ int main(int argc, char **argv) {
     std::unique_ptr<nxrt::gfx::Device> gfx_device;
     std::unique_ptr<nxrt::gfx::Renderer> gfx_renderer;
     nxrt::nvn::install();
+    int boot_win_w = 1920, boot_win_h = 1080;
     if (!headless) {
         nxrt::platform::init();
         nxrt::platform::WindowDesc wd;
         wd.title = nxrt::game::info().title;
+        const bool start_fullscreen = (play_disp.window_mode == "borderless" || play_disp.window_mode == "exclusive");
         int win_w = static_cast<int>(nxrt::config_get_int("gfx", "window_width", 0));
         int win_h = static_cast<int>(nxrt::config_get_int("gfx", "window_height", 0));
-        if (win_w <= 0 || win_h <= 0) {
-            if (play_disp.width >= 320 && play_disp.height >= 240) {
-                win_w = static_cast<int>(play_disp.width);
-                win_h = static_cast<int>(play_disp.height);
-            } else {
-                // the primary display's desktop size
-                if (!nxrt::platform::display_size(0, &win_w, &win_h) || win_w < 320 || win_h < 240) { win_w = 1280; win_h = 720; }
-            }
+        if (!start_fullscreen && (win_w <= 0 || win_h <= 0) && play_disp.width >= 320 && play_disp.height >= 240) {
+            win_w = static_cast<int>(play_disp.width);
+            win_h = static_cast<int>(play_disp.height);
         }
+        if (start_fullscreen || win_w <= 0 || win_h <= 0) {
+            // the primary display's desktop size
+            if (!nxrt::platform::display_size(0, &win_w, &win_h) || win_w < 320 || win_h < 240) { win_w = 1280; win_h = 720; }
+        }
+        boot_win_w = win_w;
+        boot_win_h = win_h;
         wd.width = win_w;
         wd.height = win_h;
-        NXLOG_I("boot", "window %dx%d", win_w, win_h);
+        NXLOG_I("boot", "window %dx%d (%s)", win_w, win_h, play_disp.window_mode.c_str());
         if (!nxrt::platform::create_window(wd)) die("cannot create the window");
     }
     {
@@ -324,6 +336,40 @@ int main(int argc, char **argv) {
         rd.headless_height = 720;
         gfx_renderer = nxrt::gfx::Renderer::create(*gfx_device, rd, &err);
         if (!gfx_renderer) die("renderer: %s", err.c_str());
+        if (!headless) {
+            nxrt::platform::pump_events(false, 0);
+            int px_w = 0, px_h = 0;
+            nxrt::platform::pixel_size(&px_w, &px_h);
+            if (px_w >= 320 && px_h >= 240 && (px_w != boot_win_w || px_h != boot_win_h)) {
+                NXLOG_I("boot", "window actual client size %dx%d", px_w, px_h);
+                boot_win_w = px_w;
+                boot_win_h = px_h;
+            }
+        }
+        if (!nxrt::config_has("am", "resolution")) {
+            const std::string uw_fallback = nxrt::config_get_str("xc2", "ultrawide", "auto");
+            const std::string uw_cfg = nxrt::config_get_str("xc3", "ultrawide", uw_fallback.c_str());
+            const bool uw_off = (uw_cfg == "off" || uw_cfg == "0" || uw_cfg == "false" || uw_cfg == "OFF" || uw_cfg == "FALSE");
+            const double asp = (boot_win_h > 0) ? static_cast<double>(boot_win_w) / static_cast<double>(boot_win_h) : (16.0 / 9.0);
+            if (!headless && !uw_off && boot_win_w >= 640 && boot_win_h >= 480 && (asp > 1.85 || asp < 1.72)) {
+                double tw = static_cast<double>(boot_win_w), th = static_cast<double>(boot_win_h);
+                if (th < 1080.0 && tw < 1920.0) {
+                    const double up = 1080.0 / th;
+                    tw *= up;
+                    th = 1080.0;
+                }
+                if (tw > 3840.0) { th *= 3840.0 / tw; tw = 3840.0; }
+                if (th > 2160.0) { tw *= 2160.0 / th; th = 2160.0; }
+                const int uw_w = std::clamp<int>((static_cast<int>(std::llround(tw)) + 8) & ~15, 640, 3840);
+                const int uw_h = std::clamp<int>((static_cast<int>(std::llround(th)) + 4) & ~7, 720, 2160);
+                char res_buf[32];
+                std::snprintf(res_buf, sizeof res_buf, "%dx%d", uw_w, uw_h);
+                nxrt::config_set("am", "resolution", res_buf);
+                NXLOG_I("xc3", "ultrawide: auto [am] resolution = %s (window %dx%d, aspect %.3f)", res_buf, boot_win_w, boot_win_h, asp);
+            } else {
+                nxrt::config_set("am", "resolution", "1920x1080");
+            }
+        }
         nxrt::nvn::BackendDesc bd;
         bd.device = gfx_device.get();
         bd.renderer = gfx_renderer.get();
@@ -598,6 +644,7 @@ int main(int argc, char **argv) {
             std::_Exit(0);
         }).detach();
     }
+    if (!headless) xc3::prompts::start_watcher();
     nxrt::dispatch_call(ctx, entry);
     NXLOG_I("boot", "the entry function returned (x0 = 0x%llx)", static_cast<unsigned long long>(ctx->x[0]));
     nxrt::kernel::main_thread_release();

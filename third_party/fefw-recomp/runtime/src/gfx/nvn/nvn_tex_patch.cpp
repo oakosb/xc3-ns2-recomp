@@ -102,7 +102,8 @@ bool guest_texture_info(const void* guest, GuestTexInfo* out) {
 
 namespace {
 
-bool patch(Texture* t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba, std::vector<uint8_t>* saved) {
+bool patch(Texture* t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba, std::vector<uint8_t>* saved,
+           int bc7_quality = -1) {
     if (!t || !rgba) return false;
     const uint32_t n = rect_levels(t, x, y, w, h);
     if (n == 0) return false;
@@ -113,7 +114,7 @@ bool patch(Texture* t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uin
         if (l) img = half(img, lw * 2, lh * 2);
         std::vector<uint8_t> enc(static_cast<size_t>(lw / 4) * (lh / 4) * 16);
         a2b_options opt{};
-        opt.quality = A2B_DEFAULT_QUALITY;
+        opt.quality = bc7_quality >= 0 ? bc7_quality : A2B_DEFAULT_QUALITY;
         opt.threads = 1;
         opt.allow_opaque_mode6 = 0;
         if (a2b_encode_bc7(lw, lh, img.data(), &opt, enc.data(), enc.size(), nullptr) != A2B_OK) return false;
@@ -466,6 +467,75 @@ bool texture_read_bc7_level(const void* guest, uint32_t level, std::vector<uint8
     if (width) *width = lw;
     if (height) *height = lh;
     return ok;
+}
+
+std::vector<uint32_t> texture_find_by_hash(int nvn_format, uint32_t width, uint32_t height, uint64_t prefix_hash,
+                                           size_t prefix_size, const std::vector<uint32_t>* skip) {
+    struct Want { int fmt; uint32_t w, h; const std::vector<uint32_t>* skip; } want{nvn_format, width, height, skip};
+    auto pred = [](const Texture& t, void* u) {
+        const Want& wt = *static_cast<const Want*>(u);
+        if (!block4(t) || (wt.fmt != 0 && t.fmt->nvn != wt.fmt) || static_cast<uint32_t>(t.b.width) != wt.w ||
+            static_cast<uint32_t>(t.b.height) != wt.h)
+            return false;
+        return !wt.skip || std::find(wt.skip->begin(), wt.skip->end(), t.id) == wt.skip->end();
+    };
+    std::vector<uint32_t> out;
+    if (!prefix_size) return out;
+    for (const Ref<Texture>& r : nvn::be::texture_registry_collect(pred, &want)) {
+        const Texture* t = r.get();
+        if (t->storage_size < prefix_size) continue;
+        const uint8_t* p = static_cast<const uint8_t*>(t->mem);
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < prefix_size; ++i) h = (h ^ p[i]) * 0x100000001b3ull;
+        if (h == prefix_hash) out.push_back(t->id);
+    }
+    return out;
+}
+
+bool texture_read_bc7_mip_blocks(uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, std::vector<uint8_t>* blocks) {
+    Ref<Texture> r = texture_by_id(id);
+    if (!r || !blocks || !is_bc7(*r)) return false;
+    const uint32_t n = rect_levels(r.get(), x, y, w, h);
+    if (n == 0) return false;
+    blocks->clear();
+    bool ok = true;
+    for (uint32_t l = 0; l < n && ok; ++l) {
+        const uint32_t lw = w >> l, lh = h >> l, lx = x >> l, ly = y >> l;
+        const size_t row = static_cast<size_t>(lw / 4) * 16;
+        ok = with_level(r.get(), l, lx, ly, lw, lh, false, [&](uint8_t* lin, size_t stride) {
+            for (uint32_t by = 0; by < lh / 4; ++by) {
+                const uint8_t* src = lin + (ly / 4 + by) * stride + static_cast<size_t>(lx / 4) * 16;
+                blocks->insert(blocks->end(), src, src + row);
+            }
+        });
+    }
+    return ok;
+}
+
+bool texture_write_bc7_mip_blocks(uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* blocks, size_t size) {
+    Ref<Texture> r = texture_by_id(id);
+    if (!r || !blocks || !is_bc7(*r)) return false;
+    const uint32_t n = rect_levels(r.get(), x, y, w, h);
+    if (n == 0) return false;
+    size_t at = 0;
+    bool ok = true;
+    for (uint32_t l = 0; l < n && ok; ++l) {
+        const uint32_t lw = w >> l, lh = h >> l, lx = x >> l, ly = y >> l;
+        const size_t row = static_cast<size_t>(lw / 4) * 16;
+        if (at + row * (lh / 4) > size) break;
+        ok = with_level(r.get(), l, lx, ly, lw, lh, true, [&](uint8_t* lin, size_t stride) {
+            for (uint32_t by = 0; by < lh / 4; ++by, at += row)
+                std::memcpy(lin + (ly / 4 + by) * stride + static_cast<size_t>(lx / 4) * 16, blocks + at, row);
+        });
+    }
+    if (ok) mark_written(r.get());
+    return ok;
+}
+
+bool texture_patch_bc7_mip_rgba(uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba, int bc7_quality) {
+    Ref<Texture> r = texture_by_id(id);
+    if (!r || !rgba || !is_bc7(*r)) return false;
+    return patch(r.get(), x, y, w, h, rgba, nullptr, bc7_quality);
 }
 
 }  // namespace nxrt::gfx

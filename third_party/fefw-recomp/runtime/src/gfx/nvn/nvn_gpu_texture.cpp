@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "nxrt/nvn_backend.h"
 #include "nxrt/config.h"
 #include "nxrt/render_quality.h"
 #include "nxrt/ftrace.h"
@@ -897,8 +898,17 @@ float attachment_scale(const Texture& t) {
     const bool compressed = !t.fmt || t.fmt->compressed;
     const int blk_w = t.fmt ? t.fmt->block_w : 1;
     const int blk_h = t.fmt ? t.fmt->block_h : 1;
-    return compute_attachment_scale(b.width, b.height, b.target, b.flags, compressed, blk_w, blk_h,
-                                    scene, out, out_min, min_w, qs.set, qs.out_h);
+    float sc = compute_attachment_scale(b.width, b.height, b.target, b.flags, compressed, blk_w, blk_h,
+                                        scene, out, out_min, min_w, qs.set, qs.out_h);
+    if (t.is_display && b.width > 0 && b.height > 0) {
+        const nxrt::nvn::GameViewportInfo gvi = nxrt::nvn::game_viewport_info();
+        if (gvi.apply_present_crop && gvi.base_w > 0 && gvi.base_h > 0) {
+            const float need = std::max(static_cast<float>(gvi.base_w) / static_cast<float>(b.width),
+                                        static_cast<float>(gvi.base_h) / static_cast<float>(b.height));
+            if (sc < need) sc = std::min(1.0f, need);
+        }
+    }
+    return sc;
 }
 
 // ---- barriers and copies ----------------------------------------------------------------------------------------------------

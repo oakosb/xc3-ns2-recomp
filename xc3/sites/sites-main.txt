@@ -20,6 +20,11 @@ inline 71010749ac     # allocate the reconstruction output when its size changes
 entryhook 7100f71b60  # tutorial queue type 8: guard null +0x100 when fired before type 2
 entryhook 7100fa36e0  # game spinlock: yielding host atomic exchange instead of busy-spin
 
+# PC port features: unlocked FPS variable timestep and ultrawide camera aspect ratio (XC3 3.0.0)
+inline 7100010d08     # frame-step update: real wall-clock dt above 60 fps and fixed-step cutscene pacing
+entryhook 71011f8950  # ScnObjCam perspective params setter: patch 16:9 aspect for ultrawide / 16:10
+entryhook 71011fec50  # ScnObjCam projection updater: patch 16:9 aspect for ultrawide / 16:10
+
 # Notes
 #  - Every line is an address the lifter turns into a hook; no game bytes are here.
 #  - ASCII only: the lifter reads this file with the locale encoding, and a non-ASCII byte breaks the lift.

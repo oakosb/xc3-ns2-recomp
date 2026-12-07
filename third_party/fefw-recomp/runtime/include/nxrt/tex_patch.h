@@ -76,4 +76,15 @@ bool encode_bc3_rgba(uint32_t w, uint32_t h, const uint8_t* rgba, std::vector<ui
 // or a badge - looks the same at 2 "fast" and encodes in a fraction of the time; photographic content should keep the default.
 bool texture_patch_rgba(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba, int bc7_quality = -1);
 
+// Finds live block-linear textures matching (nvn_format, width, height) whose first `prefix_size` bytes of tiled
+// storage hash to `prefix_hash` (FNV-1a 64-bit). Allows content-matched patching without shipping game bytes.
+std::vector<uint32_t> texture_find_by_hash(int nvn_format, uint32_t width, uint32_t height, uint64_t prefix_hash,
+                                           size_t prefix_size, const std::vector<uint32_t>* skip = nullptr);
+
+// Multi-mip variants for BC7 textures addressed by live texture id (layer 0): reads, writes, or RGBA-encodes the
+// rectangle (x, y, w, h) across every mip level where it remains block-aligned (4 << level).
+bool texture_read_bc7_mip_blocks(uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, std::vector<uint8_t>* blocks);
+bool texture_write_bc7_mip_blocks(uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* blocks, size_t size);
+bool texture_patch_bc7_mip_rgba(uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba, int bc7_quality = -1);
+
 }  // namespace nxrt::gfx

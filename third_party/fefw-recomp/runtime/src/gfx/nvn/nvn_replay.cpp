@@ -6400,18 +6400,23 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     const bool known_hash = (cs.hash == "0794aaf86ae7fd58" || cs.hash == "6139946183e76e3d" || cs.hash == "9d2efe26d94e3ac0");
     const bool known_names = (src_b && dst_b && src_b->name == "cp_t_cb0_20" && dst_b->name == "cp_i_cb0_24_");
     if (!known_hash && !known_names) return false;
-    if (src->b.width < 1920 || src->b.height < 1080 || src->b.width >= dst->b.width || dst->b.width != 3840 || dst->b.height != 2160)
+    if (src->b.width < 1280 || src->b.height < 720 || src->b.width > dst->b.width || dst->b.width != 3840 || dst->b.height != 2160)
         return false;
-    const float src_sc = tex_scale(src);
-    const float out_sc = output_scale_live();
-    const uint32_t q_out_h = quality_output_height_live();
-    if (src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) return false;
     const VkExtent3D se = tex_image_extent(src, 0);
-    const float dst_want_est = (q_out_h > 0) ? (static_cast<float>(q_out_h) / static_cast<float>(dst->b.height))
-                                             : (out_sc > 1.0f ? std::max(1.0f, std::min(out_sc, std::round(out_sc * 1080.0f) / static_cast<float>(dst->b.height))) : 1.0f);
-    if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
-    const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
-    if (se.width == 0 || se.height == 0 || (se.width != est_w && src_sc < 1.99f)) return false;
+    const GameViewportInfo gvi_uw = game_viewport_info();
+    const bool uw_direct = (gvi_uw.apply_present_crop && gvi_uw.base_w > 0 && gvi_uw.base_h > 0 &&
+                            se.width == gvi_uw.base_w && se.height == gvi_uw.base_h);
+    if (!uw_direct) {
+        const float src_sc = tex_scale(src);
+        const float out_sc = output_scale_live();
+        const uint32_t q_out_h = quality_output_height_live();
+        if (src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) return false;
+        const float dst_want_est = (q_out_h > 0) ? (static_cast<float>(q_out_h) / static_cast<float>(dst->b.height))
+                                                 : (out_sc > 1.0f ? std::max(1.0f, std::min(out_sc, std::round(out_sc * 1080.0f) / static_cast<float>(dst->b.height))) : 1.0f);
+        if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
+        const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
+        if (se.width == 0 || se.height == 0 || (se.width != est_w && src_sc < 1.99f)) return false;
+    }
     out_texture_read(src);
     end_pass(true);
     tex_ensure_current(src, *F);
@@ -6422,7 +6427,16 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     tex_transition(dst, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tex_mark_gpu_written(dst);
     const VkExtent3D de = tex_image_extent(dst, 0);
-    if (se.width == de.width && se.height == de.height && tex_vk_format(src) == tex_vk_format(dst)) {
+    VkExtent2D dst_region = {de.width, de.height};
+    if (hudless_is_window_texture(dst)) {
+        hudless_note_scene_drawn();
+        const GameViewportInfo gvi = game_viewport_info();
+        if (gvi.apply_present_crop && gvi.base_w > 0 && gvi.base_h > 0 &&
+            gvi.base_w <= de.width && gvi.base_h <= de.height) {
+            dst_region = {gvi.base_w, gvi.base_h};
+        }
+    }
+    if (se.width == dst_region.width && se.height == dst_region.height && tex_vk_format(src) == tex_vk_format(dst)) {
         VkImageCopy c = {};
         c.srcSubresource = {tex_aspect(src), 0, 0, 1};
         c.dstSubresource = {tex_aspect(dst), 0, 0, 1};
@@ -6433,7 +6447,7 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
         b.srcSubresource = {tex_aspect(src), 0, 0, 1};
         b.dstSubresource = {tex_aspect(dst), 0, 0, 1};
         b.srcOffsets[1] = {static_cast<int32_t>(se.width), static_cast<int32_t>(se.height), 1};
-        b.dstOffsets[1] = {static_cast<int32_t>(de.width), static_cast<int32_t>(de.height), 1};
+        b.dstOffsets[1] = {static_cast<int32_t>(dst_region.width), static_cast<int32_t>(dst_region.height), 1};
         const VkFilter filter = (!tex_is_depth(src) && !vk_format_is_integer(tex_vk_format(src))) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         vkCmdBlitImage(F->cb, tex_image(src), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(dst), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
                        filter);

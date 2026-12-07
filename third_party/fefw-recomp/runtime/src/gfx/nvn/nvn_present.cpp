@@ -74,10 +74,9 @@ bool shot_wanted(int64_t n) {
 // (present at once) sets no rate.
 double game_rate(Window* w) {
     static const double cfg_hz = nxrt::config_get_double("nvn", "present_interval_hz", static_cast<double>(nxrt::game::info().present_interval_hz));
-    static const bool asked = cfg_hz > 0;
-    if (!asked) return 0;
     const double set_hz = nxrt::present_interval_hz_override();
     const double hz = set_hz > 0 ? set_hz : cfg_hz;
+    if (hz <= 0) return 0;
     int n;
     {
         std::lock_guard<std::mutex> lk(w->lock);

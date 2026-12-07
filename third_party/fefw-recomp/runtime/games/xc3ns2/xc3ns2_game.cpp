@@ -4,15 +4,20 @@
 // and XC3 keyboard/mouse defaults + F1 action labels.
 #include "xc3ns2_game.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 
 #include <nxrecomp/ctx.h>
 
 #include "nxrt/config.h"
+#include "nxrt/frame_limiter.h"
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/nvn_backend.h"
 #include "nxrt/render_quality.h"
 #include "play_game.h"
 #include "play_types.h"
@@ -200,9 +205,14 @@ struct RenderSize {
     uint32_t width = 0, height = 0;
 };
 RenderSize g_render_size;
+RenderSize g_output_size;
 uint64_t g_rebuild_view = 0;
 uint32_t g_rebuild_stage = 0;
-std::array<uint32_t, 7> g_render_hooks{};
+uint64_t g_main_base = 0;
+float g_uw_aspect = 16.0f / 9.0f;
+bool g_uw_active = false;
+std::array<uint32_t, 10> g_render_hooks{};
+std::atomic<double> g_last_cutscene_hz{0.0};
 
 template<typename T>
 T guest_read(uint64_t at) {
@@ -367,16 +377,107 @@ void remove_render_hooks() {
     }
     g_rebuild_view = 0;
     g_rebuild_stage = 0;
+    g_uw_active = false;
+    if (g_last_cutscene_hz.exchange(0.0, std::memory_order_relaxed) != 0.0) {
+        set_present_interval_hz(0.0);
+    }
+}
+
+// Unlocked FPS variable timestep (main+0x10d08 inside f_7100010ca0):
+// XC3 NS2 computes step = 1 / (60 / vsync) and clamps measured dt to [step, 1/15].
+// Below 1/60 s (e.g. 90/120/144/240 fps) that lower clamp forces dt = 1/60 s, running the game
+// fast. Replacing v0 with the real wall-clock dt from *[main+0x1b0ca20] + 12188 when bit 2 of
+// [x19 + 508] (fixed-step cutscene flag) is clear keeps physics, movement, combat and animations
+// at 1.0x real time at any frame rate, while holding fixed-step cutscenes to their native 30/60 Hz.
+void frame_step_realtime(::Ctx* c, uint64_t, void*) {
+    const uint64_t obj = c->x[19];
+    if (!obj || !mem::is_mapped(obj + 508, 28)) return;
+    const uint32_t flags = guest_read<uint32_t>(obj + 508);
+    const bool fixed_step = (flags & 4u) != 0;
+    if (fixed_step) {
+        const int32_t base_fps = guest_read<int32_t>(obj + 528);
+        const double cap = (base_fps >= 20 && base_fps <= 60) ? static_cast<double>(base_fps) : 60.0;
+        if (g_last_cutscene_hz.exchange(cap, std::memory_order_relaxed) != cap) {
+            set_present_interval_hz(cap);
+        }
+        return;
+    }
+    if (g_last_cutscene_hz.exchange(0.0, std::memory_order_relaxed) != 0.0) {
+        set_present_interval_hz(0.0);
+    }
+    const uint64_t clock_ptr_addr = g_main_base + 0x1b0ca20ull;
+    if (!mem::is_mapped(clock_ptr_addr, 8)) return;
+    const uint64_t clock_obj = guest_read<uint64_t>(clock_ptr_addr);
+    if (!clock_obj || !mem::is_mapped(clock_obj + 12188, 4)) return;
+    const float raw_dt = guest_read<float>(clock_obj + 12188);
+    if (raw_dt > 0.0f && raw_dt < c->v[0].f[0]) {
+        c->v[0].f[0] = std::clamp(raw_dt, 1.0f / 1000.0f, 1.0f / 15.0f);
+    }
+}
+
+// Ultrawide / 16:10 camera perspective setter (f_71011f8950): writes {fov, aspect, near, far} to [cam + 1056..1071].
+int patch_camera_params(::Ctx* c, uint64_t, void*) {
+    if (!g_uw_active || !c->x[0] || !c->x[1]) return 0;
+    if (!mem::is_mapped(c->x[1], 16) || !mem::is_mapped(c->x[0] + 1056, 16)) return 0;
+    float p[4];
+    std::memcpy(p, reinterpret_cast<const void*>(c->x[1]), 16);
+    if (p[1] >= 1.70f && p[1] <= 1.85f) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            NXLOG_I("xc3ns2", "ultrawide: patched ScnObjCam aspect %.4f -> %.4f", p[1], g_uw_aspect);
+        }
+        p[1] = g_uw_aspect;
+    }
+    std::memcpy(reinterpret_cast<void*>(c->x[0] + 1056), p, 16);
+    return 1;
+}
+
+// Fallback for cameras whose aspect was initialized directly without calling f_71011f8950 (f_71011fec50).
+int patch_camera_projection(::Ctx* c, uint64_t, void*) {
+    if (!g_uw_active || !c->x[1] || !mem::is_mapped(c->x[1] + 64, 8)) return 0;
+    const uint64_t cam = guest_read<uint64_t>(c->x[1] + 64);
+    if (!cam || !mem::is_mapped(cam + 1060, 4)) return 0;
+    const float asp = guest_read<float>(cam + 1060);
+    if (asp >= 1.70f && asp <= 1.85f) {
+        guest_write(cam + 1060, g_uw_aspect);
+    }
+    return 0;
 }
 
 void install_render_hooks(uint64_t base, const play::DisplaySettings&, int, int) {
     remove_render_hooks();
+    g_main_base = base;
     const std::string key = config_get_str("upscale", "render_quality", "native");
     const RenderQualityMode* quality = render_quality_mode(key.c_str());
     if (!quality || quality->share <= 0.0) quality = &kRenderQualityModes[0];
-    const int height = play::render_output_height();
-    g_render_size = {static_cast<uint32_t>(fixed_render_dimension(height * 16 / 9, quality->share)),
-                     static_cast<uint32_t>(fixed_render_dimension(height, quality->share))};
+    const int out_h = play::render_output_height();
+    int out_w = out_h * 16 / 9;
+    {
+        const std::string am = config_get_str("am", "resolution", "");
+        const size_t xpos = am.find_first_of("xX");
+        if (xpos != std::string::npos) {
+            const int pw = std::atoi(am.c_str());
+            if (pw >= 640 && pw <= 7680) out_w = pw;
+        }
+    }
+    const float out_asp = static_cast<float>(out_w) / static_cast<float>(out_h);
+    g_uw_aspect = out_asp;
+    g_uw_active = (out_asp > 1.85f || out_asp < 1.72f);
+    g_output_size = {static_cast<uint32_t>(out_w), static_cast<uint32_t>(out_h)};
+    // XC3's DLSS network (method 0, up to 2x) rejects inputs below 0.5x output (e.g. 640x360 for 1080p) and
+    // above its 1920x1080 output target (so ultrawide keeps the 3D input <= 1920x1080, letting cs 0794 blit
+    // the 1920x1080 reconstruction into {0, 0, out_w, out_h} with the patched ultrawide camera aspect).
+    const double share = std::max(quality->share, 0.50);
+    const int scene_base_w = g_uw_active ? std::min(out_w, out_h * 16 / 9) : out_w;
+    g_render_size = {static_cast<uint32_t>(fixed_render_dimension(scene_base_w, share)),
+                     static_cast<uint32_t>(fixed_render_dimension(out_h, share))};
+    if (quality->share < 0.50) {
+        NXLOG_W("xc3ns2", "render_quality=%s (%.0f%%) clamped to 50%% (%ux%u) because XC3's DLSS network requires >= 0.5x input",
+                quality->key, quality->share * 100.0, g_render_size.width, g_render_size.height);
+    }
+    nvn::set_game_viewport_info(g_render_size.width, g_render_size.height,
+                                static_cast<uint32_t>(out_w), static_cast<uint32_t>(out_h), g_uw_active);
+    const bool unlocked_fps = config_get_bool("xc3", "unlocked_fps", true);
     g_render_hooks = {
         hook_add_inline(base + 0xfec414, pin_target_creation),
         hook_add_inline(base + 0xfed068, disable_timing_feedback),
@@ -385,9 +486,13 @@ void install_render_hooks(uint64_t base, const play::DisplaySettings&, int, int)
         hook_add_entry(base + 0x1079770, write_scene_size),
         hook_add_inline(base + 0x10749ac, check_reconstruction_output),
         hook_add_entry(base + 0x107a170, use_full_size_effects),
+        unlocked_fps ? hook_add_inline(base + 0x10d08, frame_step_realtime) : 0u,
+        g_uw_active ? hook_add_entry(base + 0x11f8950, patch_camera_params) : 0u,
+        g_uw_active ? hook_add_entry(base + 0x11fec50, patch_camera_projection) : 0u,
     };
-    NXLOG_I("xc3ns2", "fixed primary scene %ux%u (%s), output %dx%d", g_render_size.width, g_render_size.height,
-            quality->key, height * 16 / 9, height);
+    NXLOG_I("xc3ns2", "fixed primary scene %ux%u (%s), output %dx%d%s, unlocked_fps=%d",
+            g_render_size.width, g_render_size.height, quality->key, out_w, out_h,
+            g_uw_active ? " [ultrawide]" : "", unlocked_fps ? 1 : 0);
 }
 
 const play::GamePlay& xc3_game_play() {
