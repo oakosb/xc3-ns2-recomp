@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -98,6 +99,7 @@ struct Node {
     std::wstring host;           // host path to open
     bool is_dir = false;
     bool is_blob = false;
+    bool mod_scratch = false;    // a folder a mod carries that an add-on pack does not: walked for loose overrides, not imaged
     uint64_t size = 0;           // files only
     uint64_t src = 0;            // files: offset of the data in the host file (0, or the extent in a .nup)
     std::vector<Node> kids;      // sorted by name bytes
@@ -289,7 +291,7 @@ struct LooseModFile {
 // Lays one mod's tree over dir. A file the game already has replaces it; a file it does not have is added - mods may
 // ship new assets, and tools/mods/mod_check.py is where a wrong game version is diagnosed.
 void overlay_dir(Node& dir, const std::filesystem::path& host, ModStats& st,
-                 std::map<std::string, LooseModFile>* loose_out = nullptr) {
+                 std::map<std::string, LooseModFile>* loose_out = nullptr, bool replace_only = false) {
     std::error_code ec;
     std::filesystem::directory_iterator it(host, ec), end;
     for (; !ec && it != end; it.increment(ec)) {
@@ -316,10 +318,15 @@ void overlay_dir(Node& dir, const std::filesystem::path& host, ModStats& st,
                 k.path = dir.path + "/" + name;
                 k.is_dir = true;
                 k.host = long_path(it->path().wstring());
+                // An add-on pack: walk the mod's tree anyway. The pack's archive (bf3.arh/bf3.ard on XC3 NS2) is a single
+                // file at its root, and the loose files that override it sit below paths the pack does not carry
+                // (monolib/shader/lib_nx.bin). The node is marked scratch so the walk reaches them and the image never
+                // gains a phantom folder.
+                k.mod_scratch = replace_only;
                 dir.kids.push_back(std::move(k));
                 kid = &dir.kids.back();
             }
-            overlay_dir(*kid, it->path(), st, loose_out);
+            overlay_dir(*kid, it->path(), st, loose_out, replace_only);
             continue;
         }
         if (!std::filesystem::is_regular_file(stat)) continue;
@@ -338,7 +345,11 @@ void overlay_dir(Node& dir, const std::filesystem::path& host, ModStats& st,
         if (loose_out) {
             std::string key = lower_ascii(full_rel);
             while (!key.empty() && key[0] == '/') key.erase(key.begin());
-            if (key != "bf2.arh" && key != "bf2.ard") {
+            // The archive the loose files override (bf2.arh/bf2.ard on XC2 and XC3 NS1) is excluded: those are the mod's own
+            // archive layers, handled separately. XC3 NS2 names them bf3.arh/bf3.ard, so match the shape rather than the two
+            // literals -- a literal check silently made every NS2 loose override an "added" file instead of a replacement.
+            const bool is_archive_name = (key == "bf2.arh" || key == "bf2.ard" || key == "bf3.arh" || key == "bf3.ard");
+            if (!is_archive_name) {
                 (*loose_out)[key] = LooseModFile{wfile, size, st.name};
             }
         }
@@ -347,6 +358,8 @@ void overlay_dir(Node& dir, const std::filesystem::path& host, ModStats& st,
             kid->size = size;
             kid->src = 0;   // the mod file starts at 0: src is the extent inside a .nup, and mods never apply to one
             st.replaced++;
+        } else if (replace_only) {
+            continue;       // an add-on pack: replace what it has, never add the game's assets to it
         } else {
             Node k;
             k.name = name;
@@ -570,14 +583,26 @@ bool compose_arh_layers(const std::wstring& vanilla_arh, uint64_t ard_real_size,
 
 ModsResult apply_mods(Node& root, const std::filesystem::path& host_abs) {
     ModsResult out;
-    // Every RomFS image is built here, the add-on packs included. A mod lays files over the *game's* romfs; overlaying
-    // a pack's image as well would put the same file in seven storages and report it as 'added' six times.
+    // Every RomFS image is built here, the add-on packs included. Overlaying a pack as if it were the game would put the
+    // same file in seven storages and report it as 'added' six times, so a pack is handled in replace-only mode: a mod
+    // file replaces an entry the pack already has and is skipped otherwise. That is what XC3 NS2 needs - its bf3.arh /
+    // bf3.ard live in add-on content 010074f013263009, not in the base romfs, so without this a loose
+    // monolib/shader/lib_nx.bin was reported "added" and never reached the archive the game actually reads.
+    bool replace_only = false;
     {
         std::error_code e;
         const std::filesystem::path want = std::filesystem::absolute(
             std::filesystem::path(config_get_str("fs", "romfs", "game/romfs")), e);
         if (e || !std::filesystem::exists(want, e)) return {};
-        if (!std::filesystem::equivalent(want, host_abs, e) || e) return {};
+        if (!std::filesystem::equivalent(want, host_abs, e) || e) {
+            const std::string aoc_root_s = config_get_str("aoc", "dir", "game/dlc");
+            const std::filesystem::path aoc_root = std::filesystem::absolute(std::filesystem::path(aoc_root_s), e);
+            if (e) return {};
+            // Inside [aoc] dir / <16 hex id> / romfs (aoc_image's layout), and only there.
+            const std::filesystem::path rel = host_abs.lexically_relative(aoc_root);
+            if (rel.empty() || rel.native() == "." || *rel.begin() == "..") return {};
+            replace_only = true;
+        }
     }
     const std::string dir_s = config_get_str("fs", "mods", "mods");
     if (dir_s.empty()) return {};
@@ -628,7 +653,7 @@ ModsResult apply_mods(Node& root, const std::filesystem::path& host_abs) {
         ModStats st;
         st.name = name;
         if (!r.empty()) {
-            overlay_dir(root, r, st, &out.loose);
+            overlay_dir(root, r, st, &out.loose, replace_only);
         }
         // M4 optional mod.json option sub-layers (mods/.mod_layers.tsv): applied after base romfs in declared order.
         auto lit = extra_layers.find(name);
@@ -642,7 +667,7 @@ ModsResult apply_mods(Node& root, const std::filesystem::path& host_abs) {
                     continue;
                 }
                 const std::filesystem::path use_dir = std::filesystem::is_directory(opt_dir / "romfs", lec) ? (opt_dir / "romfs") : opt_dir;
-                overlay_dir(root, use_dir, st, &out.loose);
+                overlay_dir(root, use_dir, st, &out.loose, replace_only);
                 const std::filesystem::path opt_ard = opt_dir / ".ard";
                 if (std::filesystem::is_directory(opt_ard, lec)) {
                     for (std::filesystem::recursive_directory_iterator it(opt_ard, lec), end; !lec && it != end; it.increment(lec)) {
@@ -893,8 +918,9 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
         std::wstring vanilla_arh;
         uint64_t vanilla_ard_size = 0;
         for (const Node& k : root.kids) {
-            if (!k.is_dir && k.name == "bf2.arh") vanilla_arh = k.host;
-            if (!k.is_dir && k.name == "bf2.ard") vanilla_ard_size = k.size;
+            // bf2.* on XC2 and XC3 NS1, bf3.* on XC3 NS2: take whichever archive family this romfs actually has.
+            if (!k.is_dir && (k.name == "bf2.arh" || k.name == "bf3.arh")) vanilla_arh = k.host;
+            if (!k.is_dir && (k.name == "bf2.ard" || k.name == "bf3.ard")) vanilla_ard_size = k.size;
         }
         ModsResult mr = apply_mods(root, abs);
         L.ard_recs = std::move(mr.recs);
@@ -1024,7 +1050,7 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
                     mr.tail_size += sl.size;
                     mr.tails.push_back(std::move(sl));
                     arh_blob_dirty = true;
-                    NXLOG_I("mods", "mods: %s: loose romfs/%s -> bf2.ard (+0x%llx, %llu bytes, %s)",
+                    NXLOG_I("mods", "mods: %s: loose romfs/%s -> archive (+0x%llx, %llu bytes, %s)",
                             lf.owner.c_str(), kv.first.c_str(), static_cast<unsigned long long>(new_off),
                             static_cast<unsigned long long>(lf.size), raw_entry ? "raw" : "xbc1-stored");
                 }
@@ -1036,7 +1062,7 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
             // real size come from each mod's append.bin / loose-override slice in order. Nothing copies 15 GB.
             bool grew = false;
             for (Node& k : root.kids) {
-                if (k.is_dir || k.name != "bf2.ard") continue;
+                if (k.is_dir || (k.name != "bf2.ard" && k.name != "bf3.ard")) continue;
                 k.size += mr.tail_size;
                 L.ard_tails = std::move(mr.tails);
                 L.ard_tail_size = mr.tail_size;
@@ -1050,7 +1076,7 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
         if (arh_blob_dirty && !arh_blob.empty()) {
             L.blob = std::move(arh_blob);
             for (Node& k : root.kids) {
-                if (k.is_dir || k.name != "bf2.arh") continue;
+                if (k.is_dir || (k.name != "bf2.arh" && k.name != "bf3.arh")) continue;
                 k.is_blob = true;
                 k.size = L.blob.size();
                 break;
@@ -1058,6 +1084,18 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
         }
     }
 
+    // Drop the folders a mod carried that the image does not have (an add-on pack's loose overrides): they were walked to
+    // find files the pack's archive contains, and must not appear in the pack's directory listing.
+    {
+        std::function<void(Node&)> prune = [&](Node& d) {
+            d.kids.erase(std::remove_if(d.kids.begin(), d.kids.end(),
+                                        [](const Node& k) { return k.mod_scratch && k.kids.empty(); }),
+                         d.kids.end());
+            for (Node& k : d.kids)
+                if (k.is_dir) prune(k);
+        };
+        prune(root);
+    }
     std::vector<Node*> dirs{&root}, files;
     flatten(root, dirs, files);
     auto by_path = [](const Node* a, const Node* b) { return a->path < b->path; };
@@ -1429,7 +1467,10 @@ bool RomfsImage::build(const std::string& host_dir, std::string* err) {
         }
     }
     if (ok) {
+        // bf2.ard on XC2 / XC3 NS1, bf3.ard on XC3 NS2: the image must know which file carries the archive, or the mod
+        // tails attached to it (and the arh entries repointed into them) are never read.
         auto it = p_->l.by_path.find("/bf2.ard");
+        if (it == p_->l.by_path.end()) it = p_->l.by_path.find("/bf3.ard");
         if (it != p_->l.by_path.end()) {
             p_->ard_index = it->second;
             // The real size is the grown size minus the tail; the on-disk file stops there.
@@ -1454,7 +1495,10 @@ bool RomfsImage::read(uint64_t offset, void* dst, uint64_t len) const {
         static std::atomic<uint32_t> n_ard_reads{0};
         if (n_ard_reads.load(std::memory_order_relaxed) < 240) {
             uint64_t aid_off = 0, aid_size = 0;
-            if (file_extent("/bf2.ard", &aid_off, &aid_size) && offset < aid_off + aid_size && offset + len > aid_off) {
+            const bool ard_hit = (file_extent("/bf2.ard", &aid_off, &aid_size) ||
+                                  file_extent("/bf3.ard", &aid_off, &aid_size)) &&
+                                 offset < aid_off + aid_size && offset + len > aid_off;
+            if (ard_hit) {
                 const uint32_t k = n_ard_reads.fetch_add(1, std::memory_order_relaxed);
                 if (k < 240)
                     NXLOG_D("fs", "ard read #%u: off 0x%llx len %llu", k, static_cast<unsigned long long>(offset - aid_off),
