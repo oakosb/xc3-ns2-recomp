@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "xc2-launcher",
-  "version": "0.3.5",
-  "identifier": "io.github.weile10000.xc2-ns2-recomp",
+  "productName": "xc3-launcher",
+  "version": "0.1.0",
+  "identifier": "io.github.xc3-ns2-recomp",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "XC2 NS2 recomp launcher",
+        "title": "Xenoblade Chronicles 3 NS2 — Launcher",
         "width": 1080,
         "height": 900,
         "minWidth": 860,

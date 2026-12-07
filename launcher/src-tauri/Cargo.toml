@@ -1,7 +1,7 @@
 [package]
-name = "xc2-launcher"
-version = "0.3.5"
-description = "Launcher for the Xenoblade Chronicles 2 NS2 static recompilation: set up from your own dump, build, configure and play"
+name = "xc3-launcher"
+version = "0.1.0"
+description = "Launcher for the Xenoblade Chronicles 3 NS2 static recompilation: set up from your own dump, build, configure and play"
 edition = "2021"
 authors = ["Goldoire"]
 license = "GPL-3.0-or-later"

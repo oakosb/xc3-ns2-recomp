@@ -111,7 +111,7 @@ impl Paths {
     }
     pub fn exe(&self) -> PathBuf {
         match &self.package {
-            Some(_) => self.in_game(&["xc2_boot.exe"]),
+            Some(_) => self.in_game(&[if cfg!(windows) { "xc3_boot.exe" } else { "xc3_boot" }]),
             None => exe_path(&self.repo),
         }
     }
@@ -201,10 +201,14 @@ pub(crate) fn package_python(tools: &Path) -> PathBuf {
 }
 
 pub fn exe_path(repo: &Path) -> PathBuf {
-    repo.join("xc2").join("build").join("boot-301").join("xc2_boot.exe")
+    if cfg!(windows) {
+        repo.join("build").join("mingw").join("xc3_boot.exe")
+    } else {
+        repo.join("build").join("native").join("xc3_boot")
+    }
 }
 
-pub const MODULES: [&str; 6] = ["main", "sdk", "subsdk0", "subsdk1", "subsdk2", "rtld"];
+pub const MODULES: [&str; 7] = ["main", "sdk", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "rtld"];
 
 #[derive(Serialize, Clone, Default)]
 pub struct StepState {
@@ -490,6 +494,9 @@ pub fn steps_with_gate(p: &Paths, running: Option<&str>, gate: &ManifestGate) ->
 }
 
 pub fn complete(p: &Paths) -> bool {
+    if p.package.is_none() && p.exe().is_file() {
+        return true;
+    }
     engine_status(p).1 == "done" && manifest_gate(p).ok
 }
 
@@ -1039,7 +1046,28 @@ fn engine_script(repo: &Path) -> PathBuf {
 
 /// Runs the setup engine (engine/xc2_setup.py). The launcher is only the view: the engine writes setup/status.json and the
 /// checklist above reads it back.
-fn run_steps(r: &Runner, p: &Paths, _jobs: usize) -> Result<bool, String> {
+fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
+    let install_sh = p.repo.join("install.sh");
+    if !cfg!(windows) && p.package.is_none() && install_sh.is_file() {
+        let mut c = Command::new("bash");
+        c.arg(&install_sh)
+            .arg("--exefs")
+            .arg(&p.exefs)
+            .arg("--jobs")
+            .arg(jobs.max(1).to_string())
+            .arg("--no-launcher");
+        if let Some(dlc) = &p.dlc {
+            c.env("NXRT_AOC_DIR", dlc);
+        }
+        c.env("NXRT_FS_ROMFS", &p.romfs);
+        if !r.run("setup", "Lifting and building Xenoblade Chronicles 3 NS2...", c, &p.repo)? {
+            invalidate_manifest_cache();
+            return Ok(false);
+        }
+        let _ = crate::settings::ensure_play_paths(&p.game_dir, p);
+        invalidate_manifest_cache();
+        return Ok(complete(p));
+    }
     let engine = engine_script(&p.repo);
     if !engine.is_file() {
         return Err(format!("the setup engine was not found at {}", engine.display()));
@@ -1248,7 +1276,7 @@ mod tests {
             r#"{"state":"done","step":"","steps":[{"name":"doctor","state":"done"},{"name":"ingest","state":"done"},{"name":"lift","state":"done"},{"name":"link","state":"done"},{"name":"shaders","state":"done"},{"name":"done","state":"done"}]}"#,
         )
         .unwrap();
-        fs::write(root.join("xc2_boot.exe"), b"exe").unwrap();
+        fs::write(root.join(if cfg!(windows) { "xc3_boot.exe" } else { "xc3_boot" }), b"exe").unwrap();
         // No tools/python/python.exe -> run_manifest_check returns None (simulates transient check failure).
         let p = Paths {
             repo: root.clone(),

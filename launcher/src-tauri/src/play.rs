@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Files the launcher may open for the player, by name, inside the run folder (the runtime writes the reports next to the log).
-pub const REPORT_FILES: [&str; 4] = ["fefw_crash.txt", "fefw_freeze.txt", "fefw_fatal.txt", "fefw.log"];
+pub const REPORT_FILES: [&str; 4] = ["nxrt_crash.txt", "nxrt_freeze.txt", "nxrt_fatal.txt", "xc3_boot.log"];
 
 #[derive(Serialize, Clone, Default)]
 pub struct ReportFile {
@@ -311,33 +311,44 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
     }
     let exe = p.exe();
     if !exe.is_file() {
-        return Err(format!("xc2_boot.exe was not found at {}. Run Set up first.", crate::dump::fwd(&exe)));
+        return Err(format!("xc3_boot was not found at {}. Run Set up first.", crate::dump::fwd(&exe)));
     }
+    let is_native_linux = !cfg!(windows) && exe.extension().and_then(|e| e.to_str()) != Some("exe");
     let package = p.package.is_some();
     let repo = p.repo.clone();
-    let runner = runner(runner_setting)?;
+    let runner = if is_native_linux { vec![] } else { runner(runner_setting)? };
     let app2 = app.clone();
-    // A package starts the game itself: the switches come from <install>\launch.env (written by the setup engine), every
-    // path from the install folder, and nothing is looked up outside it - walking up from the exe for a script is what
-    // made Play fail in a package. A checkout keeps its developer script, reached through the checkout the launcher
-    // already knows instead of by searching the ancestors of the exe.
     let dir = p.game_dir.clone();
+    let exefs = p.exefs.clone();
+    let romfs = p.romfs.clone();
+    let dlc = p.dlc.clone();
     let payload = p.app.clone();
-    let script = (!package).then(|| repo.join("tools").join("run").join("play-301.cmd"));
+    let script = (!package && !is_native_linux && cfg!(windows)).then(|| repo.join("tools").join("run").join("play-301.cmd"));
     let launcher_dir = launcher_dir.to_path_buf();
-    set_status(app, Status { state: "running".into(), message: "Starting xc2_boot.exe...".into(), ..Default::default() });
+    set_status(app, Status { state: "running".into(), message: "Starting xc3_boot...".into(), ..Default::default() });
     std::thread::spawn(move || {
         // leading NAME=value words are environment variables, as in a shell (there is none in between here)
         let n = runner.iter().take_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.contains('/'))).count();
         let (assign, _words) = runner.split_at(n);
-            let fps_flag = if fps_env_for_dir(&dir).1 == "30" { "-30" } else { "-60" };
-        let mut cmd = match &script {
-            Some(script) => {
-                let mut c = Command::new("cmd.exe");
-                c.args(["/d", "/c"]).arg(script).arg(fps_flag);
-                c
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cmd = if is_native_linux {
+            let mut c = Command::new(&exe);
+            c.arg("--exefs").arg(&exefs).arg("--log").arg(dir.join("xc3_boot.log"));
+            c.env("NXRT_FS_ROMFS", &romfs);
+            if let Some(ref d) = dlc {
+                c.env("NXRT_AOC_DIR", d);
             }
-            None => package_command(&payload, &dir, &exe),
+            c
+        } else {
+            let fps_flag = if fps_env_for_dir(&dir).1 == "30" { "-30" } else { "-60" };
+            match &script {
+                Some(script) => {
+                    let mut c = Command::new("cmd.exe");
+                    c.args(["/d", "/c"]).arg(script).arg(fps_flag);
+                    c
+                }
+                None => package_command(&payload, &dir, &exe),
+            }
         };
         crate::setup::host_env(&mut cmd);
         if safe_mode {

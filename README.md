@@ -26,7 +26,15 @@ Both **native Linux (ELF)** and **Windows x86-64 (PE, via llvm-mingw)** build fr
 
 * Later chapters beyond Prologue / Millick Meadows, full *Future Redeemed* playthrough, and long-session endurance testing.
 
-## Quick Commands
+## Quick Start (One-Command Installer)
+
+```bash
+./install.sh --dump /path/to/xc3_sw2_extracted --launcher --desktop
+```
+
+`install.sh` checks prerequisites, clones and patches `third_party/nxrecomp` (`0001..0005`), validates your Switch 2 Edition dump, lifts all 7 NSO modules, builds `build/native/xc3_boot`, prepares the Vulkan shader cache, and optionally builds the **Tauri 2 GUI launcher** (`build/xc3-launcher`) + Linux desktop entry.
+
+## Manual Commands
 
 ```bash
 ./lift.sh                    # lift all 7 NSO modules from ../xc3_sw2_extracted into build/lift/
@@ -36,6 +44,7 @@ Both **native Linux (ELF)** and **Windows x86-64 (PE, via llvm-mingw)** build fr
 ./build.sh tests             # build and run the runtime's CTest suite
 ./run.sh native              # launch the native Linux build
 ./run.sh mingw               # launch the Windows build under Wine
+./build/xc3-launcher         # launch the Tauri 2 GUI launcher (built with --launcher)
 dev/run.sh dev/scripts/prologue2.nxs prologue2  # scripted headless/windowed test run
 ```
 

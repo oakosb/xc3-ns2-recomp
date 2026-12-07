@@ -12,9 +12,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const EXEFS_FILES: [&str; 7] = ["main", "sdk", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "rtld"];
-/// Switch 2 Edition Upgrade Pack title ID: its RomFS holds the full 3.0.1 NS2 game data (~24 GB)
-/// in un-trimmed raw dumps, and must not be mounted as a normal AOC DLC.
-pub const NS2_UPGRADE_PACK_ID: &str = "0100E95004039062";
+/// Switch 2 Edition Upgrade Pack title ID: its RomFS holds the full 3.0.0 NS2 game data (`bf3.ard`/`bf3.arh`)
+/// in un-trimmed raw dumps.
+pub const NS2_UPGRADE_PACK_ID: &str = "010074F013263009";
 
 #[derive(Serialize, Clone)]
 pub struct Check {
@@ -51,20 +51,14 @@ pub fn fwd(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// A path as fefw.exe sees it. On Windows that is the path itself. On Linux fefw.exe runs under Wine/Proton, where the host's `/`
-/// is drive Z: (every Wine and Proton prefix maps it), so an absolute path becomes `Z:/...`; a relative one stays as it is.
+/// A path as xc3_boot sees it (native path on both Linux and Windows).
 pub fn game_path(p: &Path) -> String {
-    let s = fwd(p);
-    if cfg!(windows) || !s.starts_with('/') {
-        s
-    } else {
-        format!("Z:{s}")
-    }
+    fwd(p)
 }
 
-/// The build of main this recomp supports: `build_id = '<40 hex>'` in xc2/recomp/xc2ns2/config.py.
+/// The build of main this recomp supports: `build_id = '<40 hex>'` in xc3/recomp/xc3ns2/config.py.
 pub fn supported_builds(repo: &Path) -> Vec<(String, String)> {
-    let text = fs::read_to_string(repo.join("xc2").join("recomp").join("xc2ns2").join("config.py")).unwrap_or_default();
+    let text = fs::read_to_string(repo.join("xc3").join("recomp").join("xc3ns2").join("config.py")).unwrap_or_default();
     let mut out = Vec::new();
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix("build_id =") else { continue };
@@ -167,7 +161,7 @@ pub fn find_addon_romfs(addon: &Path) -> Option<PathBuf> {
         }
     }
     found.into_iter().max_by_key(|(p, depth)| {
-        let ard = p.join("bf2.ard");
+        let ard = p.join("bf3.ard");
         let ard_size = fs::metadata(&ard).map(|m| m.len()).unwrap_or(0);
         let has_ard = ard.is_file();
         let ver = update_version_in_path(p);
@@ -175,8 +169,8 @@ pub fn find_addon_romfs(addon: &Path) -> Option<PathBuf> {
     }).map(|(p, _)| p)
 }
 
-/// In an un-trimmed Switch 2 dump, the full ~24 GB NS2 3.0.1 RomFS lives inside the Switch 2 Edition
-/// Upgrade Pack (`0100e95004039062`, e.g. `0100e95004039062/0/updates/65536/program/0/romfs`).
+/// In an un-trimmed Switch 2 dump, the full NS2 3.0.0 RomFS (`bf3.ard`/`bf3.arh`) lives inside the Switch 2 Edition
+/// Upgrade Pack (`010074F013263009`, e.g. `05_addon_010074F013263009/romfs`).
 fn find_ns2_upgrade_romfs(root: &Path) -> Option<PathBuf> {
     for parent in [root.join("dlc"), root.to_path_buf()] {
         let Ok(rd) = fs::read_dir(&parent) else { continue };
@@ -185,9 +179,10 @@ fn find_ns2_upgrade_romfs(root: &Path) -> Option<PathBuf> {
             if !p.is_dir() {
                 continue;
             }
-            if is_ns2_upgrade_pack(&e.file_name().to_string_lossy()) {
+            let nm = e.file_name().to_string_lossy().to_string();
+            if is_ns2_upgrade_pack(&nm) || nm.to_ascii_uppercase().ends_with(NS2_UPGRADE_PACK_ID) {
                 if let Some(romfs) = find_addon_romfs(&p) {
-                    if romfs.join("bf2.ard").is_file() {
+                    if romfs.join("bf3.ard").is_file() {
                         return Some(romfs);
                     }
                 }
@@ -362,13 +357,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("04007ef01f8af002").join("romfs")).unwrap();
         fs::create_dir_all(dir.join("04007EF01F8AF001").join("0").join("romfs")).unwrap();
-        fs::create_dir_all(dir.join("0100e95004039063").join("0").join("updates").join("65536").join("data").join("0").join("romfs")).unwrap();
-        fs::create_dir_all(dir.join("0100e95004039062").join("0").join("updates").join("65536").join("program").join("0").join("romfs")).unwrap();
+        fs::create_dir_all(dir.join("010074f013263001").join("0").join("updates").join("65536").join("data").join("0").join("romfs")).unwrap();
+        fs::create_dir_all(dir.join("010074f013263009").join("0").join("updates").join("65536").join("program").join("0").join("romfs")).unwrap();
         fs::create_dir_all(dir.join("04007EF01F8AF003")).unwrap();
         fs::create_dir_all(dir.join("notes").join("romfs")).unwrap();
         assert_eq!(
             scan_dlc(&dir),
-            vec!["0100E95004039063".to_string(), "04007EF01F8AF001".to_string(), "04007EF01F8AF002".to_string()]
+            vec!["010074F013263001".to_string(), "04007EF01F8AF001".to_string(), "04007EF01F8AF002".to_string()]
         );
         assert!(scan_dlc(&dir.join("missing")).is_empty());
         let _ = fs::remove_dir_all(&dir);
@@ -391,21 +386,21 @@ mod tests {
             fs::write(ns2_exefs.join(f), if f == "main" { &main_nso[..] } else { b"NSO0" }).unwrap();
         }
         fs::create_dir_all(dir.join("romfs")).unwrap();
-        fs::write(dir.join("romfs").join("bf2.ard"), b"ns1").unwrap();
+        fs::write(dir.join("romfs").join("bf3.ard"), b"ns1").unwrap();
 
         // Switch 2 Edition Upgrade Pack holding the full NS2 romfs
-        let upgrade_romfs = dir.join("0100e95004039062").join("0").join("updates").join("65536").join("program").join("0").join("romfs");
+        let upgrade_romfs = dir.join("010074f013263009").join("0").join("updates").join("65536").join("program").join("0").join("romfs");
         fs::create_dir_all(&upgrade_romfs).unwrap();
-        fs::write(upgrade_romfs.join("bf2.ard"), b"ns2-full-romfs").unwrap();
+        fs::write(upgrade_romfs.join("bf3.ard"), b"ns2-full-romfs").unwrap();
 
         // Nested DLCs placed directly under dump root
-        fs::create_dir_all(dir.join("0100e95004039001").join("0").join("data").join("0").join("romfs")).unwrap();
-        fs::create_dir_all(dir.join("0100e95004039063").join("0").join("updates").join("65536").join("data").join("0").join("romfs")).unwrap();
+        fs::create_dir_all(dir.join("010074f013263001").join("0").join("data").join("0").join("romfs")).unwrap();
+        fs::create_dir_all(dir.join("010074f013263004").join("0").join("updates").join("65536").join("data").join("0").join("romfs")).unwrap();
 
-        let report = scan(&dir.to_string_lossy(), &[(ns2_bid, "3.0.1".into())]);
+        let report = scan(&dir.to_string_lossy(), &[(ns2_bid, "3.0.0".into())]);
         let chosen = report.chosen.expect("raw dump should be accepted");
         assert_eq!(chosen.romfs, fwd(&upgrade_romfs));
-        assert_eq!(report.dlc, vec!["0100E95004039001".to_string(), "0100E95004039063".to_string()]);
+        assert_eq!(report.dlc, vec!["010074F013263001".to_string(), "010074F013263004".to_string()]);
         assert_eq!(report.dlc_dir.as_deref(), Some(fwd(&dir).as_str()));
         let _ = fs::remove_dir_all(&dir);
     }

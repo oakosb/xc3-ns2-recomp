@@ -360,7 +360,7 @@ fn replace_app_with_flat(root: &Path, app: &Path, migrate: MigrateFn) -> Layout 
 }
 
 fn is_repo(dir: &Path) -> bool {
-    dir.join("xc2").join("recomp").join("xc2ns2").join("config.py").is_file()
+    dir.join("xc3").join("recomp").join("xc3ns2").join("config.py").is_file()
         && dir.join("third_party").join("fefw-recomp").join("runtime").join("CMakeLists.txt").is_file()
 }
 
@@ -385,7 +385,7 @@ fn game_dir_of(cfg: &Config, repo: &Path) -> PathBuf {
         if package_tools().is_some() {
             return exe_dir();
         }
-        repo.join("work").join("play")
+        repo.join("build").join(if cfg!(windows) { "run-mingw" } else { "run-native" })
     } else {
         PathBuf::from(cfg.game_dir.trim())
     }

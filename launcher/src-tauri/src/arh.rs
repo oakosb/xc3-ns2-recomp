@@ -61,7 +61,7 @@ impl ArhIndex {
             return false;
         }
         // Known archive-level mod files / .ard record directories
-        if matches!(p.as_str(), "bf2.arh" | "bf2.ard" | "append.bin") {
+        if matches!(p.as_str(), "bf3.arh" | "bf3.ard" | "bf2.arh" | "bf2.ard" | "append.bin") {
             return true;
         }
         if let Some(first) = p.split('/').next() {
@@ -83,7 +83,11 @@ impl ArhIndex {
 
 /// Cached loader for `bf2.arh` keyed by file path so repeated `list_mods` calls stay fast.
 pub fn cached_arh_index(vanilla_romfs: Option<&Path>) -> Option<Arc<ArhIndex>> {
-    let arh_path = vanilla_romfs?.join("bf2.arh");
+    let arh_path = {
+        let base = vanilla_romfs?;
+        let p3 = base.join("bf3.arh");
+        if p3.is_file() { p3 } else { base.join("bf2.arh") }
+    };
     if !arh_path.is_file() {
         return None;
     }
