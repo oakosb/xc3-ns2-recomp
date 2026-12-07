@@ -267,10 +267,12 @@ int main(int argc, char **argv) {
     // Match XC3's deferred light-probe list writers by attachment format (R32G32_UINT list + R32_UINT mask)
     // rather than XC2's hardcoded 11-hash default list.
     if (!nxrt::config_has("nvn", "earlyz_fs")) nxrt::config_set("nvn", "earlyz_fs", "auto");
-    // Overlap guest CPU and render thread (present_ahead = auto -> 1) safely via whole-pool submit-time write capture.
+    // XC3 binds a 100 MiB dynamic SSBO range in pool 0x218f5c1000 that exceeds mirror_capture's 64 MiB / 44 MiB chunk cap
+    // and escapes to live guest memory. Keep present_ahead = 0 by default so the guest CPU does not overwrite that live SSBO
+    // for frame N+1 while nvn-render is still replaying frame N (which caused black flashes, tearing, and camera jumping in cutscenes).
     if (!nxrt::config_has("nvn", "mirror_capture")) nxrt::config_set("nvn", "mirror_capture", "auto");
     if (!nxrt::config_has("nvn", "snapshot_instances")) nxrt::config_set("nvn", "snapshot_instances", "auto");
-    if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "auto");
+    if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "0");
     // Keep graphics-stage storage writes in the mirror copy (same as XC2 NS2): avoids ~70-115 MiB / 10 s GPU->CPU writeback.
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
     if (!nxrt::config_has("upscale", "render_quality")) nxrt::config_set("upscale", "render_quality", "native");
