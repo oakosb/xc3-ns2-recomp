@@ -59,7 +59,7 @@ See [docs/BUILD_AND_RUN.md](docs/BUILD_AND_RUN.md) for prerequisites, `nxrecomp`
 | `third_party/fefw-recomp/runtime/` | Cross-platform `nxrt` OS/HLE + NVN→Vulkan runtime (`src/os/{win,posix}/`), and the XC3 game module (`games/xc3ns2/`). |
 | `tools/lifter/patches/` | Patches (`0001..0005`) applied on top of upstream `nxrecomp` (`third_party/nxrecomp/`, git-ignored). |
 | `dev/` | Scripted run helper (`dev/run.sh`) and `.nxs` input/screenshot scripts (`dev/scripts/`). |
-| `docs/` | [BUILD_AND_RUN.md](docs/BUILD_AND_RUN.md), [PLATFORM_LAYER.md](docs/PLATFORM_LAYER.md), and upstream docs. |
+| `docs/` | [BUILD_AND_RUN.md](docs/BUILD_AND_RUN.md), [PLATFORM_LAYER.md](docs/PLATFORM_LAYER.md), and [INVARIANTS.md](docs/INVARIANTS.md). |
 | `FINDINGS.md` | Verified XC3 technical reference: dump layout, 7-module table, build IDs, symbols, hook sites, and runtime notes. |
 | `build/` | Local build outputs and caches (git-ignored): `native/`, `mingw/`, `lift/`, `obj-native/`, `obj/`, `deps-src/`, `shader_cache/`, `run-native/`, `run-mingw/`. |
 
