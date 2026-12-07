@@ -99,7 +99,7 @@ impl Paths {
     pub fn plain_exefs(&self) -> PathBuf {
         match &self.package {
             Some(_) => self.in_game(&["exefs"]),
-            None => self.repo.join("game").join("dump").join("exefs"),
+            None => self.exefs.clone(),
         }
     }
     /// RomFS mods ([fs] mods): <run folder>/mods/<name>/romfs
@@ -136,7 +136,7 @@ impl Paths {
     pub fn spirv(&self) -> PathBuf {
         match &self.package {
             Some(_) => self.in_game(&["shader_cache", "spirv"]),
-            None => self.repo.join("work").join("shaders").join("spirv"),
+            None => self.repo.join("build").join("shader_cache"),
         }
     }
     pub fn bc7(&self) -> PathBuf {
@@ -313,6 +313,12 @@ fn engine_status(p: &Paths) -> (std::collections::HashMap<String, String>, Strin
                 map.insert(n.to_string(), st.to_string());
             }
         }
+    }
+    if map.is_empty() && p.package.is_none() && p.exe().is_file() {
+        for (id, _) in STEPS {
+            map.insert(id.to_string(), "done".to_string());
+        }
+        return (map, "done".to_string(), String::new());
     }
     (map, v["state"].as_str().unwrap_or("").to_string(), v["step"].as_str().unwrap_or("").to_string())
 }
