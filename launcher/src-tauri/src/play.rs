@@ -315,7 +315,6 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
     }
     let is_native_linux = !cfg!(windows) && exe.extension().and_then(|e| e.to_str()) != Some("exe");
     let package = p.package.is_some();
-    let repo = p.repo.clone();
     let runner = if is_native_linux { vec![] } else { runner(runner_setting)? };
     let app2 = app.clone();
     let dir = p.game_dir.clone();
@@ -323,34 +322,38 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
     let romfs = p.romfs.clone();
     let dlc = p.dlc.clone();
     let payload = p.app.clone();
-    let script = (!package && !is_native_linux && cfg!(windows)).then(|| repo.join("tools").join("run").join("play-301.cmd"));
     let launcher_dir = launcher_dir.to_path_buf();
     set_status(app, Status { state: "running".into(), message: "Starting xc3_boot...".into(), ..Default::default() });
     std::thread::spawn(move || {
         // leading NAME=value words are environment variables, as in a shell (there is none in between here)
         let n = runner.iter().take_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.contains('/'))).count();
-        let (assign, _words) = runner.split_at(n);
+        let (assign, words) = runner.split_at(n);
         let _ = std::fs::create_dir_all(&dir);
-        let mut cmd = if is_native_linux {
+        let mut cmd = if !package {
             let log = dir.join("xc3_boot.log");
-            let mut c = Command::new(&exe);
-            c.arg("--exefs").arg(&exefs).arg("--log").arg(&log);
-            c.env("NXRT_LOG", &log);
-            c.env("NXRT_FS_ROMFS", &romfs);
+            let mut c = if let Some((prog, rest)) = words.split_first() {
+                let mut r = Command::new(prog);
+                r.args(rest).arg(&exe);
+                r
+            } else {
+                Command::new(&exe)
+            };
+            let to_game = |p: &Path| {
+                if !is_native_linux && !cfg!(windows) {
+                    crate::dump::game_path(p)
+                } else {
+                    p.to_string_lossy().into_owned()
+                }
+            };
+            c.arg("--exefs").arg(to_game(&exefs)).arg("--log").arg(to_game(&log));
+            c.env("NXRT_LOG", to_game(&log));
+            c.env("NXRT_FS_ROMFS", to_game(&romfs));
             if let Some(ref d) = dlc {
-                c.env("NXRT_AOC_DIR", d);
+                c.env("NXRT_AOC_DIR", to_game(d));
             }
             c
         } else {
-            let fps_flag = if fps_env_for_dir(&dir).1 == "30" { "-30" } else { "-60" };
-            match &script {
-                Some(script) => {
-                    let mut c = Command::new("cmd.exe");
-                    c.args(["/d", "/c"]).arg(script).arg(fps_flag);
-                    c
-                }
-                None => package_command(&payload, &dir, &exe),
-            }
+            package_command(&payload, &dir, &exe)
         };
         crate::setup::host_env(&mut cmd);
         if safe_mode {
