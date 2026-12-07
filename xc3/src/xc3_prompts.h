@@ -368,8 +368,10 @@ inline void start_watcher() {
         std::array<std::vector<detail::TrackedAtlas>, 2> tracked;
         std::array<std::vector<uint32_t>, 2> seen_ids;
         int last_logged_style = -1;
+        uint32_t tick = 0;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            ++tick;
             const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
             const detail::Style style = detail::resolve_style(pcfg);
             const bool label_abxy = pcfg.label_abxy;
@@ -378,16 +380,21 @@ inline void start_watcher() {
                 NXLOG_I(detail::kTag, "active prompt style -> %s (req=%d, label_abxy=%d)",
                         detail::style_name(style), pcfg.prompt_style, label_abxy ? 1 : 0);
             }
+            // Only scan the NVN texture registry until each atlas is found (every 1 s); once tracked,
+            // never hold the texture registry lock during gameplay or cutscenes.
+            const bool do_scan = (tick % 4u == 0u);
             for (size_t i = 0; i < 2; ++i) {
                 const auto &spec = detail::kAtlases[i];
-                const std::vector<uint32_t> found = nxrt::gfx::texture_find_by_hash(
-                    detail::kNvnFormatBptcUnorm, spec.width, spec.height, spec.prefix_hash, 4096, &seen_ids[i]);
-                for (uint32_t id : found) {
-                    seen_ids[i].push_back(id);
-                    detail::TrackedAtlas tr;
-                    tr.tex_id = id;
-                    tracked[i].push_back(std::move(tr));
-                    NXLOG_I(detail::kTag, "tracked %s as live texture %u (%ux%u)", spec.name, id, spec.width, spec.height);
+                if (tracked[i].empty() && do_scan) {
+                    const std::vector<uint32_t> found = nxrt::gfx::texture_find_by_hash(
+                        detail::kNvnFormatBptcUnorm, spec.width, spec.height, spec.prefix_hash, 4096, &seen_ids[i]);
+                    for (uint32_t id : found) {
+                        seen_ids[i].push_back(id);
+                        detail::TrackedAtlas tr;
+                        tr.tex_id = id;
+                        tracked[i].push_back(std::move(tr));
+                        NXLOG_I(detail::kTag, "tracked %s as live texture %u (%ux%u)", spec.name, id, spec.width, spec.height);
+                    }
                 }
                 for (auto &tr : tracked[i]) {
                     if (tr.applied_style == static_cast<int>(style) && tr.applied_label_abxy == label_abxy) continue;
