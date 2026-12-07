@@ -604,27 +604,37 @@ std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
         cache[id] = nullptr;
         return nullptr;
     }
-    std::string name(16, '0');
-    for (int i = 0; i < 16; ++i) name[15 - i] = "0123456789abcdef"[static_cast<unsigned>(id >> (4 * i)) & 0xF];
-    const std::string base = config_get_str("aoc", "dir", "game/dlc") + "/" + name;
-    std::string dir = base + "/romfs";
-    std::string err;
-    auto img = std::make_shared<fs::RomfsImage>();
-    if (!img->build(dir, &err)) {
-        // Some dumps keep an extra "0" level between the content id and romfs - <aoc>/<id>/0/romfs, as in issue #20.
-        // Try that before giving up, and log which one served so a wrong dump is visible in one line.
-        const std::string alt = base + "/0/romfs";
-        std::string err2;
-        auto alt_img = std::make_shared<fs::RomfsImage>();
-        if (!alt_img->build(alt, &err2)) {
-            NXLOG_W("aoc", "add-on content %s: %s (%s; also tried %s: %s)", name.c_str(), err.c_str(), dir.c_str(), alt.c_str(),
-                    err2.c_str());
-            cache[id] = nullptr;
-            return nullptr;
+    std::string name(16, '0'), name_hi(16, '0');
+    for (int i = 0; i < 16; ++i) {
+        const unsigned nib = static_cast<unsigned>(id >> (4 * i)) & 0xF;
+        name[15 - i] = "0123456789abcdef"[nib];
+        name_hi[15 - i] = "0123456789ABCDEF"[nib];
+    }
+    const std::string aoc_root = config_get_str("aoc", "dir", "game/dlc");
+    // Try both lowercase and uppercase hex IDs (case-sensitive Linux filesystems) and the optional "/0/romfs" level (issue #20).
+    const std::string candidates[] = {
+        aoc_root + "/" + name + "/romfs",
+        aoc_root + "/" + name_hi + "/romfs",
+        aoc_root + "/" + name + "/0/romfs",
+        aoc_root + "/" + name_hi + "/0/romfs",
+    };
+    std::string dir;
+    std::string first_err;
+    std::shared_ptr<fs::RomfsImage> img;
+    for (const std::string& cand : candidates) {
+        std::string err;
+        auto try_img = std::make_shared<fs::RomfsImage>();
+        if (try_img->build(cand, &err)) {
+            img = std::move(try_img);
+            dir = cand;
+            break;
         }
-        img = alt_img;
-        dir = alt;
-        NXLOG_I("aoc", "add-on content %s: romfs is one level down (%s)", name.c_str(), dir.c_str());
+        if (first_err.empty()) first_err = err + " (" + cand + ")";
+    }
+    if (!img) {
+        NXLOG_W("aoc", "add-on content %s: not found under %s (%s)", name.c_str(), aoc_root.c_str(), first_err.c_str());
+        cache[id] = nullptr;
+        return nullptr;
     }
     NXLOG_I("aoc", "add-on content %s served from %s", name.c_str(), dir.c_str());
     cache[id] = img;

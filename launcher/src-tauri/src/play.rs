@@ -332,8 +332,10 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
         let (assign, _words) = runner.split_at(n);
         let _ = std::fs::create_dir_all(&dir);
         let mut cmd = if is_native_linux {
+            let log = dir.join("xc3_boot.log");
             let mut c = Command::new(&exe);
-            c.arg("--exefs").arg(&exefs).arg("--log").arg(dir.join("xc3_boot.log"));
+            c.arg("--exefs").arg(&exefs).arg("--log").arg(&log);
+            c.env("NXRT_LOG", &log);
             c.env("NXRT_FS_ROMFS", &romfs);
             if let Some(ref d) = dlc {
                 c.env("NXRT_AOC_DIR", d);
@@ -386,11 +388,11 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
             Ok(c) => c,
             Err(e) => {
                 let what = if runner.is_empty() { String::new() } else { format!(" ({})", runner.join(" ")) };
-                set_status(&app2, Status { state: "exited".into(), crashed: true, message: format!("Could not start xc2_boot.exe: {e}{what}"), ..Default::default() });
+                set_status(&app2, Status { state: "exited".into(), crashed: true, message: format!("Could not start xc3_boot: {e}{what}"), ..Default::default() });
                 return;
             }
         };
-        set_status(&app2, Status { state: "running".into(), message: format!("xc2_boot.exe started (process {})", child.id()), ..Default::default() });
+        set_status(&app2, Status { state: "running".into(), message: format!("xc3_boot started (process {})", child.id()), ..Default::default() });
         if minimize || close_on_exit {
             if let Some(w) = app2.get_webview_window("main") {
                 let _ = w.minimize();
@@ -407,32 +409,27 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
             fill_missing_shaders(&payload, &dir);
         }
         let files = report_files(&dir, started);
-        let crash_file = files.iter().any(|f| f.fresh && f.name != "fefw.log");
+        let crash_file = files.iter().any(|f| f.fresh && f.name != "xc3_boot.log");
         let crashed = crash_file || code.map_or(true, |c| c != 0);
-        // Code 4 is both the CPU check's exit and the crash handler's: only a fresh fefw_fatal.txt means the processor (#82).
-        // fefw_fatal.txt is also written for other problems found before the game starts (the game's files cannot be read, #142):
-        // those show its explanation, after its first line
         let fatal_text = files
             .iter()
-            .any(|f| f.fresh && f.name == "fefw_fatal.txt")
-            .then(|| std::fs::read_to_string(dir.join("fefw_fatal.txt")).unwrap_or_default());
-        let cpu_fatal = fatal_text.as_deref().is_some_and(|t| t.is_empty() || t.starts_with("fefw cannot start on this processor"));
+            .any(|f| f.fresh && f.name == "nxrt_fatal.txt")
+            .then(|| std::fs::read_to_string(dir.join("nxrt_fatal.txt")).unwrap_or_default());
+        let cpu_fatal = fatal_text.as_deref().is_some_and(|t| t.is_empty() || t.starts_with("nxrt cannot start on this processor") || t.starts_with("fefw cannot start on this processor"));
         let mut other_fatal = fatal_text.filter(|_| !cpu_fatal).map(|t| fatal_message(&t)).filter(|m| !m.is_empty());
-        // a crash report that starts with the cause the game found beforehand (an incomplete dump, #64)
-        if other_fatal.is_none() && files.iter().any(|f| f.fresh && f.name == "fefw_crash.txt") {
-            other_fatal = likely_cause(&std::fs::read_to_string(dir.join("fefw_crash.txt")).unwrap_or_default());
+        if other_fatal.is_none() && files.iter().any(|f| f.fresh && f.name == "nxrt_crash.txt") {
+            other_fatal = likely_cause(&std::fs::read_to_string(dir.join("nxrt_crash.txt")).unwrap_or_default());
         }
         let message = match (&wait_err, code) {
-            (Some(e), _) => format!("Lost track of xc2_boot.exe: {e}"),
-            (None, Some(0)) => "xc2_boot.exe exited normally.".to_string(),
+            (Some(e), _) => format!("Lost track of xc3_boot: {e}"),
+            (None, Some(0)) => "xc3_boot exited normally.".to_string(),
             (None, Some(_)) if other_fatal.is_some() => other_fatal.unwrap_or_default(),
             (None, Some(4)) if cpu_fatal => match crate::cpu::build_variant() {
-                // xc2_boot.exe was built for another processor (the folder moved, the processor changed): Set up builds the one for this
-                Some(_) => "xc2_boot.exe stopped before the game started: it was built for a processor with features this one lacks (fefw_fatal.txt says which). Run Set up again: it builds the version of the game for this processor.".to_string(),
-                None => "xc2_boot.exe stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). fefw_fatal.txt says which.".to_string(),
+                Some(_) => "xc3_boot stopped before the game started: it was built for a processor with features this one lacks (nxrt_fatal.txt says which). Run Set up again: it builds the version of the game for this processor.".to_string(),
+                None => "xc3_boot stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). nxrt_fatal.txt says which.".to_string(),
             },
-            (None, Some(c)) => format!("xc2_boot.exe exited with code {} (0x{:08X}).", c, c as u32),
-            (None, None) => "xc2_boot.exe was ended by the system.".to_string(),
+            (None, Some(c)) => format!("xc3_boot exited with code {} (0x{:08X}).", c, c as u32),
+            (None, None) => "xc3_boot was ended by the system.".to_string(),
         };
         set_status(&app2, Status { state: "exited".into(), code, crashed, files, message });
         if close_on_exit && !crashed {
