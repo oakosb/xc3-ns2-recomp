@@ -169,39 +169,6 @@ const SECTIONS = [
     ],
   },
   {
-    title: 'settings.sec.enhancements', icon: 'sparkles', file: 'game',
-    fields: [
-      { id: 'nav_overlay', type: 'toggle', label: 'settings.navOverlay.label', sec: 'xc2', key: 'nav_overlay', def: '1',
-        hint: 'settings.navOverlay.hint' },
-      { id: 'nav_color', type: 'select', label: 'settings.navColor.label', sec: 'xc2', key: 'nav_color', def: 'aegis',
-        options: [['aegis', 'settings.navColor.aegis'], ['crimson', 'settings.navColor.crimson'], ['auto', 'settings.navColor.auto'], ['cyan', 'settings.navColor.cyan']],
-        normalize: (v) => {
-          const s = String(v).trim().toLowerCase();
-          if (s === 'crimson' || s === 'auto' || s === 'cyan') return s;
-          return 'aegis';
-        },
-        hint: 'settings.navColor.hint' },
-      { id: 'voice_subtitles', type: 'toggle', label: 'settings.voiceSubtitles.label', sec: 'xc2', key: 'voice_subtitles', def: '1',
-        hint: 'settings.voiceSubtitles.hint' },
-      { id: 'voice_density', type: 'select', label: 'settings.voiceDensity.label', sec: 'xc2', key: 'voice_density', def: 'full',
-        options: [['full', 'settings.voiceDensity.full'], ['balanced', 'settings.voiceDensity.balanced'], ['minimal', 'settings.voiceDensity.minimal']],
-        hint: 'settings.voiceDensity.hint' },
-      { id: 'voice_lang', type: 'select', label: 'settings.voiceLang.label', sec: 'xc2', key: 'voice_lang', def: 'zh_hans',
-        // Built-in labels plus whatever is installed (see voiceLangOptions above).
-        options: voiceLangOptions,
-        normalize: (v) => {
-          const s = String(v).trim().toLowerCase();
-          if (s === 'zh_cn' || s === 'zh-cn' || s === 'zh_hans') return 'zh_hans';
-          if (s === 'zh_tw' || s === 'zh-tw' || s === 'zh_hant') return 'zh_hant';
-          if (s === 'jp') return 'ja';
-          // Any other code is kept as written: rewriting an installed pack's stem back to Chinese on
-          // the next save would silently switch the player's subtitles off.
-          return /^[a-z0-9_-]{1,32}$/.test(s) ? s : 'zh_hans';
-        },
-        hint: 'settings.voiceLang.hint' },
-    ],
-  },
-  {
     title: 'settings.sec.launcher', icon: 'wrench', file: 'config',
     fields: [
       { id: 'lang', type: 'language', label: 'settings.lang.label', hint: 'settings.lang.hint' },

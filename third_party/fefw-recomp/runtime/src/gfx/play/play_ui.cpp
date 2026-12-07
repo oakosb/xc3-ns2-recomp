@@ -25,6 +25,7 @@
 #include "extras/hdr_pattern.h"
 #include "extras/temporal.h"
 #include "nxrt/frame_limiter.h"
+#include "nxrt/game.h"
 #include "nxrt/input_source.h"
 #include "nxrt/lowlat.h"
 #include "nxrt/nvn_backend.h"
@@ -2065,7 +2066,16 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
         // Custom sleek top header bar
         ImGui::PushStyleColor(ImGuiCol_Text, kGold);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(tr("异度神剑 2  ·  系统设置", "Xenoblade Chronicles 2  ·  Settings"));
+        const auto* ginfo = nxrt::game::current();
+        if (ginfo && ginfo->id && std::strcmp(ginfo->id, "xc3ns2") == 0) {
+            ImGui::TextUnformatted(tr("异度神剑 3  ·  系统设置", "Xenoblade Chronicles 3  ·  Settings"));
+        } else if (ginfo && ginfo->id && std::strcmp(ginfo->id, "xc2ns2") == 0) {
+            ImGui::TextUnformatted(tr("异度神剑 2  ·  系统设置", "Xenoblade Chronicles 2  ·  Settings"));
+        } else {
+            char hdr[160];
+            std::snprintf(hdr, sizeof(hdr), "%s  ·  %s", (ginfo && ginfo->title) ? ginfo->title : "nxrt", tr("系统设置", "Settings"));
+            ImGui::TextUnformatted(hdr);
+        }
         ImGui::PopStyleColor();
 
         const float close_w = px(92.0f);

@@ -89,7 +89,7 @@ export const en = {
   'play.openModsFolder': 'Open mods folder',
     'play.addToSteam': 'Add to Steam',
     'play.updateSteam': 'Update Steam shortcut',
-    'play.addToSteamHint': 'Adds xc2_boot.exe to Steam as a non-Steam game (Steam runs it with Proton), for Big Picture and the Steam Deck\'s Game Mode.',
+    'play.addToSteamHint': 'Adds xc3_boot to Steam as a non-Steam game, for Big Picture and the Steam Deck\'s Game Mode.',
     'play.supportOfficial': 'Built out of love. Please support the official release and the future of the Xenoblade series.',
     'play.features': 'In-Game Features',
     'play.featureNav': '3D Navigation',
@@ -487,7 +487,7 @@ export const en = {
     'settings.minimizeOnPlay.label': 'Minimise while the game runs',
     'settings.runner.label': 'Runner (Wine / Proton)',
     'settings.runner.placeholder': 'Steam\'s Proton if installed, else umu-run, else wine',
-    'settings.runner.hint': 'The command that starts xc2_boot.exe on Linux, for example umu-run (Proton) or wine. Empty: Steam\'s Proton, then umu-run, then wine. The xc2_boot.exe path is appended.',
+    'settings.runner.hint': 'Optional command prefix for Windows builds on Linux (native Linux xc3_boot runs directly without a runner).',
 
     // ----- about -----
     'about.launcherWord': 'launcher',

@@ -88,7 +88,7 @@ export const zh = {
   'play.openModsFolder': '打开模组目录',
     'play.addToSteam': '添加到 Steam',
     'play.updateSteam': '更新 Steam 快捷方式',
-    'play.addToSteamHint': '把 xc2_boot.exe 作为非 Steam 游戏添加到 Steam（Steam 用 Proton 运行），可在大屏幕模式和 Steam Deck 的游戏模式中启动。',
+    'play.addToSteamHint': '把 xc3_boot 作为非 Steam 游戏添加到 Steam，可在大屏幕模式和 Steam Deck 的游戏模式中启动。',
     'play.supportOfficial': '始于热爱，请支持正版，为了《异度神剑》系列的未来。',
     'play.features': '游戏内增强',
     'play.featureNav': '3D 场景导航',
@@ -447,7 +447,7 @@ export const zh = {
     'settings.minimizeOnPlay.label': '游戏运行时最小化',
     'settings.runner.label': '运行器（Wine / Proton）',
     'settings.runner.placeholder': '优先用 Steam 自带的 Proton，其次 umu-run，最后 wine',
-    'settings.runner.hint': '在 Linux 上启动 xc2_boot.exe 的命令，例如 umu-run（Proton）或 wine。留空时依次尝试 Steam 自带的 Proton、umu-run、wine。xc2_boot.exe 的路径会加在其后。',
+    'settings.runner.hint': '在 Linux 上运行 Windows 版时的可选启动器命令（原生 Linux xc3_boot 会直接运行）。',
 
     // ----- 关于 -----
     'about.launcherWord': '启动器',

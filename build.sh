@@ -247,7 +247,7 @@ if [ "$FLAVOUR" = "mingw" ]; then
     INCS+=(-I"$DEPS_CACHE/sdl3-src/include")
 fi
 BOOT_OBJS=()
-for src in "$REPO/xc3/src/xc3_boot.cpp" "$REPO/xc2/src/x2_opus301.cpp" "$REPO/xc2/src/x2_audio301.cpp"; do
+for src in "$REPO/xc3/src/xc3_boot.cpp" "$REPO/xc3/src/sdk_opus.cpp" "$REPO/xc3/src/sdk_audio.cpp"; do
     o="$RT_BUILD/$(basename "${src%.cpp}").obj"
     BOOT_OBJS+=("$o")
     "$CXX" -std=c++20 -O2 -w -fno-strict-aliasing -DVMA_STATIC_VULKAN_FUNCTIONS=0 -DVMA_DYNAMIC_VULKAN_FUNCTIONS=1 \
