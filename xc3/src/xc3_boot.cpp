@@ -261,6 +261,8 @@ int main(int argc, char **argv) {
     if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "auto");
     // Keep graphics-stage storage writes in the mirror copy (same as XC2 NS2): avoids ~70-115 MiB / 10 s GPU->CPU writeback.
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
+    // Keep nvn-render on P-cores (apart from main's physical core) so hybrid CPUs do not spill replay onto E-cores.
+    if (!nxrt::config_has("sched", "render_place")) nxrt::config_set("sched", "render_place", "apart");
     if (!nxrt::config_has("am", "resolution")) nxrt::config_set("am", "resolution", "1920x1080");
     if (!nxrt::config_has("upscale", "render_quality")) nxrt::config_set("upscale", "render_quality", "native");
 #ifndef _WIN32
