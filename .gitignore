@@ -53,3 +53,9 @@ shader_order.txt
 *.orig
 __pycache__/
 *.pyc
+
+# ---- XC3 local runs & logs ----
+/game/
+dev/out/
+*.log
+*.log.prev

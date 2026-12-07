@@ -1,0 +1,29 @@
+# bring-up: dismiss the autosave notice and the update dialog, then walk the title screen into the main menu
+@frame 1840
+press A for 16
+@frame 2400
+@shot 01-a1
+@frame 2600
+press A for 16
+@frame 3000
+@shot 02-a2
+@frame 3100
+press A for 16
+@frame 3400
+@shot 03-a3
+@frame 3500
+press A for 16
+@frame 3800
+@shot 04-a4
+@frame 4000
+press A for 16
+@frame 4300
+@shot 05-a5
+@frame 4600
+press A for 16
+@frame 5000
+@shot 06-a6
+@frame 5400
+@shot 07-a7
+@frame 5800
+@pass

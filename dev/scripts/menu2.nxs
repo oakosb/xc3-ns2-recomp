@@ -1,0 +1,48 @@
+# from the title: dismiss the autosave notice, the update dialog and the DLC banner,
+# then choose NEW GAME (Normal) and let the prologue load.
+@frame 1840
+press A for 16
+@frame 2400
+@shot 01
+@frame 2600
+press A for 16
+@frame 2900
+press A for 16
+@frame 3200
+press A for 16
+@frame 3800
+press A for 16
+@frame 4200
+@shot 02-newgame-list
+@frame 4600
+press A for 16
+@frame 5000
+@shot 03-difficulty
+@frame 5400
+press A for 16
+@frame 5800
+@shot 04-after-difficulty
+@frame 6400
+press A for 16
+@frame 7000
+@shot 05
+@frame 8000
+@shot 06
+@frame 9000
+@shot 07
+@frame 10000
+@shot 08
+@frame 11500
+@shot 09
+@frame 13000
+@shot 10
+@frame 14500
+@shot 11
+@frame 16000
+@shot 12
+@frame 18000
+@shot 13
+@frame 20000
+@shot 14
+@frame 22000
+@pass

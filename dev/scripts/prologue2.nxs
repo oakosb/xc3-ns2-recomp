@@ -1,0 +1,107 @@
+# title -> NEW GAME (Normal) -> prologue: screenshots across the loading-to-cutscene transition
+# (the green flash), then skip the opening and hold in gameplay with movement, as a player does.
+@frame 1840
+press A for 16
+@frame 2400
+press A for 16
+@frame 2900
+press A for 16
+@frame 3200
+press A for 16
+@frame 3800
+press A for 16
+@frame 4200
+press A for 16
+@frame 4600
+press A for 16
+@frame 5000
+press A for 16
+@frame 5400
+press A for 16
+@frame 6400
+press A for 16
+@frame 7000
+@shot 01
+@frame 7600
+@shot 02
+@frame 8200
+@shot 03
+@frame 8800
+@shot 04
+@frame 9400
+@shot 05
+@frame 9800
+@shot 06
+@frame 10100
+@shot 07
+@frame 10300
+@shot 08
+@frame 10500
+@shot 09
+@frame 10700
+@shot 10
+@frame 10900
+@shot 11
+@frame 11200
+@shot 12
+@frame 11600
+@shot 13
+@frame 12200
+@shot 14
+@frame 13000
+@shot 15
+# the opening: skip it the way a player does (A, then the skip prompt's confirm), with shots in between
+@frame 15000
+press A for 12
+@frame 15300
+@shot 16-after-A
+@frame 15600
+press A for 12
+@frame 15900
+@shot 17
+@frame 16200
+press A for 12
+@frame 16500
+@shot 18
+@frame 16800
+press A for 12
+@frame 17100
+@shot 19
+@frame 17400
+press A for 12
+@frame 17700
+@shot 20
+@frame 18000
+press A for 12
+@frame 18300
+@shot 21
+@frame 18600
+press A for 12
+@frame 18900
+@shot 22
+@frame 19200
+press A for 12
+@frame 19500
+@shot 23
+# hold in gameplay: walk, and take a shot every ~20 s to see whether the frame counter advances
+@frame 20000
+stick left 0 1 for 2000
+@frame 23000
+@shot 24
+@frame 26000
+press A for 12
+@frame 29000
+@shot 25
+@frame 32000
+stick left 0 1 for 2000
+@frame 35000
+@shot 26
+@frame 38000
+@shot 27
+@frame 41000
+@shot 28
+@frame 44000
+@shot 29
+@frame 47000
+@shot 30
+@pass
