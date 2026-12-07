@@ -136,7 +136,7 @@ impl Paths {
     pub fn spirv(&self) -> PathBuf {
         match &self.package {
             Some(_) => self.in_game(&["shader_cache", "spirv"]),
-            None => self.repo.join("build").join("shader_cache"),
+            None => self.repo.join("build").join("shader_cache").join("spirv"),
         }
     }
     pub fn bc7(&self) -> PathBuf {
