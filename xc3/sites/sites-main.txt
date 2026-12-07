@@ -16,6 +16,10 @@ entryhook 7101079770
 entryhook 710107a170  # use the same scene-size effects for allocation and drawing
 inline 71010749ac     # allocate the reconstruction output when its size changes
 
+# Gameplay stability and CPU performance hooks (XC3 3.0.0)
+entryhook 7100f71b60  # tutorial queue type 8: guard null +0x100 when fired before type 2
+entryhook 7100fa36e0  # game spinlock: yielding host atomic exchange instead of busy-spin
+
 # Notes
 #  - Every line is an address the lifter turns into a hook; no game bytes are here.
 #  - ASCII only: the lifter reads this file with the locale encoding, and a non-ASCII byte breaks the lift.

@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <immintrin.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -258,6 +259,8 @@ int main(int argc, char **argv) {
     if (!nxrt::config_has("nvn", "mirror_capture")) nxrt::config_set("nvn", "mirror_capture", "auto");
     if (!nxrt::config_has("nvn", "snapshot_instances")) nxrt::config_set("nvn", "snapshot_instances", "auto");
     if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "auto");
+    // Keep graphics-stage storage writes in the mirror copy (same as XC2 NS2): avoids ~70-115 MiB / 10 s GPU->CPU writeback.
+    if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
     if (!nxrt::config_has("am", "resolution")) nxrt::config_set("am", "resolution", "1920x1080");
     if (!nxrt::config_has("upscale", "render_quality")) nxrt::config_set("upscale", "render_quality", "native");
 #ifndef _WIN32
@@ -473,6 +476,51 @@ int main(int argc, char **argv) {
         *reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(g_rtld_base + 0x3000)) = 1;
         return 1;
     });
+
+    // Tutorial message queue type 8 (main+0xf71b60): dereferences [self + 0x100] created by type 2 (main+0xf71a00);
+    // skip safely if type 8 arrives before type 2.
+    nxrt::hook_add_entry(g_main_base + 0xf71b60, [](Ctx *c, uint64_t, void *) -> int {
+        const uint64_t self = c->x[0];
+        if (!self || *reinterpret_cast<const uint64_t *>(static_cast<uintptr_t>(self + 0x100)) != 0) return 0;
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 20)
+            NXLOG_W("xc3", "tutorial type 8 before type 2 (self 0x%llx, +0x100 null): skipped",
+                    static_cast<unsigned long long>(self));
+        return 1;
+    });
+
+    // Game spinlock (main+0xfa36e0, ~300 call sites): swpa 1 loop with optional float timeout in s0 (v[0].f[0]).
+    // Pause and yield on contention so worker threads do not starve the render-recording thread (guest-83).
+    if (!std::getenv("XC3_NO_SPINLOCK")) {
+        nxrt::hook_add_entry(g_main_base + 0xfa36e0, [](Ctx *c, uint64_t, void *) -> int {
+            auto *p = reinterpret_cast<std::atomic<uint32_t> *>(static_cast<uintptr_t>(c->x[0]));
+            if (p->exchange(1, std::memory_order_acquire) != 1) return 1;
+            const float timeout = c->v[0].f[0];
+            using clk = std::chrono::steady_clock;
+            const auto t0 = timeout > 0.0f ? clk::now() : clk::time_point{};
+            for (int round = 0;; ++round) {
+                for (int i = 0; i < 64; ++i) {
+                    _mm_pause();
+                    if (p->load(std::memory_order_relaxed) != 1 && p->exchange(1, std::memory_order_acquire) != 1)
+                        return 1;
+                }
+                if (timeout > 0.0f && std::chrono::duration<float>(clk::now() - t0).count() > timeout) return 1;
+                if (round >= 8) std::this_thread::yield();
+            }
+        });
+    }
+
+    // SDK memmove (sdk+0x798a20): replace large lifted 16-byte emulated NEON copies with native std::memmove.
+    if (!std::getenv("XC3_NO_MEMMOVE")) {
+        nxrt::hook_add_entry(g_sdk_base + 0x798a20, [](Ctx *c, uint64_t, void *) -> int {
+            const uint64_t n = c->x[2];
+            if (n < 512) return 0;
+            std::memmove(reinterpret_cast<void *>(static_cast<uintptr_t>(c->x[0])),
+                         reinterpret_cast<const void *>(static_cast<uintptr_t>(c->x[1])),
+                         static_cast<size_t>(n));
+            return 1;
+        });
+    }
 
     // ---- 3. link ----
     // [boot] guest_relinks must be off for this harness. The runtime's auto rule turns it on whenever a module named

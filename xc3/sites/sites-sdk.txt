@@ -10,6 +10,7 @@
 
 entryhook 7500170030   # nn::os::detail::ThreadManagerImplByHorizon ctor: reads the boot parameter block's thread handle
 entryhook 750016dcc0   # nn::os::detail::VammManager::AllocateAddressRegion: initialize the manager before the first use
+entryhook 7500798a20   # memmove: host std::memmove fast path for large copies (>= 512 bytes)
 
 # Notes
 #  - Every line is an address the lifter turns into a hook; no game bytes are here.
