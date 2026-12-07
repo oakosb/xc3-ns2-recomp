@@ -1142,9 +1142,29 @@ bool async_submit() {
     return on;
 }
 
+void arm_fence_syncs(const CmdList& list, uint64_t serial, int depth = 0) {
+    if (depth > 16) return;
+    for (Sync* s : list.fence_syncs) {
+        if (!s) continue;
+        s->serial.store(serial, std::memory_order_release);
+        s->armed.store(true, std::memory_order_release);
+    }
+    for (uint64_t h : list.called_handles) {
+        if (Ref<CmdList> sub = handle_lookup(h)) arm_fence_syncs(*sub, serial, depth + 1);
+    }
+}
+
 uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
-    if (!g) return ++g_idle_serial;
-    if (g->dev->device_lost()) return g->reserved.fetch_add(1) + 1;
+    if (!g) {
+        const uint64_t serial = ++g_idle_serial;
+        for (const Ref<CmdList>& l : lists) if (l) arm_fence_syncs(*l, serial);
+        return serial;
+    }
+    if (g->dev->device_lost()) {
+        const uint64_t serial = g->reserved.fetch_add(1) + 1;
+        for (const Ref<CmdList>& l : lists) if (l) arm_fence_syncs(*l, serial);
+        return serial;
+    }
     NXFT("submit");
     // [nvn] mirror_capture: the CPU's writes since the last submit are copied now, before the game can write its next frame; capture and
     // queueing under one lock, so captures stay in queue order
@@ -1152,12 +1172,14 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     std::unique_lock<std::mutex> cap_lk(cap_order, std::defer_lock);
     std::shared_ptr<void> cap;
     if (mirror_capture_on()) { cap_lk.lock(); cap = mirror_capture_take(); }
-    return queue_submit([lists, cap](Frame& f) {
+    const uint64_t serial = queue_submit([lists, cap](Frame& f) {
         mirror_capture_set(cap);
         replay_begin_submit(f);
         replay_lists(f, lists);
         replay_end_submit(f);
     }, !async_submit(), false);
+    for (const Ref<CmdList>& l : lists) if (l) arm_fence_syncs(*l, serial);
+    return serial;
 }
 
 uint64_t flush() { return g ? g->reserved.load() : g_idle_serial.load(); }

@@ -129,20 +129,24 @@ void main() {
         k += dot(lin[i], vec3(0.25, 0.5, 0.25));
     }
     k = max(k / 9.0, 1e-8);
-    vec3 sum = vec3(0.0), m1 = vec3(0.0), m2 = vec3(0.0), bmin = vec3(1e9), bmax = vec3(-1e9);
+    vec3 sum_out = vec3(0.0), sum_in = vec3(0.0), m1 = vec3(0.0), m2 = vec3(0.0), bmin = vec3(1e9), bmax = vec3(-1e9);
     ivec2 best = region(ic);   // the nearest-depth texel, the centre one on ties
     float best_z = texelFetch(u_depth, aux(pc.depth_base, pc.depth_ratio, best), 0).r;
-    float wsum = 0.0, wmax = 0.0;
+    float wsum_out = 0.0, wsum_in = 0.0, wmax = 0.0;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             ivec2 t = ic + ivec2(dx, dy);
             ivec2 tc = region(t);
             vec3 c = tonemap(lin[(dy + 1) * 3 + dx + 1], k);
-            vec2 d = (vec2(t) + 0.5 - q) * kscale;   // sample minus pixel centre, output pixels
-            float w = exp(-2.0 * dot(d, d));
-            sum += c * w;
-            wsum += w;
-            wmax = max(wmax, w);
+            vec2 d_in = vec2(t) + 0.5 - q;           // sample minus pixel centre, input texels
+            vec2 d_out = d_in * kscale;              // sample minus pixel centre, output pixels
+            float w_in = exp(-6.0 * dot(d_in, d_in));
+            float w_out = exp(-2.0 * dot(d_out, d_out));
+            sum_in += c * w_in;
+            wsum_in += w_in;
+            sum_out += c * w_out;
+            wsum_out += w_out;
+            wmax = max(wmax, w_out);
             vec3 y = ycocg(c);
             m1 += y;
             m2 += y * y;
@@ -155,24 +159,49 @@ void main() {
             }
         }
     }
-    vec3 cur = sum / max(wsum, 1e-6);
+    vec3 cur_spatial = sum_in / max(wsum_in, 1e-6);
+    vec3 cur_sharp = sum_out / max(wsum_out, 1e-6);
     vec3 mean = m1 / 9.0;
     vec3 sd = sqrt(max(m2 / 9.0 - mean * mean, vec3(0.0)));
-    vec3 lo = max(bmin, mean - 1.25 * sd), hi = min(bmax, mean + 1.25 * sd);
 
     ivec2 mt = (pc.flags & kMotionOut) != 0u ? ivec2(pc.mv_base + floor((vec2(o) + 0.5) * pc.mv_ratio)) : aux(pc.mv_base, pc.mv_ratio, best);
-    vec2 puv = uv + texelFetch(u_motion, mt, 0).rg * pc.mv_scale + pc.mv_offset;
+    ivec2 mt_c = (pc.flags & kMotionOut) != 0u ? mt : aux(pc.mv_base, pc.mv_ratio, region(ic));
+    vec2 mv_uv = texelFetch(u_motion, mt, 0).rg * pc.mv_scale + pc.mv_offset;
+    vec2 mv_center = texelFetch(u_motion, mt_c, 0).rg * pc.mv_scale + pc.mv_offset;
+    vec2 puv = uv + mv_uv;
+    float mv_px = length(mv_uv * pc.out_size);
+    float mv_edge = smoothstep(0.75, 2.5, length((mv_uv - mv_center) * pc.out_size));
+    float motion_t = smoothstep(0.25, 3.0, mv_px);
+    float gamma = mix(2.0, 1.15, max(motion_t, mv_edge));
+    vec3 lo = max(bmin, mean - gamma * sd), hi = min(bmax, mean + gamma * sd);
+
     float hw = 0.0;
-    vec3 hist = cur;
+    float clip_ratio = 0.0;
+    vec3 hist = cur_spatial;
     if ((pc.flags & kReset) == 0u && all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)))) {
         vec3 hy = ycocg(tonemap(history(puv), k));
         vec3 cy = clip_box(lo, hi, hy);
         hist = rgb(cy);
-        hw = textureLod(u_hist, puv, 0.0).a * clamp(1.0 - 4.0 * length(cy - hy), 0.0, 1.0);
+        float clip_dist = length(cy - hy);
+        float box_span = length(hi - lo) + 0.03;
+        clip_ratio = clip_dist / box_span;
+        float reject = mix(1.0, 3.5, max(motion_t, mv_edge));
+        hw = textureLod(u_hist, puv, 0.0).a * clamp(1.0 - reject * clip_ratio, 0.0, 1.0);
+        if (mv_edge > 0.25 && clip_ratio > 0.15) hw *= 0.25;
     }
     if ((pc.flags & kMask) != 0u) hw *= 1.0 - clamp(texelFetch(u_mask, aux(pc.mask_base, pc.mask_ratio, region(ic)), 0).r, 0.0, 1.0);
-    float total = min(hw + wmax, pc.max_weight);
-    float a = total > 1e-6 ? clamp(wmax / total, 0.0, 1.0) : 1.0;
+    // Crisp input-space filter on reset/disoccluded pixels (no nearest-neighbor stairstepping on cuts);
+    // once temporal history exists, splat cur_sharp with its output-space sample weight so moving scenes
+    // keep full temporal super-resolution and stationary thin hair locks in without jitter shimmer.
+    vec3 cur = mix(cur_spatial, cur_sharp, smoothstep(0.0, 0.25, hw));
+    float max_w = mix(pc.max_weight * 2.0, max(pc.max_weight * 0.75, 6.0), motion_t);
+    float w_eff = max(wmax, 0.12 * motion_t);
+    // Dampen subpixel jitter oscillation on stationary high-contrast edges (e.g. thin hair strands).
+    float contrast = clamp(length(sd) * 4.0, 0.0, 1.0);
+    if (clip_ratio < 0.1) w_eff *= mix(1.0, 0.45, (1.0 - motion_t) * contrast);
+    if (hw < 0.01) w_eff = max(w_eff, 0.5);
+    float total = min(hw + w_eff, max_w);
+    float a = total > 1e-6 ? clamp(w_eff / total, 0.0, 1.0) : 1.0;
     imageStore(o_hist, o, vec4(untonemap(mix(hist, cur, a), k), total));
 }
 """

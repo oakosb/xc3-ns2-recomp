@@ -293,11 +293,12 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
     return true;
 }
 
-bool spirv_outputs_to_private(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, uint32_t keep_mask) {
+static bool outputs_to_private(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, uint32_t keep_mask, bool retain_at_emit) {
     if (in.size() < 5) return false;
     enum : uint32_t {
         OpVariableOp = 59, OpLoadOp = 61, OpStoreOp = 62, OpAccessChainOp = 65, OpInBoundsAccessChainOp = 66,
-        OpDecorateOp = 71, OpEntryPointOp = 15, StoragePrivate = 6, DecIndex = 32, DecComponent = 31, DecBuiltIn = 11,
+        OpDecorateOp = 71, OpEntryPointOp = 15, OpEmitVertex = 218, OpEmitStreamVertex = 220,
+        StoragePrivate = 6, DecIndex = 32, DecComponent = 31, DecBuiltIn = 11,
     };
     std::vector<Inst> insts;
     for (size_t i = 5; i < in.size();) {
@@ -313,6 +314,7 @@ bool spirv_outputs_to_private(const std::vector<uint32_t>& in, std::vector<uint3
     std::map<uint32_t, uint32_t> priv_ptr;                          // pointee -> existing StoragePrivate ptr
     std::map<uint32_t, uint32_t> out_var, loc_of;
     std::set<uint32_t> builtin;
+    std::set<uint32_t> captured;
     for (const Inst& n : insts) {
         const uint32_t* w = &in[n.at];
         if (!first_function && n.op == OpFunction) first_function = n.at;
@@ -323,11 +325,13 @@ bool spirv_outputs_to_private(const std::vector<uint32_t>& in, std::vector<uint3
         } else if (n.op == OpVariableOp && n.len >= 4 && !first_function && w[3] == StorageOutput) out_var[w[2]] = w[1];
         else if (n.op == OpDecorateOp && n.len >= 4 && w[2] == DecorationLocation) loc_of[w[1]] = w[3];
         else if (n.op == OpDecorateOp && n.len >= 4 && w[2] == DecBuiltIn) builtin.insert(w[1]);
+        else if (n.op == OpDecorateOp && n.len >= 4 && w[2] == DecXfbBuffer) captured.insert(w[1]);
     }
     if (out_var.empty()) return false;
     std::set<uint32_t> drop_vars;
     for (const auto& kv : out_var) {
         if (builtin.count(kv.first) || !loc_of.count(kv.first)) continue;
+        if (retain_at_emit && !captured.count(kv.first)) continue;
         const uint32_t loc = loc_of[kv.first];
         if (loc < 32 && ((keep_mask >> loc) & 1u)) continue;
         drop_vars.insert(kv.first);
@@ -376,21 +380,29 @@ bool spirv_outputs_to_private(const std::vector<uint32_t>& in, std::vector<uint3
         }
     }
 
+    // Keep shader writes in the private variables. For XFB, publish their current values to the
+    // decorated Output variables just before each emit, after which Vulkan invalidates Output storage.
+    std::map<uint32_t, uint32_t> emitted;
+    if (retain_at_emit)
+        for (const uint32_t var : drop_vars) emitted[var] = bound++;
+
     const bool before_14 = in[1] < 0x10400;
     std::vector<uint32_t> res(in.begin(), in.begin() + 5);
     res.reserve(in.size() + emit_after_ptr.size() * 4);
     for (const Inst& n : insts) {
         std::vector<uint32_t> c(in.begin() + static_cast<std::ptrdiff_t>(n.at), in.begin() + static_cast<std::ptrdiff_t>(n.at + n.len));
         if (n.op == OpVariableOp && n.len >= 4 && drop_vars.count(c[2])) {
+            if (retain_at_emit)
+                res.insert(res.end(), {(4u << 16) | OpVariableOp, c[1], emitted.at(c[2]), StorageOutput});
             c[1] = remap_ptr[c[1]];
             c[3] = StoragePrivate;
         } else if ((n.op == OpAccessChainOp || n.op == OpInBoundsAccessChainOp) && n.len >= 4 && drop_chains.count(c[2])) {
             c[1] = remap_ptr[c[1]];
-        } else if (n.op == OpDecorateOp && n.len >= 4 && drop_vars.count(c[1]) &&
-                   (c[2] == DecorationLocation || c[2] == DecIndex || c[2] == DecComponent)) {
-            continue;
-        } else if (n.op == OpEntryPointOp && before_14) {
-            // OpEntryPoint model id name... interface ids: drop the demoted output variables from the interface
+        } else if (n.op == OpDecorateOp && n.len >= 3 && drop_vars.count(c[1])) {
+            if (retain_at_emit) c[1] = emitted.at(c[1]);
+            else if (c[2] == DecorationLocation || c[2] == DecIndex || c[2] == DecComponent) continue;
+        } else if (n.op == OpEntryPointOp && (before_14 || retain_at_emit)) {
+            // Before SPIR-V 1.4 only Input and Output variables belong in the entry point interface.
             size_t name_words = 0;
             const char* nm = reinterpret_cast<const char*>(&c[3]);
             const size_t max_chars = (c.size() - 3) * 4;
@@ -399,10 +411,21 @@ bool spirv_outputs_to_private(const std::vector<uint32_t>& in, std::vector<uint3
             name_words = chars / 4 + 1;
             const size_t iface = 3 + name_words;
             std::vector<uint32_t> d(c.begin(), c.begin() + static_cast<std::ptrdiff_t>(std::min(iface, c.size())));
-            for (size_t i = iface; i < c.size(); ++i)
-                if (!drop_vars.count(c[i])) d.push_back(c[i]);
+            for (size_t i = iface; i < c.size(); ++i) {
+                if (!before_14 || !drop_vars.count(c[i])) d.push_back(c[i]);
+                if (auto var = emitted.find(c[i]); var != emitted.end()) d.push_back(var->second);
+            }
             d[0] = (static_cast<uint32_t>(d.size()) << 16) | OpEntryPointOp;
             c = d;
+        }
+        if (n.op == OpEmitVertex || n.op == OpEmitStreamVertex) {
+            for (const auto& [var, output] : emitted) {
+                const uint32_t value = bound++;
+                res.insert(res.end(), {
+                    (4u << 16) | OpLoadOp, ptr_info.at(out_var.at(var)).second, value, var,
+                    (3u << 16) | OpStoreOp, output, value,
+                });
+            }
         }
         res.insert(res.end(), c.begin(), c.end());
         if (n.op == OpTypePointer && n.len == 4 && emit_after_ptr.count(c[1])) {
@@ -412,6 +435,10 @@ bool spirv_outputs_to_private(const std::vector<uint32_t>& in, std::vector<uint3
     res[3] = bound;
     out = std::move(res);
     return true;
+}
+
+bool spirv_outputs_to_private(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, uint32_t keep_mask) {
+    return outputs_to_private(in, out, keep_mask, false);
 }
 
 }  // namespace nxrt::nvn::be::gpu
@@ -937,7 +964,7 @@ bool spirv_init_outputs(const std::vector<uint32_t>& in, std::vector<uint32_t>& 
     }
     uint32_t bound = in[3];
     size_t entry_at = 0, first_function = 0;
-    uint32_t entries = 0;
+    uint32_t entries = 0, xfb_entry = 0;
     struct Scalar { bool is_float; uint32_t width; };
     std::map<uint32_t, Scalar> scalars;                                   // OpTypeFloat / OpTypeInt id -> kind, width
     std::map<uint32_t, std::pair<uint32_t, uint32_t>> vec_of;             // vector type -> (component type, count)
@@ -950,6 +977,7 @@ bool spirv_init_outputs(const std::vector<uint32_t>& in, std::vector<uint32_t>& 
     for (const Inst& n : insts) {
         const uint32_t* w = &in[n.at];
         if (n.op == OpEntryPoint && n.len >= 4) { if (!entries++) entry_at = n.at; }
+        else if (n.op == OpExecutionMode && n.len == 3 && w[2] == ExecXfb) xfb_entry = w[1];
         else if (n.op == OpFunction) { if (!first_function) first_function = n.at; }
         else if (n.op == OpTypeFloat && n.len >= 3) scalars[w[1]] = {true, w[2]};
         else if (n.op == OpTypeInt && n.len == 4) scalars[w[1]] = {false, w[2]};
@@ -1009,8 +1037,9 @@ bool spirv_init_outputs(const std::vector<uint32_t>& in, std::vector<uint32_t>& 
         auto sc = scalars.find(comp);
         if (sc == scalars.end() || sc->second.width != 32 || count < 1 || count > 4) return 0;
         const uint32_t one = sc->second.is_float ? 0x3f800000u : 1u;
+        const uint32_t w_init = (entry_func == xfb_entry) ? 0u : one;
         std::vector<uint32_t> parts;
-        for (uint32_t c = 0; c < count; ++c) parts.push_back(scalar_const(comp, first + c == 3 ? one : 0u));
+        for (uint32_t c = 0; c < count; ++c) parts.push_back(scalar_const(comp, first + c == 3 ? w_init : 0u));
         return vector ? composite_const(type, parts) : parts[0];
     };
     std::vector<uint32_t> stores;
@@ -1046,19 +1075,19 @@ bool spirv_init_outputs(const std::vector<uint32_t>& in, std::vector<uint32_t>& 
     }
     if (!insert_at) return false;
 
-    out.clear();
-    out.reserve(in.size() + decls.size() + stores.size() * 4 + 8);
-    out.insert(out.end(), in.begin(), in.begin() + 5);
+    const bool retain_at_emit = model == ModelGeometry && entry_func == xfb_entry;
+    std::vector<uint32_t> initialized(in.begin(), in.begin() + 5);
+    initialized.reserve(in.size() + decls.size() + stores.size() * 4 + 8);
     for (const Inst& n : insts) {
-        if (n.at == first_function) out.insert(out.end(), decls.begin(), decls.end());
-        if (n.at == insert_at) out.insert(out.end(), stores.begin(), stores.end());
-        out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(n.at), in.begin() + static_cast<std::ptrdiff_t>(n.at + n.len));
-        // a geometry shader's outputs are undefined again after every emitted vertex (Vulkan). Maxwell keeps them instead, so a shader that
-        // wrote an output once and emitted it twice would read (0,0,0,1) the second time; every GS this game ships rewrites each output
-        // before each emit, or returns right after its only one. A shader that relies on it needs Private shadow copies flushed at each emit.
-        if (model == ModelGeometry && (n.op == OpEmitVertexOp || n.op == OpEmitStreamVertexOp)) out.insert(out.end(), stores.begin(), stores.end());
+        if (n.at == first_function) initialized.insert(initialized.end(), decls.begin(), decls.end());
+        if (n.at == insert_at) initialized.insert(initialized.end(), stores.begin(), stores.end());
+        initialized.insert(initialized.end(), in.begin() + static_cast<std::ptrdiff_t>(n.at), in.begin() + static_cast<std::ptrdiff_t>(n.at + n.len));
+        if (model == ModelGeometry && !retain_at_emit && (n.op == OpEmitVertexOp || n.op == OpEmitStreamVertexOp))
+            initialized.insert(initialized.end(), stores.begin(), stores.end());
     }
-    out[3] = bound;
+    initialized[3] = bound;
+    if (retain_at_emit) return outputs_to_private(initialized, out, 0, true);
+    out = std::move(initialized);
     return true;
 }
 

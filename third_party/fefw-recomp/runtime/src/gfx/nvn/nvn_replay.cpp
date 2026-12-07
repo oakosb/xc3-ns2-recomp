@@ -427,10 +427,11 @@ bool g_pipe_xfb = false;             // the bound pipeline is a stream-out varia
 bool g_xfb_began = false;            // vkCmdBeginTransformFeedbackEXT is in effect in the open pass
 bool g_xfb_have_counter = false;     // a counter buffer holds the bytes written so far: the next begin continues after them
 gfx::Buffer g_xfb_counter;
-// One byte counter per feedback control buffer (NVN's Begin/End/Draw take its address): slot * 16 bytes into g_xfb_counter. vkCmdEndTransformFeedbackEXT
-// writes the bytes of the section there; DrawTransformFeedback reads them (vkCmdDrawIndirectByteCountEXT). written: the slot holds a count.
-constexpr uint32_t kXfbSlots = 256, kXfbSlotBytes = 16;
+// One byte counter per feedback control buffer (NVN's Begin/End/Pause/Resume/Draw take its address): slot * 16 bytes into g_xfb_counter.
+// Private host GPU buffer (never writes into guest RAM). Ring eviction replaces only the oldest slot instead of wiping all live emitters.
+constexpr uint32_t kXfbSlots = 4096, kXfbSlotBytes = 16;
 std::unordered_map<uint64_t, uint32_t> g_xfb_slot_of;
+uint64_t g_xfb_addr_of[kXfbSlots] = {};
 uint32_t g_xfb_slot_next = 0, g_xfb_cur = 0;
 bool g_xfb_slot_written[kXfbSlots] = {};
 // Windowed GPU counters for the primitive counters (13 = primitives generated, 14 = feedback primitives written): a ResetCounter whose window
@@ -868,12 +869,24 @@ VkImageViewType view_type_for(const DescriptorBinding& b) {
 }
 
 // ---- passes ----------------------------------------------------------------------------------------------------------------
-// Ends transform feedback in the open pass, remembering the bytes written in the counter buffer (a pass break must not restart the buffer).
+uint32_t xfb_slot_for(uint64_t addr) {
+    auto sit = g_xfb_slot_of.find(addr);
+    if (sit != g_xfb_slot_of.end()) return sit->second;
+    const uint32_t slot = g_xfb_slot_next++ % kXfbSlots;
+    if (g_xfb_addr_of[slot]) g_xfb_slot_of.erase(g_xfb_addr_of[slot]);
+    g_xfb_addr_of[slot] = addr;
+    g_xfb_slot_written[slot] = false;
+    g_xfb_slot_of.emplace(addr, slot);
+    return slot;
+}
+
+// Ends transform feedback in the open pass, remembering the bytes written in the private host counter buffer (a pass break must not restart the buffer).
 void xfb_end_in_pass() {
     if (!g_xfb_began) return;
     VkBuffer cbuf = g_xfb_counter.buffer;
     const VkDeviceSize off = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes;
-    vkCmdEndTransformFeedbackEXT(F->cb, 0, 1, &cbuf, &off);
+    if (cbuf) vkCmdEndTransformFeedbackEXT(F->cb, 0, 1, &cbuf, &off);
+    else vkCmdEndTransformFeedbackEXT(F->cb, 0, 0, nullptr, nullptr);
     g_xfb_began = false;
     g_xfb_have_counter = true;
     g_xfb_slot_written[g_xfb_cur] = true;
@@ -2620,6 +2633,7 @@ void out_draw_read(uint64_t addr, uint64_t size, bool copy_ok, int why) {
 // pool copy when it holds a compute result there and is current for the whole range, else the pool, after the results there went back
 // (flush: false inside a pass, where out_before_op has done that already).
 BufRef held_or_pool(uint64_t addr, uint64_t size, int why, bool flush) {
+    if (mirror_capture_on()) return mirror_capture_bind(addr, size, false);
     if (size && out_overlaps(addr, size)) {
         if (out_lazy() && out_servable(addr, size)) {
             const MirrorSpan ms = mirror_span(addr, size);
@@ -3298,10 +3312,15 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                     const int idx = b.nvn.index;
                     if (idx >= 0 && idx < 16 && S.ubo[d.nvn_stage][idx].addr) {
                         const GState::Bind& bind = S.ubo[d.nvn_stage][idx];
-                        const BufRef br0 = resolve_buffer(bind.addr, bind.size);
-                        const VkDeviceSize range = std::min<VkDeviceSize>(bind.size ? bind.size : br0.avail, br0.avail);
-                        const BufRef br = held_or_pool(bind.addr, range, kOutDispatch, true);
-                        bi = {br.buffer, br.offset, range};
+                        if (mirror_capture_on()) {
+                            const BufRef br = mirror_capture_bind(bind.addr, bind.size, false);
+                            bi = {br.buffer, br.offset, std::min<VkDeviceSize>(bind.size ? bind.size : br.avail, br.avail)};
+                        } else {
+                            const BufRef br0 = resolve_buffer(bind.addr, bind.size);
+                            const VkDeviceSize range = std::min<VkDeviceSize>(bind.size ? bind.size : br0.avail, br0.avail);
+                            const BufRef br = held_or_pool(bind.addr, range, kOutDispatch, true);
+                            bi = {br.buffer, br.offset, range};
+                        }
                     }
                     break;
                 }
@@ -3875,9 +3894,8 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
                 continue;
             }
             // a float input fed by an integer attribute gets the raw bits: the integer format stays and the pipeline patches the shader
-            // (spirv_int_attributes); stream-out draws use the shader's stream-out variant, which is not patched: scaled floats there
-            if (in.type == ScalarType::Float && is_int_format(f) && g_xfb_active) f = scaled_for(f);
-            else if ((in.type == ScalarType::Uint || in.type == ScalarType::Sint) && !is_int_format(f))
+            // (spirv_int_attributes), including stream-out draws (nvn_pipeline.cpp key_int_slots).
+            if ((in.type == ScalarType::Uint || in.type == ScalarType::Sint) && !is_int_format(f))
                 log_once("attr-type-mismatch", "a vertex attribute with a float format feeds an integer shader input (needs a SPIR-V variant)");
             if (key.attr_count >= 16) break;
             KeyAttr& k = key.attr[key.attr_count++];
@@ -3941,7 +3959,8 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
             key.dual_src = 1;
     }
     key.sdr_tone_map = extras::hdr_shown_as_sdr() && S.stage[kFragment] && extras::hdr_tonemap_patched(S.stage[kFragment]->hash) ? 1 : 0;
-    key.xfb = g_xfb_active && device().features().transform_feedback && S.stage[kVertex] && xfb_stride(S.stage[kVertex]) ? 1 : 0;
+    const ShaderInfo* xfb_stage = S.stage[kGeometry] ? S.stage[kGeometry] : S.stage[kVertex];
+    key.xfb = g_xfb_active && device().features().transform_feedback && xfb_stage && xfb_stride(xfb_stage, static_cast<uint32_t>(topo)) ? 1 : 0;
     key.depth_format = P.depth_fmt;
     key.stencil_format = P.has_stencil ? P.depth_fmt : VK_FORMAT_UNDEFINED;
     key.samples = P.samples;
@@ -5236,35 +5255,53 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     if (g_xfb_active) {
         static std::unordered_map<std::string, bool> seen;
-        if (seen.emplace(S.stage[kVertex]->hash, true).second)
-            NXLOG_I("nvn.xfb", "draw under transform feedback: vs %s mode %d attrs %u xfb0 %llx/%llu", S.stage[kVertex]->hash.c_str(), mode, S.attr_count,
+        const std::string gs = S.stage[kGeometry] ? S.stage[kGeometry]->hash : std::string("-");
+        if (seen.emplace(S.stage[kVertex]->hash + ":" + gs, true).second)
+            NXLOG_I("nvn.xfb", "draw under transform feedback: vs %s gs %s mode %d attrs %u xfb0 %llx/%llu", S.stage[kVertex]->hash.c_str(), gs.c_str(), mode, S.attr_count,
                     static_cast<unsigned long long>(S.xfb[0].addr), static_cast<unsigned long long>(S.xfb[0].size));
     }
     if (g_pipe != g_bound_pipeline) {
         RsScope rs(kRsBind);
-        xfb_end_in_pass();     // the pipeline cannot change while feedback is active; the byte counter carries the position over
+        if (g_xfb_began) {
+            // Vulkan forbids binding a pipeline while transform feedback is active, and requires an outside-render-pass
+            // barrier between vkCmdEndTransformFeedbackEXT (counter write) and vkCmdBeginTransformFeedbackEXT (counter read).
+            end_pass();
+            if (!ensure_pass()) return false;
+            if (g_prog_writes || g_xfb_active) g_pass_unsafe = true;
+        }
         if (!g_bound_pipeline) { g_pushed0.cb = VK_NULL_HANDLE; invalidate_bound_state(); }   // something else bound graphics state since: what set 0 holds is not known
         vkCmdBindPipeline(F->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe);
         ++g_sub_pipe_binds;
         g_bound_pipeline = g_pipe;
     }
-    if (g_xfb_active && g_pipe_xfb && !g_xfb_began && device().features().transform_feedback && S.xfb[0].addr) {
-        BufRef xb = resolve_buffer(S.xfb[0].addr, S.xfb[0].size);
-        if (xb.ok) {
-            gpu_wrote(S.xfb[0].addr, S.xfb[0].size ? S.xfb[0].size : xb.avail, kWriteXfb);
+    if (g_xfb_active && g_pipe_xfb && !g_xfb_began && device().features().transform_feedback) {
+        VkBuffer bufs[4] = {};
+        VkDeviceSize offs[4] = {};
+        VkDeviceSize sizes[4] = {};
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (!S.xfb[i].addr) continue;
+            BufRef xb = mirror_capture_on() ? mirror_capture_bind(S.xfb[i].addr, S.xfb[i].size, /*write=*/true)
+                                            : resolve_buffer(S.xfb[i].addr, S.xfb[i].size);
+            if (!xb.ok) continue;
+            if (!xb.snapped) gpu_wrote(S.xfb[i].addr, S.xfb[i].size ? S.xfb[i].size : xb.avail, kWriteXfb);
+            const VkDeviceSize sz = std::min<VkDeviceSize>(S.xfb[i].size ? S.xfb[i].size : xb.avail, xb.avail) & ~static_cast<VkDeviceSize>(3);
+            if (!sz) continue;
+            for (; n <= i; ++n) { bufs[n] = xb.buffer; offs[n] = xb.offset; sizes[n] = sz; }
+        }
+        if (n > 0) {
             if (!g_xfb_counter) {
                 if (device().create_buffer(kXfbSlots * kXfbSlotBytes, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Upload,
                                            &g_xfb_counter, "nvn xfb counter") != VK_SUCCESS)
                     g_xfb_counter = gfx::Buffer();
             }
-            const VkDeviceSize size = std::min<VkDeviceSize>(S.xfb[0].size ? S.xfb[0].size : xb.avail, xb.avail) & ~static_cast<VkDeviceSize>(3);
-            vkCmdBindTransformFeedbackBuffersEXT(F->cb, 0, 1, &xb.buffer, &xb.offset, &size);
+            vkCmdBindTransformFeedbackBuffersEXT(F->cb, 0, n, bufs, offs, sizes);
             VkBuffer cbuf = g_xfb_counter.buffer;
             const VkDeviceSize coff = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes;
             if (g_xfb_have_counter && cbuf) vkCmdBeginTransformFeedbackEXT(F->cb, 0, 1, &cbuf, &coff);
             else vkCmdBeginTransformFeedbackEXT(F->cb, 0, 0, nullptr, nullptr);
             g_xfb_began = true;
-        } else {
+        } else if (S.xfb[0].addr) {
             note_unsupported("transform feedback into an address outside every pool");
         }
     }
@@ -6893,7 +6930,8 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     if (t->b.target != NVN_TEXTURE_TARGET_3D && rd > 1) { c.imageSubresource.layerCount = rd; c.imageSubresource.baseArrayLayer = s.layer + static_cast<uint32_t>(std::max(0, r.z)); c.imageOffset.z = 0; c.imageExtent.depth = 1; }
     const uint64_t buf_bytes = stride * ((rh + bh - 1) / bh) * rd;
     if (!to_texture) compute_out_guard(p.address, buf_bytes, kOutBufferWrite);     // written: held results there go back first
-    BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_buffer(p.address, buf_bytes);
+    BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true)
+                           : (mirror_capture_on() ? mirror_capture_bind(p.address, buf_bytes, /*write=*/true) : resolve_buffer(p.address, buf_bytes));
     c.bufferOffset = br.offset;
     gfx::Buffer tmp;
     if (!br.ok) {
@@ -6955,7 +6993,7 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
             }
             if (done) gpu_wrote(p.address, done, kWriteImageCopy);
         } else {
-            gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
+            if (!br.snapped) gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
         }
     }
     if (tmp.buffer) F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
@@ -7698,13 +7736,14 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_ClearBuffer>();
                 end_pass();
                 tsr_cache_clear();
-                BufRef b = resolve_buffer(p.address, p.size);
+                BufRef b = mirror_capture_on() ? mirror_capture_bind(p.address, p.size, /*write=*/true)
+                                               : resolve_buffer(p.address, p.size);
                 const uint64_t total = p.size & ~3ull;
                 uint64_t done = 0;
                 if (b.ok) {
                     if (total) {
                         vkCmdFillBuffer(F->cb, b.buffer, b.offset, total, p.value);
-                        gpu_wrote(p.address, p.size, kWriteFill);
+                        if (!b.snapped) gpu_wrote(p.address, p.size, kWriteFill);
                     }
                     done = total;
                 } else {
@@ -7734,12 +7773,14 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_CopyBufferToBuffer>();
                 end_pass();
                 tsr_cache_clear();
-                BufRef s = held_or_pool(p.src, p.size, kOutBufferRead, true), d = resolve_buffer(p.dst, p.size);
+                BufRef s = held_or_pool(p.src, p.size, kOutBufferRead, true);
+                BufRef d = mirror_capture_on() ? mirror_capture_bind(p.dst, p.size, /*write=*/true)
+                                               : resolve_buffer(p.dst, p.size);
                 uint64_t done = 0;
                 if (s.ok && d.ok) {
                     VkBufferCopy c = {s.offset, d.offset, p.size};
                     vkCmdCopyBuffer(F->cb, s.buffer, d.buffer, 1, &c);
-                    gpu_wrote(p.dst, p.size, kWriteCopy);
+                    if (!d.snapped) gpu_wrote(p.dst, p.size, kWriteCopy);
                     done = p.size;
                 } else if (p.size) {
                     const VkBuffer dummy = dummy_buffer();
@@ -7922,11 +7963,7 @@ void run_list(const CmdList& list, int depth) {
                 }
                 break;
             }
-            case Op::FenceSync: {
-                const auto& p = r.payload<P_Sync>();
-                if (p.sync) { p.sync->serial.store(F->serial); p.sync->armed.store(true); }
-                break;
-            }
+            case Op::FenceSync: break;   // armed at gpu::submit() with the submission's reserved serial so async nvnSyncWait never misses it
             case Op::WaitSync: break;
             case Op::SignalEvent: {
                 const auto& p = r.payload<P_Event>();
@@ -7980,23 +8017,20 @@ void run_list(const CmdList& list, int depth) {
                     break;
                 }
                 if (r.op() == Op::BeginXfb) {
-                    xfb_end_in_pass();    // a section still open in the pass ends where the new one starts
-                    auto sit = g_xfb_slot_of.find(p.address);
-                    if (sit == g_xfb_slot_of.end()) {
-                        if (g_xfb_slot_next >= kXfbSlots) {   // all counters in use: start over (a DrawTransformFeedback of an older control buffer then draws nothing)
-                            g_xfb_slot_of.clear();
-                            g_xfb_slot_next = 0;
-                        }
-                        sit = g_xfb_slot_of.emplace(p.address, g_xfb_slot_next++).first;
-                    }
-                    g_xfb_cur = sit->second;
+                    if (g_xfb_began) end_pass();    // a section still open ends with an outside-pass barrier before the new one starts
+                    g_xfb_cur = xfb_slot_for(p.address);
                     g_xfb_slot_written[g_xfb_cur] = false;
                     g_xfb_active = true;
                     g_xfb_have_counter = false;
-                } else if (r.op() == Op::EndXfb) {
-                    xfb_end_in_pass();
+                } else if (r.op() == Op::ResumeXfb) {
+                    if (g_xfb_began) end_pass();
+                    g_xfb_cur = xfb_slot_for(p.address);
+                    g_xfb_active = true;
+                    g_xfb_have_counter = g_xfb_slot_written[g_xfb_cur];
+                } else if (r.op() == Op::EndXfb || r.op() == Op::PauseXfb) {
+                    if (g_xfb_began) end_pass();    // closes XFB and emits outside-pass barrier so counter writes are visible to Resume/Draw
                     g_xfb_active = false;
-                    g_xfb_have_counter = false;
+                    if (r.op() == Op::EndXfb) g_xfb_have_counter = false;
                 }
                 break;
             }
@@ -8401,6 +8435,7 @@ void replay_shutdown() {
     g_xfb_counter = gfx::Buffer();
     g_xfb_began = g_xfb_active = g_xfb_have_counter = false;
     g_xfb_slot_of.clear();
+    std::memset(g_xfb_addr_of, 0, sizeof g_xfb_addr_of);
     g_xfb_slot_next = g_xfb_cur = 0;
     std::memset(g_xfb_slot_written, 0, sizeof g_xfb_slot_written);
     for (CounterWindow& w : g_cw) {

@@ -95,9 +95,9 @@ bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector
 
 // Stores the console's start value (component 3 = 1, the others 0, counted from the Component decoration; 1.0f for floats, 1 for
 // integers) to every Location output a Vertex / TessellationEvaluation / Geometry entry point lists, right after the leading OpVariables
-// of its first block, and in a geometry shader again after every OpEmitVertex / OpEmitStreamVertex. Covers scalars and vectors of 32-bit
-// float / int and Output arrays of them; built-ins are left alone. False (out untouched) for another stage, an unexpected module or
-// nothing to initialise.
+// of its first block. Geometry transform feedback keeps captured outputs in private storage and publishes them before each emit.
+// Other geometry shaders also receive the start value after each emit. Covers scalars and vectors of 32-bit float / int and Output
+// arrays of them. Built-ins are left alone. False (out untouched) for another stage, an unexpected module or nothing to initialise.
 bool spirv_init_outputs(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 // Why the last call refused, or "" (diagnostic only, thread local).

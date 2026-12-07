@@ -63,7 +63,19 @@ std::atomic<bool> g_cache_big{false};         // the file loaded at start was la
 std::map<std::pair<const ShaderInfo*, std::vector<uint32_t>>, VkShaderModule> g_variants;
 std::unordered_map<const ShaderInfo*, VkShaderModule> g_dual_src;
 std::unordered_map<const ShaderInfo*, std::pair<VkShaderModule, bool>> g_no_out;   // (module, owned by this map)      // fragment shaders with private outputs (passes without colour attachments)
-std::map<std::pair<const ShaderInfo*, size_t>, std::pair<VkShaderModule, uint32_t>> g_xfb_mod;   // vertex shaders with the captured outputs (+ how many integer attributes were patched in), their stride       // fragment shaders with the second blend source at Location 0, Index 1
+// Transform feedback variants: (shader, gs_topo, int_slots_key) -> (module, stride).
+// Supports both vertex-only stream-out and geometry-shader stream-out (e.g. XC3 particle spawners/updaters).
+struct XfbModKey {
+    const ShaderInfo* shader = nullptr;
+    uint32_t gs_topo = 0xffu;
+    std::vector<uint32_t> ints;
+    bool operator<(const XfbModKey& o) const {
+        if (shader != o.shader) return shader < o.shader;
+        if (gs_topo != o.gs_topo) return gs_topo < o.gs_topo;
+        return ints < o.ints;
+    }
+};
+std::map<XfbModKey, std::pair<VkShaderModule, uint32_t>> g_xfb_mod;
 // One pipeline per key. `up`: a linked pipeline (nvn_gpl.cpp) that a background thread is replacing with an optimised one; the lookup swaps it in.
 struct GfxEntry {
     GraphicsKey first;
@@ -287,7 +299,7 @@ bool early_fragment_tests_patched(const std::string& fs_hash) {
 std::mutex g_module_words_mu;
 std::unordered_map<VkShaderModule, std::vector<uint32_t>> g_module_words;   // diagnostic: the words behind each module
 
-static VkShaderModule create_module(const std::vector<uint32_t>& words, const char* what) {
+static VkShaderModule create_module(const std::vector<uint32_t>& words, const char* what, bool geometry_xfb = false) {
     std::vector<uint32_t> fixed;
     const std::vector<uint32_t>* code = &words;
     {
@@ -359,7 +371,8 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
     }
     static const bool init_outputs = config_get_bool("nvn", "init_outputs", true);
     std::vector<uint32_t> initialised;
-    if (init_outputs && spirv_init_outputs(*code, initialised)) code = &initialised;
+    // Geometry stream-out must preserve the guest's output registers across emits even when diagnostic initialization is disabled.
+    if ((init_outputs || geometry_xfb) && spirv_init_outputs(*code, initialised)) code = &initialised;
     // [nvn] spirv_salt (measurement only): an OpSourceExtension with the salt in every module gives the driver a new shader hash, so a run
     // compiles every shader from scratch without touching the driver's own cache on disk.
     static const std::string salt = config_get_str("nvn", "spirv_salt", "");
@@ -428,40 +441,54 @@ VkShaderModule shader_module(const ShaderInfo* s) {
     return m;
 }
 
-// The transform feedback variant, and on top of it the integer vertex attributes when this draw feeds any: a
-// stream-out draw still has to declare a uint input where the attribute is an integer format, or the pipeline is
-// VUID-VkGraphicsPipelineCreateInfo-Input-08733 (the transform and the attribute patch touch different things, so
-// both apply).
-static const std::pair<VkShaderModule, uint32_t>& xfb_variant(const ShaderInfo* vs, const std::vector<SpvIntSlot>& ints) {
+// The transform feedback variant for the last pre-rasterization stage (GS if bound, else VS).
+// For geometry shaders, patches input topology first so Vulkan matches the draw's primitive topology (e.g. POINT_LIST).
+// For vertex shaders, patches integer vertex attributes on top when the draw feeds any (VUID-VkGraphicsPipelineCreateInfo-Input-08733).
+static const std::pair<VkShaderModule, uint32_t>& xfb_variant(const ShaderInfo* stage, const std::vector<SpvIntSlot>& ints, uint32_t gs_topo = 0xffu) {
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
-    const auto key = std::make_pair(vs, ints.size());
+    XfbModKey key;
+    key.shader = stage;
+    key.gs_topo = (stage->stage == ShaderStage::Geometry) ? gs_topo : 0xffu;
+    for (const SpvIntSlot& n : ints) key.ints.push_back((n.location << 1) | (n.is_signed ? 1u : 0u));
     auto it = g_xfb_mod.find(key);
     if (it != g_xfb_mod.end()) return it->second;
+    const std::vector<uint32_t>* src = &stage->spirv;
+    std::vector<uint32_t> topo_words;
+    if (stage->stage == ShaderStage::Geometry && gs_topo != 0xffu) {
+        if (spirv_gs_input_topology(*src, gs_topo, topo_words)) {
+            src = &topo_words;
+            NXLOG_I(kTag, "%s: XFB geometry input topology rewritten for VkPrimitiveTopology %u (%zu words)",
+                    stage->hash.c_str(), gs_topo, topo_words.size());
+        }
+    }
     std::vector<uint32_t> patched;
     std::vector<SpvXfbOutput> lay;
     uint32_t stride = 0;
     VkShaderModule m = VK_NULL_HANDLE;
-    if (spirv_add_xfb(vs->spirv, patched, &lay, &stride)) {
+    if (spirv_add_xfb(*src, patched, &lay, &stride)) {
         if (!ints.empty()) {
             std::vector<uint32_t> with_int;
             if (spirv_int_attributes(patched, ints, with_int)) {
                 patched.swap(with_int);
             } else {
                 NXLOG_W(kTag, "%s: the integer vertex attributes could not be patched into the transform feedback variant",
-                        vs->hash.c_str());
+                        stage->hash.c_str());
             }
         }
-        m = create_module(patched, vs->hash.c_str());
+        m = create_module(patched, stage->hash.c_str(), stage->stage == ShaderStage::Geometry);
         std::string desc;
         for (const SpvXfbOutput& o : lay) desc += " loc" + std::to_string(o.location) + "x" + std::to_string(o.components) + "@" + std::to_string(o.offset);
-        NXLOG_I(kTag, "%s: transform feedback variant, %u bytes per vertex:%s", vs->hash.c_str(), stride, desc.c_str());
+        NXLOG_I(kTag, "%s: transform feedback variant (%s), %u bytes per vertex:%s",
+                stage->hash.c_str(), stage->stage == ShaderStage::Geometry ? "gs" : "vs", stride, desc.c_str());
     } else {
-        NXLOG_W(kTag, "%s: no transform feedback variant could be made (no Location outputs?)", vs->hash.c_str());
+        NXLOG_W(kTag, "%s: no transform feedback variant could be made (no Location outputs?)", stage->hash.c_str());
     }
-    return g_xfb_mod.emplace(key, std::make_pair(m, stride)).first->second;
+    return g_xfb_mod.emplace(std::move(key), std::make_pair(m, stride)).first->second;
 }
 
-uint32_t xfb_stride(const ShaderInfo* vs) { return vs ? xfb_variant(vs, {}).second : 0; }
+uint32_t xfb_stride(const ShaderInfo* stage, uint32_t gs_topo) {
+    return stage ? xfb_variant(stage, {}, gs_topo).second : 0;
+}
 
 static VkShaderModule no_output_module(const ShaderInfo* fs) {
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
@@ -1025,15 +1052,26 @@ bool resolve_stage_modules(const GraphicsKey& key, StageModules* out) {
     // (geometry, else tessellation evaluation, else vertex)
     const int feeder = key.stage[2] ? 2 : key.tess[1] ? 4 : 0;
     const std::vector<SpvIntSlot> int_slots = key_int_slots(key);
+    if (key.xfb) {
+        if (key.stage[2]) {
+            // VS -> GS -> XFB: keep the vertex stage feeding the geometry stage, and capture the geometry stage's outputs.
+            if (key.stage[0]) {
+                VkShaderModule vm = producer_module(key.stage[0], key.stage[2], int_slots);
+                if (!vm) return false;
+                out->m[0] = vm;
+            }
+            VkShaderModule gm = xfb_variant(key.stage[2], {}, key.topology).first;
+            if (!gm) return false;
+            out->m[2] = gm;
+        } else if (key.stage[0]) {
+            VkShaderModule vm = xfb_variant(key.stage[0], int_slots).first;
+            if (!vm) return false;
+            out->m[0] = vm;
+        }
+        return true;
+    }
     for (int i = 0; i < 3; ++i) {
         if (!key.stage[i]) continue;
-        if (key.xfb && i != 0) continue;     // stream-out draws run the vertex stage only
-        if (key.xfb) {
-            VkShaderModule m = xfb_variant(key.stage[0], int_slots).first;
-            if (!m) return false;
-            out->m[0] = m;
-            continue;
-        }
         VkShaderModule m = (i == 2) ? producer_module(key.stage[2], (i == feeder && key.stage[1]) ? key.stage[1] : nullptr, {}, key.topology)
                            : (i == feeder && key.stage[1]) ? producer_module(key.stage[i], key.stage[1], i == 0 ? int_slots : std::vector<SpvIntSlot>())
                            : (i == 0 && !int_slots.empty()) ? producer_module(key.stage[i], nullptr, int_slots)
@@ -2061,8 +2099,8 @@ void pipeline_hot_shader_changed(const ShaderInfo* s) {
             if (it->second.second) drop(it->second.first);
             g_no_out.erase(it);
         }
-        for (auto it = g_xfb_mod.begin(); it != g_xfb_mod.end();) {                // transform feedback variants: (shader, slots)
-            if (it->first.first != s) {
+        for (auto it = g_xfb_mod.begin(); it != g_xfb_mod.end();) {                // transform feedback variants: (shader, topo, slots)
+            if (it->first.shader != s) {
                 ++it;
                 continue;
             }

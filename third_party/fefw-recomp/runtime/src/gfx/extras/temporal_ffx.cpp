@@ -135,8 +135,13 @@ bool flag_line(const char* line, const char* key, bool* value) {
     return true;
 }
 
-FsrFlags read_fsr_flags() {
+FsrFlags read_fsr_flags(bool ldr_default) {
     FsrFlags fl;
+    if (ldr_default) {
+        fl.hdr = false;
+        fl.auto_exposure = false;
+        fl.non_linear = true;
+    }
     const std::string path = flag_file_path();
     if (path.empty()) return fl;
     FILE* fp = std::fopen(path.c_str(), "r");
@@ -398,6 +403,11 @@ public:
             reset_contexts();
         }
         if (failed_) return false;
+        if ((ctx_ || !slots_.empty()) && (f.depth_inverted != ctx_depth_inverted_ || f.ldr != ctx_ldr_)) {
+            reset_contexts();
+        }
+        ctx_depth_inverted_ = f.depth_inverted;
+        ctx_ldr_ = f.ldr;
         // HANDOVER 95.19: the game's dynamic resolution changes the input size every few dozen frames, and FSR 4.1.2 on
         // amdvlk dies on the barrier it records a few milliseconds after such a change (docs/handover/41 95.10). The NS1
         // recomp never sees that because it tears the FidelityFX context down whenever the size changes; [upscale]
@@ -552,15 +562,15 @@ private:
         cd.header.pNext = override_ready ? &ov.header : (api4 ? &ver.header : &be.header);
         // HANDOVER 95.9: the flag set is switchable at run time (work\fsr_flags.txt) so the HDR / auto exposure
         // path can be A/B'd against the plain non-linear one the NS1 recomp's FSR 4.1.2 runs on this same driver.
-        const FsrFlags fl = read_fsr_flags();
+        const FsrFlags fl = read_fsr_flags(ctx_ldr_);
         non_linear_ = fl.non_linear;
-        uint32_t create_flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
+        uint32_t create_flags = ctx_depth_inverted_ ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0u;
         if (fl.hdr) create_flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
         if (fl.auto_exposure) create_flags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
         if (fl.non_linear) create_flags |= FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
         cd.flags = create_flags;
-        NXLOG_I(kTag, "create flags: hdr %d, auto exposure %d, non linear %d (0x%x)", fl.hdr ? 1 : 0, fl.auto_exposure ? 1 : 0,
-                fl.non_linear ? 1 : 0, static_cast<unsigned>(create_flags));
+        NXLOG_I(kTag, "create flags: depth_inverted %d, hdr %d, auto exposure %d, non linear %d (0x%x)", ctx_depth_inverted_ ? 1 : 0,
+                fl.hdr ? 1 : 0, fl.auto_exposure ? 1 : 0, fl.non_linear ? 1 : 0, static_cast<unsigned>(create_flags));
         cd.maxRenderSize = {render.width, render.height};
         cd.maxUpscaleSize = {out.width, out.height};
         cd.fpMessage = &on_message;
@@ -591,9 +601,11 @@ private:
             std::lock_guard<std::mutex> lk(g_ver_mu);
             g_active_version = version_.empty() ? "FSR 3" : version_;
         }
-        NXLOG_I(kTag, "context made: %s, %ux%u -> %ux%u, inverted depth, hdr %d, auto exposure %d", name(), render.width, render.height,
-                out.width, out.height, (cd.flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) ? 1 : 0,
-                (cd.flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) ? 1 : 0);
+        NXLOG_I(kTag, "context made: %s, %ux%u -> %ux%u, %s depth, hdr %d, auto exposure %d, non_linear %d", name(), render.width, render.height,
+                out.width, out.height, ctx_depth_inverted_ ? "inverted" : "standard",
+                (cd.flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) ? 1 : 0,
+                (cd.flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) ? 1 : 0,
+                (cd.flags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) ? 1 : 0);
         if (active_slot_) {   // the context belongs to its slot from here on; ctx_ must not own (and later destroy) it
             active_slot_->ctx = ctx_;
             active_slot_->render = render;
@@ -683,6 +695,8 @@ private:
     ffxContext ctx_ = nullptr;
     VkExtent2D max_render_ = {}, max_out_ = {};
     std::string version_;
+    bool ctx_depth_inverted_ = true;
+    bool ctx_ldr_ = false;
     bool non_linear_ = false;   // HANDOVER 95.9: set from work\fsr_flags.txt when the context is made
     bool failed_ = false;
 };

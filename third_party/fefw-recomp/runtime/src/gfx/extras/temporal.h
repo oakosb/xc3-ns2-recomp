@@ -33,6 +33,8 @@ struct TemporalFrame {
     float jitter_px[2] = {};         // the projection's sub-pixel offset in pixels (FSR convention: +x right, +y down in the picture)
     float mv_scale[2] = {};          // motion vectors are in UV units: times the render size gives pixels
     bool reset = false;              // no usable history (first frame, camera cut, size change)
+    bool depth_inverted = true;      // true: reverse-Z (1 near, 0 far); false: standard (0 near, 1 far, e.g. XC3 NS2)
+    bool ldr = false;                // true: tonemapped LDR input (kDlssFlagLdr, e.g. XC3 NS2)
     float frame_ms = 16.7f;
     float near_z = 0.1f, far_z = 1000.0f, fov_y = 1.0f, aspect = 1.0f;
     float sharpness = 0.0f;          // 0..1, FSR's RCAS

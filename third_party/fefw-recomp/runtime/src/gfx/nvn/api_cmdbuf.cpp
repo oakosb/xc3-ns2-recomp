@@ -505,6 +505,7 @@ void nvnCommandBufferCallCommands(NVNcommandBuffer* c, int count, const NVNcomma
     if (!cb || count <= 0 || !handles) return;
     if (!cb->recording || !cb->rec) return;
     P_CallCommands p{static_cast<uint32_t>(count), 0};
+    cb->rec->called_handles.insert(cb->rec->called_handles.end(), handles, handles + count);
     cb->rec->emit(Op::CallCommands, p, handles, static_cast<uint32_t>(count) * 8u);
 }
 
@@ -523,6 +524,8 @@ void nvnCommandBufferCopyCommands(NVNcommandBuffer* c, int count, const NVNcomma
         cb->rec->record_count += src->record_count;
         cb->rec->draw_count += src->draw_count;
         for (auto& h : src->held) cb->rec->held.push_back(h);
+        cb->rec->fence_syncs.insert(cb->rec->fence_syncs.end(), src->fence_syncs.begin(), src->fence_syncs.end());
+        cb->rec->called_handles.insert(cb->rec->called_handles.end(), src->called_handles.begin(), src->called_handles.end());
     }
 }
 
