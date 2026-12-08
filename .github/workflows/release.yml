@@ -249,6 +249,13 @@ jobs:
              "$RT_BUILD/libnxrt.a" \
              "$RT_BUILD/libnxrt_os.a" \
              "$STAGE/runtime/"
+          # The media codecs, under the names step_link looks for (CODEC_LIBS in tools/setup/xc3_setup.py).
+          # libnxrt.a is compiled against them, so without these archives the player's link fails on the vpx/vorbis
+          # symbols - or, if they are simply absent, step_link drops them and the package ships the green screen.
+          cp "$CODEC_PREFIX/lib/libvpx.a" "$CODEC_PREFIX/lib/libvorbis.a" "$CODEC_PREFIX/lib/libogg.a" "$STAGE/runtime/"
+          for a in libvpx libvorbis libogg; do
+            [ -s "$STAGE/runtime/$a.a" ] || { echo "$a.a did not reach the runtime stage" >&2; exit 1; }
+          done
           cp -r "$REPO/third_party/nxrecomp/recomp/include/nxrecomp/"* "$STAGE/runtime/include/nxrecomp/"
           cp -r "$REPO/third_party/nxrecomp/recomp/nxrecomp" "$STAGE/nxrecomp/"
           cp -r "$REPO/third_party/nxrecomp/recomp/games" "$STAGE/nxrecomp/"
