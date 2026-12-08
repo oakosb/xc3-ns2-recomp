@@ -500,7 +500,12 @@ void install_render_hooks(uint64_t base, const play::DisplaySettings&, int, int)
     g_main_base = base;
     const std::string key = config_get_str("upscale", "render_quality", "native");
     const RenderQualityMode* quality = render_quality_mode(key.c_str());
-    if (!quality || quality->share <= 0.0) quality = &kRenderQualityModes[0];
+    // A share of 0 is the "console" mode, which the F1 page describes as "the game's own dynamic resolution". It used to fall
+    // through to `native` below, so there was no way to leave the sizing to the guest at all: every mode pinned the scene to
+    // (a share of) the output, which caps the 3D at 1920x1080 by the clamp in clamp_xc3_scene and overrides the game's own
+    // dynamic resolution. With the scene hooks left out the guest sizes its targets, which is what a build without them does.
+    const bool dynamic_scene = !quality || quality->share <= 0.0;
+    if (dynamic_scene) quality = &kRenderQualityModes[0];   // the arithmetic below still needs a mode
     const int out_h = play::render_output_height();
     int out_w = out_h * 16 / 9;
     {
@@ -542,24 +547,30 @@ void install_render_hooks(uint64_t base, const play::DisplaySettings&, int, int)
         NXLOG_W("xc3ns2", "render_quality=%s (%.0f%%) clamped to 50%% (%ux%u) because XC3's DLSS network requires >= 0.5x input",
                 quality->key, quality->share * 100.0, g_render_size.width, g_render_size.height);
     }
-    nvn::set_game_viewport_info(g_render_size.width, g_render_size.height,
+    nvn::set_game_viewport_info(dynamic_scene ? static_cast<uint32_t>(out_w) : g_render_size.width,
+                                dynamic_scene ? static_cast<uint32_t>(out_h) : g_render_size.height,
                                 static_cast<uint32_t>(out_w), static_cast<uint32_t>(out_h), g_uw_active);
     const bool unlocked_fps = config_get_bool("xc3", "unlocked_fps", true);
     g_render_hooks = {
-        hook_add_inline(base + 0xfec414, pin_target_creation),
-        hook_add_inline(base + 0xfed068, disable_timing_feedback),
-        hook_add_inline(base + 0xfed098, keep_scene_size),
-        hook_add_inline(base + 0xfed180, pin_alternate_resize),
-        hook_add_entry(base + 0x1079770, write_scene_size),
-        hook_add_inline(base + 0x10749ac, check_reconstruction_output),
-        hook_add_entry(base + 0x107a170, use_full_size_effects),
+        dynamic_scene ? 0u : hook_add_inline(base + 0xfec414, pin_target_creation),
+        dynamic_scene ? 0u : hook_add_inline(base + 0xfed068, disable_timing_feedback),
+        dynamic_scene ? 0u : hook_add_inline(base + 0xfed098, keep_scene_size),
+        dynamic_scene ? 0u : hook_add_inline(base + 0xfed180, pin_alternate_resize),
+        dynamic_scene ? 0u : hook_add_entry(base + 0x1079770, write_scene_size),
+        dynamic_scene ? 0u : hook_add_inline(base + 0x10749ac, check_reconstruction_output),
+        dynamic_scene ? 0u : hook_add_entry(base + 0x107a170, use_full_size_effects),
         unlocked_fps ? hook_add_inline(base + 0x10d08, frame_step_realtime) : 0u,
         g_uw_active ? hook_add_entry(base + 0x11f8950, patch_camera_params) : 0u,
         g_uw_active ? hook_add_entry(base + 0x11fec50, patch_camera_projection) : 0u,
     };
-    NXLOG_I("xc3ns2", "fixed primary scene %ux%u (%s), output %dx%d%s, unlocked_fps=%d",
-            g_render_size.width, g_render_size.height, quality->key, out_w, out_h,
-            g_uw_active ? " [ultrawide]" : "", unlocked_fps ? 1 : 0);
+    if (dynamic_scene)
+        NXLOG_I("xc3ns2", "scene: the game's own dynamic resolution (no pin, render_quality=console), output %dx%d%s, "
+                          "unlocked_fps=%d",
+                out_w, out_h, g_uw_active ? " [ultrawide]" : "", unlocked_fps ? 1 : 0);
+    else
+        NXLOG_I("xc3ns2", "fixed primary scene %ux%u (%s), output %dx%d%s, unlocked_fps=%d",
+                g_render_size.width, g_render_size.height, quality->key, out_w, out_h,
+                g_uw_active ? " [ultrawide]" : "", unlocked_fps ? 1 : 0);
 }
 
 const play::GamePlay& xc3_game_play() {
