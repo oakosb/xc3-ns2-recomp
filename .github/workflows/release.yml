@@ -331,9 +331,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # A workflow_dispatch run has ref_name = the branch, not a tag, so there is no version to stamp. Fall back
+          # to whatever tauri.conf.json already says: a manual run is for verifying the build, not for shipping.
           $ver = "${{ github.ref_name }}".TrimStart('v','V')
-          if ($ver -notmatch '^\d+\.\d+\.\d+') { throw "release tag '${{ github.ref_name }}' is not vX.Y.Z" }
           $conf = 'launcher/src-tauri/tauri.conf.json'
+          if ($ver -notmatch '^\d+\.\d+\.\d+') {
+            $ver = (Get-Content $conf -Raw | ConvertFrom-Json).version
+            Write-Host "not a release tag (${{ github.ref_name }}); keeping launcher version $ver"
+          }
           $j = Get-Content $conf -Raw | ConvertFrom-Json
           $j.version = $ver
           $j | ConvertTo-Json -Depth 32 | Set-Content $conf -Encoding UTF8
