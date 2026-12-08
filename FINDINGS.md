@@ -1,7 +1,7 @@
 # XC3 Nintendo Switch 2 Edition — Technical Reference & Bring-Up Findings
 
-Project root: `xc3-ns2-recomp/` (wrapping `repo/`, forked from `weile10000/xc2-ns2-recomp` @ `80620fe`,
-branch `xc3-cross-platform`).
+Project root: `xc3-ns2-recomp/` on branch `main`, forked from `weile10000/xc2-ns2-recomp` @ `80620fe`.
+Paths below are repository-relative (the older `repo/` prefix from the two-tree layout is gone).
 
 ## 1. Current State
 
@@ -18,16 +18,19 @@ The earlier Windows-only strategy and `port-native/` `windows.h` shim have been 
   * `xc3_boot` enters `nn::init::Start` (`sdk+0x1374a0`), which runs `nnosInitialize` and `nninitStartup`
     before invoking the host-supplied `DT_INIT` callback across `sdk`, `subsdk3..0`, `main`, then `nnMain`.
   * `nvnBootstrapLoader` routes NVN/NVN2 calls to the Vulkan replay backend.
-  * Shared SDK 21.4.4 bridges (`repo/xc2/src/x2_audio301.cpp`, `repo/xc2/src/x2_opus301.cpp`) provide
+  * Shared SDK 21.4.4 bridges (`xc3/src/sdk_audio.cpp`, `xc3/src/sdk_opus.cpp`) provide
     `nn::audio` OutputStream and software Opus decoding.
   * Host movie decoding uses `libvpx` (VP9/VP8), `dav1d` (AV1), and `libvorbis` (audio), with XC3's
     movie-clock hook (`movie_timestamp_return_offset = 0xf9d01c`, `movie_clock_ready_offset = 811` in
     `games/xc3ns2/xc3ns2_core.cpp`).
-* **XC3 NVN defaults** (set in `repo/xc3/src/xc3_boot.cpp` unless overridden):
+* **XC3 NVN defaults** (set in `xc3/src/xc3_boot.cpp` unless overridden):
   * `[nvn] gob_switch1 = 1` (Maxwell block-linear byte order, including 3D colour LUTs)
   * `[nvn] front_face_mode = 2` (preserves XC3 front-face winding under upper-left viewport replay)
-  * `run.sh` defaults to `1920x1080` (`NXRT_AM_RESOLUTION=1920x1080`, `NXRT_UPSCALE_RENDER_QUALITY=native`)
-    to avoid a driver stall compiling XC3's 1080p→4K tensor shader on Intel Iris Xe.
+  * `[upscale] render_quality = native` and `[am] resolution = 1920x1080` (`xc3_boot.cpp` sets both when the
+    ini does not), to avoid a driver stall compiling XC3's 1080p→4K tensor shader on Intel Iris Xe. The
+    resolution is only the 16:9 fallback: for a non-16:9 window `[xc3] ultrawide = auto` (the default)
+    derives `[am] resolution` from the window instead. `run.sh` itself sets neither; it only forwards the
+    `NXRT_*` environment overrides.
 
 ## 2. Game Dump (`xc3_sw2.nup`, 32 GB)
 
@@ -50,7 +53,7 @@ dir rec `0x18` B, file rec `0x50` B, u32 children array, string pool. Extracted 
     `0x1e000000` in `xc3ns2_core.cpp` so `VammManager` initializes).
   * `control.nacp` DisplayVersion `"3.0.0"`, `SupportedLanguageFlag` `0x190bd` (in `nxrt::Language` bit order:
     Japanese, French, German, Italian, Spanish, Korean, British English `en-GB`, Simplified/Traditional Chinese).
-* **Python gotcha**: `repo/tools/analysis/dis.py` shadows the Python stdlib `dis` module when invoked with
+* **Python gotcha**: `tools/analysis/dis.py` shadows the Python stdlib `dis` module when invoked with
   `tools/analysis/` on `sys.path`; always invoke analysis scripts from another working directory.
 
 ## 3. Modules, Build IDs & Lift Results
@@ -72,7 +75,7 @@ Game strings show `C:\Monolithsoft\BFUG3\prog\application\BF3\Ounce64\Rom_Master
 | | **total** | | | | | | **147,764** | **8,453,414** |
 
 * **0 untranslated instructions** across all 714 lifted shards (~540 MB in `build/lift/`), using the five
-  lifter patches in `repo/tools/lifter/patches/0001..0005`.
+  lifter patches in `tools/lifter/patches/0001..0005`.
 * **`main` is stripped**: `.dynsym` has 540 entries (only 27 sized `FUNC` symbols in `.text`, all toolchain/entry
   symbols such as `nnMain`, `nninitStartup`, `nvnLoadCProcs`, `malloc`/`new`). Discovery runs on `.eh_frame`
   FDEs alone (85,634 FDEs, 0 disagreements). `tools/analysis/symat.py` cannot name game functions in `main`.
@@ -81,7 +84,7 @@ Game strings show `C:\Monolithsoft\BFUG3\prog\application\BF3\Ounce64\Rom_Master
 
 ## 4. Verified Addresses & Hook Sites
 
-### Entry points & loader globals (`repo/xc3/src/xc3_boot.cpp`)
+### Entry points & loader globals (`xc3/src/xc3_boot.cpp`)
 
 | Symbol / Role | Address | Notes |
 |---|---|---|
@@ -93,7 +96,7 @@ Game strings show `C:\Monolithsoft\BFUG3\prog\application\BF3\Ounce64\Rom_Master
 | OS state block ptr | `sdk+0xe753a0` | Allocated by `xc3_boot` (`nnosInitialize` memsets `0x508` B) |
 | `nn::ro` intrusive list head ptr | `sdk+0xe75460` | Allocated self-referential empty list head so `ProtectRelro` returns early |
 
-### Active lifter hook sites (`repo/xc3/sites/`)
+### Active lifter hook sites (`xc3/sites/`)
 
 * `sites-sdk.txt`:
   * `0x7500170030` — `nn::os::detail::ThreadManagerImplByHorizon::ThreadManagerImplByHorizon` (writes main thread handle into boot parameter block)
@@ -103,12 +106,12 @@ Game strings show `C:\Monolithsoft\BFUG3\prog\application\BF3\Ounce64\Rom_Master
 * `sites-main.txt`:
   * `0x710148d400` — main-thread per-frame loop body (called in `while (f_710148d400())` inside `f_7101481500` ← `f_7100013260` ← `nnMain`). Drives play mode (`GamePlay::frame_update`), cross-platform mouse-to-right-stick camera (`GamePlay::mouse_right_stick`), and the test tooling's `frame_source = hook` (`GameProbes::install_hooks`). (0 of XC2's 71 main sites transfer; XC3's sites are derived independently.)
 
-### Extra lifted function ranges (`repo/xc3/recomp/xc3ns2/config.py`)
+### Extra lifted function ranges (`xc3/recomp/xc3ns2/config.py`)
 
 * `sdk`: 16 JPEG SIMD callbacks in `0x5BF50..0x5EE04` (referenced from relocated SDK table `0xe74ef8..0xe74f77`,
   no unwind records or function symbols). Supported via patch `0004-xc3ns2-extra-function-ranges.patch`.
 
-### Verified XC3 `main` movie hook (`repo/third_party/fefw-recomp/runtime/games/xc3ns2/xc3ns2_core.cpp`)
+### Verified XC3 `main` movie hook (`third_party/fefw-recomp/runtime/games/xc3ns2/xc3ns2_core.cpp`)
 
 * `movie_timestamp_return_offset = 0xf9d01c`
 * `movie_clock_ready_offset = 811`
@@ -145,7 +148,7 @@ Game strings show `C:\Monolithsoft\BFUG3\prog\application\BF3\Ounce64\Rom_Master
   * `storage image: ... has no storage view` (`nvn_replay.cpp`): rate-limited per `(shader, binding, texture)` via `first_time_key` and tagged with shader hash + binding name (eliminating 3,003× log spam on unused BC7 sRGB texture slots).
 
 * **Frame & play-mode hooks (`main+0x148d400`)**: traced `nnMain` → `main+0x13260` → `main+0x1481500` →
-  `main+0x148d400` (main-thread per-frame loop). Added `repo/xc3/sites/sites-main.txt`, `nxrt_game_xc3ns2`
+  `main+0x148d400` (main-thread per-frame loop). Added `xc3/sites/sites-main.txt`, `nxrt_game_xc3ns2`
   (`games/xc3ns2/xc3ns2_game.cpp`) with `GamePlay::frame_update = 0x148d400`, cross-platform
   `GamePlay::mouse_right_stick` camera, 40 XC3 default bindings + F1 labels (`defaults_rev = 4`), and
   `GameProbes::install_hooks` (`frame_source = hook`).

@@ -18,7 +18,7 @@ their path; components fetched at build time by CMake (`FetchContent`, see
 | DejaVu Sans (fonts) | `third_party/fefw-recomp/runtime/assets/fonts` | Bitstream Vera / public domain additions |
 | Source Han Sans SC Regular (the HUD and overlay text face, shipped as `fonts\SourceHanSansSC-Regular.otf`) | `third_party/fefw-recomp/runtime/assets/fonts` | SIL OFL-1.1 (see `licenses/OFL-1.1.txt`); unmodified |
 | Kenney input prompts | `third_party/fefw-recomp/runtime/assets/prompts` | CC0 |
-| nxnative Opus HLE (ported into `x2_opus301.cpp`) | `xc2/src/x2_opus301.cpp` | **MIT** (see `LICENSE.nxnative.MIT`) |
+| nxnative Opus HLE (ported into `sdk_opus.cpp`) | `xc3/src/sdk_opus.cpp` | **MIT** (see `LICENSE.nxnative.MIT`) |
 | miniz (inflate for 3D navigation mesh) | `third_party/miniz` | MIT (see its `LICENSE`) |
 
 ## Shipped in the release package
@@ -26,7 +26,7 @@ their path; components fetched at build time by CMake (`FetchContent`, see
 | component | where | licence |
 |---|---|---|
 | SPIRV-Tools `spirv-val.exe` (the harness validates every translated shader with it) | `tools\spirv-val\` | Apache-2.0 (see its `LICENSE.txt` there) |
-| FFmpeg, shared GPL build `avcodec-63 / avformat-63 / avutil-61 / swresample-7 / swscale-10` (the film's hardware decoders through libavcodec + D3D11VA) | `runtime\` next to `xc2_boot.exe` | GPL-3.0-or-later; full text in `licenses\FFMPEG-LICENSE.txt` |
+| FFmpeg, shared GPL build `avcodec-63 / avformat-63 / avutil-61 / swresample-7 / swscale-10` (the film's hardware decoders through libavcodec + D3D11VA). **Optional and off by default**: only linked when a build is pointed at with `-DNXRT_FFMPEG_DIR` (`runtime/CMakeLists.txt` sets `NXRT_HAVE_FFMPEG` only then). The default movie path is the vendored dav1d decoder plus libvpx for VP9. | `runtime\` next to `xc3_boot.exe`, when built with FFmpeg | GPL-3.0-or-later; the full text is the FFmpeg release's own `COPYING.GPLv3`, next to the shared build at <https://github.com/BtbN/FFmpeg-Builds> |
 
 FFmpeg is executed as a library, unmodified, from the shared build published at
 <https://github.com/BtbN/FFmpeg-Builds> (`ffmpeg-master-latest-win64-gpl-shared`). The runtime that loads it is

@@ -1,14 +1,19 @@
 # Launcher language packs
 
 The launcher ships with built-in English and Simplified Chinese. Additional
-languages are plain JSON files in a `locales` folder next to `fefw-launcher.exe`:
+languages are plain JSON files in a `locales` folder next to `xc3-launcher`
+(`xc3-launcher.exe` on Windows):
 
 ```
-fefw-launcher.exe
+xc3-launcher
 locales/
   template.json   <- starting point for a new translation
   de.json         <- example: German
 ```
+
+`template.json` lives at `launcher/locales/template.json` in the checkout, not
+next to the built binary; `./install.sh --launcher` and the `tauri build`
+bundle do not copy it, so a translator starts from the repository copy.
 
 ## Making a translation
 
@@ -53,6 +58,6 @@ locales/
 ## Keys
 
 `template.json` lists every key the launcher uses, grouped by prefix:
-`nav.*`, `common.*`, `play.*`, `setup.*`, `settings.*`, `about.*`, plus
-`window.title`. Placeholders in braces (`{version}`, `{reason}`, ...) are
-filled in by the launcher - keep them as they are.
+`brand.*`, `nav.*`, `common.*`, `play.*`, `mods.*`, `setup.*`, `settings.*`,
+`about.*`, plus `window.*`. Placeholders in braces (`{version}`, `{reason}`, ...)
+are filled in by the launcher - keep them as they are.

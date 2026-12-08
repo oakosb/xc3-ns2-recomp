@@ -18,16 +18,20 @@ See [docs/BUILD_AND_RUN.md](docs/BUILD_AND_RUN.md) and [README.md](README.md).
 Quick one-command setup on Linux (with your own legal Switch 2 Edition dump):
 
 ```bash
-./install.sh /path/to/xc3_sw2_extracted --launcher
+./install.sh --dump /path/to/xc3_sw2_extracted --launcher
 ```
 
 Or step-by-step:
 
 ```bash
-./lift.sh /path/to/xc3_sw2_extracted
-./build.sh native   # Linux ELF (build/native/xc3_boot)
-./build.sh mingw    # Windows PE64 via llvm-mingw (build/mingw/xc3_boot.exe)
+export XC3_DUMP_DIR=/path/to/xc3_sw2_extracted   # or pass --exefs <dump>/00_update_.../program/1/exefs
+./lift.sh                    # all 7 modules; name some to re-lift only those, e.g. `./lift.sh main sdk`
+./build.sh native            # Linux ELF (build/native/xc3_boot)
+./build.sh mingw             # Windows PE64 via llvm-mingw (build/mingw/xc3_boot.exe)
+./build.sh tests             # build and run the runtime's CTest suite
 ```
+
+`lift.sh` takes **module names**, never a path: the dump comes from `XC3_DUMP_DIR` / `XC3_EXEFS_DIR`.
 
 ## Before you open a pull request
 

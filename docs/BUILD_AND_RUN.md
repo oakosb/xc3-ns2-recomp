@@ -49,28 +49,43 @@ libvpx, libvorbis, and libogg libraries.
 * `XC3_DUMP_DIR` selects the extracted dump (default: `../xc3_sw2_extracted`).
 * The runtime working directory is `build/run-<flavour>/` (logs, `controls.ini`, `pipeline_keys.bin`).
 * `run.sh` links the dump's add-on content (`010074F013263001..4` and `010074F013263009`) into `dlc/`
-  and symlinks the shared SPIR-V shader cache at `build/shader_cache/` (~17,585 `.spv` files plus
-  `spirv.preload.pack`; SPIR-V is API-agnostic across Linux and Windows).
+  and symlinks the shared SPIR-V shader cache at `build/shader_cache/` (28,785 `.spv` files plus
+  `spirv.preload.pack` and `programs.bin`; SPIR-V is API-agnostic across Linux and Windows).
 * Save data defaults to `~/.local/share/Xenoblade3NS2RecompPC/save` on Linux.
 
 ## 4. Scripted test runs
 
-`dev/run.sh` wraps `./run.sh native` with the runtime's test-script harness (`[test] frame_source = tick`,
-since XC3 has no `sites-main.txt` frame hook yet):
+`dev/run.sh` wraps `./run.sh native` with the runtime's test-script harness. It defaults `[test] frame_source`
+to `tick` because that needs no hook in the lifted code; set `NXRT_TEST_FRAME_SOURCE=hook` to use the real
+per-frame hook instead. `xc3/sites/sites-main.txt` does wire that hook (`main+0x148d400`), and
+`games/xc3ns2/xc3ns2_core.cpp` registers `GameProbes::install_hooks` for it, so `hook` is the source that
+follows the game's own frame boundary; `tick` is the conservative default that works even on a lift made
+before those sites existed.
 
 ```bash
 dev/run.sh dev/scripts/menu1.nxs menu1          # title -> main menu
 dev/run.sh dev/scripts/prologue2.nxs prologue2  # title -> New Game -> skip opening -> prologue gameplay
+NXRT_TEST_FRAME_SOURCE=hook dev/run.sh dev/scripts/menu1.nxs menu1-hook   # same, on the frame hook
 ```
 
-Outputs (trace, screenshots, `result.json`) are written under `dev/out/<name>/`.
+Outputs (trace, screenshots, `result.json`) are written under `dev/out/<name>/`. `dev/` also carries the
+throughput helpers used for the numbers in [PLATFORM_LAYER.md](PLATFORM_LAYER.md) and `FINDINGS.md`
+(`bench.sh`, `ab.sh`, `profile.sh`, `band.py`, `scripts/bench-cutscene.nxs`); they are untracked convenience
+scripts, not part of the build.
 
 ## Verified on the development machine (Arch Linux, Intel Iris Xe, Mesa 26.3)
 
 * **Linux native**: boots through title, menus, and opening cutscene into prologue gameplay (~37.6 fps in
   prologue at 1080p; 60 fps on title).
-* **Linux CTest (`./build.sh tests`)**: **142 of 145** groups pass (78/78 core `nxrt_tests`, 64/67
-  `nxrt_gfx_tests`). The 3 failing groups (`gfx_nvn_scene_clear`, `gfx_nvn_scene_state`,
-  `gfx_nvn_scene_texture`) use a 64×48 headless capture rig that does not present on this Intel driver;
-  the game's own screenshots work.
+* **Linux CTest (`./build.sh tests`)**: **141 of 145** groups pass (77/78 core `nxrt_tests`, 64/67
+  `nxrt_gfx_tests`). The failures:
+  * `gfx_nvn_scene_clear`, `gfx_nvn_scene_state`, `gfx_nvn_scene_texture` use a 64×48 headless capture rig
+    that does not present on this Intel driver; the game's own screenshots work.
+  * `memguard` fails 2 of its 7 cases (`footprint_tracks_private_commit`, `on_exceed_called_exactly_once`):
+    both take two `memguard_footprint()` reads closer together than the 2 s `/proc/self/smaps_rollup` cache
+    window added in `ac4b345`, so the second read returns the first number. A direct probe reading
+    `smaps_rollup` itself sees the 4 MiB land immediately, so this is a test that needs a fresh sample, not a
+    footprint bug. `NXRT_SMAPS_ROLLUP_MS=1` makes the group 6/7 (the `f1 >= f0 + 3 MiB` case still fails, so
+    it wants a cache flush rather than a shorter window). The guard itself reads on a 250 ms tick against a
+    16 GB limit, well inside a 2 s staleness budget.
 * **Windows (`llvm-mingw`)**: compiles, links, and boots under Wine.

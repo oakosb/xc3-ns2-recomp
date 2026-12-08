@@ -12,7 +12,7 @@ This repository contains tooling, runtime code, and documentation only. Game fil
 
 ## 2. The shader cache is append-only
 
-`build/shader_cache/` is shared across native Linux and Windows (`mingw`) builds (SPIR-V is API-agnostic). Do not delete it casually — regenerating the full ~28,700-shader corpus from scratch takes significant time.
+`build/shader_cache/` is shared across native Linux and Windows (`mingw`) builds (SPIR-V is API-agnostic). Do not delete it casually — regenerating the full 28,785-shader corpus from scratch takes significant time.
 
 ## 3. Keep runtime changes cross-platform and documented
 

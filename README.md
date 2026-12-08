@@ -58,7 +58,7 @@ See [docs/BUILD_AND_RUN.md](docs/BUILD_AND_RUN.md) for prerequisites, `nxrecomp`
 | `xc3/` | XC3 boot harness (`src/xc3_boot.cpp`), live prompt patcher (`src/xc3_prompts.h`), lifter profile (`recomp/xc3ns2/config.py`), and verified hook sites (`sites/sites-{main,rtld,sdk}.txt`). |
 | `third_party/fefw-recomp/runtime/` | Cross-platform `nxrt` OS/HLE + NVN→Vulkan runtime (`src/os/{win,posix}/`), and the XC3 game module (`games/xc3ns2/`). |
 | `tools/lifter/patches/` | Patches (`0001..0005`) applied on top of upstream `nxrecomp` (`third_party/nxrecomp/`, git-ignored). |
-| `dev/` | Scripted run helper (`dev/run.sh`) and `.nxs` input/screenshot scripts (`dev/scripts/`). |
+| `dev/` | Scripted run helper (`dev/run.sh`), `.nxs` input/screenshot scripts (`dev/scripts/`), and local throughput helpers (`bench.sh`, `ab.sh`, `profile.sh`, `band.py`; not part of the build). Output goes to `dev/out/` (git-ignored). |
 | `docs/` | [BUILD_AND_RUN.md](docs/BUILD_AND_RUN.md), [PLATFORM_LAYER.md](docs/PLATFORM_LAYER.md), and [INVARIANTS.md](docs/INVARIANTS.md). |
 | `FINDINGS.md` | Verified XC3 technical reference: dump layout, 7-module table, build IDs, symbols, hook sites, and runtime notes. |
 | `build/` | Local build outputs and caches (git-ignored): `native/`, `mingw/`, `lift/`, `obj-native/`, `obj/`, `deps-src/`, `shader_cache/`, `run-native/`, `run-mingw/`. |
