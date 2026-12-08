@@ -857,8 +857,14 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
     // Output-side targets taller than 1080 lines (XC2's own 4K set) are drawn at the output height, not scaled past it.
     if (w >= out_min && h > 1080) {
         const float hf = static_cast<float>(h);
-        if (quality_set && quality_out_h > 0)
+        if (quality_set && quality_out_h > 0) {
             sc = static_cast<float>(quality_out_h) / hf;
+            // The game's UI is drawn into this set. Downscaled by a fraction (1440p: 2/3) while the 1080p set above it is
+            // scaled up, the menu, the party plates and the highlight came out at that fraction of their size in the
+            // corner; at 1080p (1/2 against 1) and at 2160p (1 against 2) it is right, and so is this set left whole at
+            // 1440p. It is the only size between, so the price is the 4K set at its own size there.
+            if (sc < 1.0f && out > 1.0f) sc = 1.0f;
+        }
         else if (sc > 1.0f)
             sc = std::max(1.0f, std::min(sc, std::round(out * 1080.0f) / hf));
         if (std::fabs(sc - 1.0f) < 0.01f) sc = 1.0f;
