@@ -536,6 +536,20 @@ jobs:
           is a work in progress - later areas, battles and the rest of the story have had far less testing. If
           something breaks, the launcher's `setup.log` and the install's `nxrt.log` are what make a report useful.
 
+          ### Known issue: Intel GPUs crash mid-cutscene
+
+          On Intel integrated graphics the game can die with `HOST EXCEPTION 0xC0000005` inside `igc64.dll` (Intel's
+          shader compiler) a few minutes in, usually during a cutscene, with the frame rate still at 60. Add
+
+          ```
+          [nvn]
+          gpl = 0
+          ```
+
+          under `[nvn]` in `nxrt.ini` beside `xc3_boot.exe` and it stops. This is left off-by-default only for that one
+          workaround: it costs some pipeline reuse, so it is not something to enable unless you see the crash. Whether
+          Arc (Alchemist/Battlemage) is affected is unknown - they use a different compiler generation.
+
           > **Note:** Per GPL-3.0 and project invariants, releases ship **only** the launcher, generic runtime libraries, and build tools — no game files, NSOs, RomFS, lifted C++, shader caches, or `xc3_boot` binaries are included.
 
           EOF
