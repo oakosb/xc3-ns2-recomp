@@ -90,6 +90,11 @@ command -v "$CXX" >/dev/null || die "missing compiler $CXX"
 command -v "$AR" >/dev/null || die "missing archiver $AR"
 if [ "$FLAVOUR" = "mingw" ]; then
     CC="${MINGW_BIN}/x86_64-w64-mingw32-clang"
+    # llvm-mingw vintages that carry LLVM 19 ship a wintrust.h without the secondary-signature API that NVIDIA
+    # Streamline's sl_security.h needs, so src/gfx/extras/temporal_dlss.cpp fails to compile. Backport the SDK
+    # declarations into the sysroot; the script is idempotent and exits 0 when they are already there.
+    python3 "$REPO/tools/setup/patch_mingw_wintrust.py" "${MINGW_BIN}/../x86_64-w64-mingw32/include" ||
+        die "could not patch the mingw wintrust.h (temporal_dlss.cpp needs WINTRUST_SIGNATURE_SETTINGS)"
 else
     command -v "$CC" >/dev/null || die "missing C compiler $CC"
 fi
