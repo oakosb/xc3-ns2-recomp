@@ -194,6 +194,27 @@ jobs:
         with:
           workspaces: launcher/src-tauri -> target
 
+      # Same reason as the Windows job: the tag is the version the AppImage ships as.
+      - name: Stamp the tag version into the launcher
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "release tag '$GITHUB_REF_NAME' is not vX.Y.Z" >&2
+            exit 1
+          fi
+          python3 - "$ver" <<'PYEOF'
+          import json, sys
+          p = "launcher/src-tauri/tauri.conf.json"
+          with open(p, encoding="utf-8") as f:
+              conf = json.load(f)
+          conf["version"] = sys.argv[1]
+          with open(p, "w", encoding="utf-8") as f:
+              json.dump(conf, f, indent=2)
+              f.write("\n")
+          print("launcher version stamped:", sys.argv[1])
+          PYEOF
+
       - name: Build Tauri AppImage
         working-directory: launcher
         env:
@@ -235,6 +256,22 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: launcher/src-tauri -> target
+
+      # The tag is the release version, so it has to be the launcher's version too: v0.2.1 shipped a launcher that
+      # still called itself 0.2.0, which made it offer the very update it already was, forever (the exe reports
+      # package_info().version, and the updater compares semver). Synced here, before the build that stamps it in,
+      # so a tag can never disagree with the binary again.
+      - name: Stamp the tag version into the launcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ github.ref_name }}".TrimStart('v','V')
+          if ($ver -notmatch '^\d+\.\d+\.\d+') { throw "release tag '${{ github.ref_name }}' is not vX.Y.Z" }
+          $conf = 'launcher/src-tauri/tauri.conf.json'
+          $j = Get-Content $conf -Raw | ConvertFrom-Json
+          $j.version = $ver
+          $j | ConvertTo-Json -Depth 32 | Set-Content $conf -Encoding UTF8
+          Write-Host "launcher version stamped: $ver"
 
       - name: Build Tauri Windows Launcher & NSIS Installer
         working-directory: launcher
