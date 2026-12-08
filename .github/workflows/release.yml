@@ -519,6 +519,23 @@ jobs:
           ### Linux
           Download **`xc3-launcher_*_amd64.AppImage`** (or clone and run `./install.sh --launcher`).
 
+          ### What is new in this release
+
+          - **Cutscenes play.** The Windows build had no VP9 or Vorbis decoder at all, so every film drew a blank
+            (green) frame with no audio. Both are now built for Windows with the same compiler as the runtime and
+            shipped inside the package. `nxrt.log` reports `av1=1 vp9=1 vorbis=1`.
+          - **Setup prepares the pipelines.** Set up now ends with a `prepare` step that compiles the paired shader
+            programs once, for your GPU, instead of leaving that cost to your first launch. It writes
+            `shader_cache/prepare.state`, which is tied to your GPU and driver, and no game data is recorded.
+          - **All add-on shaders are indexed.** Setup read only the base game's archive, so ~6,900 shaders were
+            missing and the game compiled them mid-play. Every `bf3.ard` / `bf3_dlcNN.ard` is read now.
+
+          ### Scope, honestly
+
+          The prologue is what we can point at: it boots, the film plays, and it reaches gameplay. Beyond that this
+          is a work in progress - later areas, battles and the rest of the story have had far less testing. If
+          something breaks, the launcher's `setup.log` and the install's `nxrt.log` are what make a report useful.
+
           > **Note:** Per GPL-3.0 and project invariants, releases ship **only** the launcher, generic runtime libraries, and build tools — no game files, NSOs, RomFS, lifted C++, shader caches, or `xc3_boot` binaries are included.
 
           ### Checksums (`SHA256SUMS.txt`)
