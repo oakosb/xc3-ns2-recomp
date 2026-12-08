@@ -30,8 +30,14 @@ else()
     endif()
     list(TRANSFORM _nxrt_vpx_roots APPEND "/include" OUTPUT_VARIABLE _nxrt_vpx_inc)
     list(TRANSFORM _nxrt_vpx_roots APPEND "/lib" OUTPUT_VARIABLE _nxrt_vpx_lib)
-    find_path(NXRT_LIBVPX_INCLUDE vpx/vpx_decoder.h PATHS ${_nxrt_vpx_inc} NO_DEFAULT_PATH)
-    find_library(NXRT_LIBVPX_LIB NAMES vpx vpxmt PATHS ${_nxrt_vpx_lib} NO_DEFAULT_PATH)
+    # The vcpkg-style roots below are host paths, but a cross-compiling toolchain sets
+# CMAKE_FIND_ROOT_PATH_MODE_LIBRARY/INCLUDE to ONLY, which re-roots every find_* under its sysroot - so these
+# searches came back NOTFOUND even with the header and archive sitting in the named directory (XC3 Windows CI,
+# where the toolchain re-rooted /home/runner/.../build/codec under /opt/llvm-mingw). NO_CMAKE_FIND_ROOT_PATH
+# opts these five calls out of that re-rooting; the paths are explicit and already NO_DEFAULT_PATH, so nothing
+# else is searched.
+find_path(NXRT_LIBVPX_INCLUDE vpx/vpx_decoder.h PATHS ${_nxrt_vpx_inc} NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    find_library(NXRT_LIBVPX_LIB NAMES vpx vpxmt PATHS ${_nxrt_vpx_lib} NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
     if(NXRT_LIBVPX_INCLUDE AND NXRT_LIBVPX_LIB)
         message(STATUS "nxrt: libvpx ${NXRT_LIBVPX_LIB} (host VP9/VP8 decoders)")
         target_include_directories(nxrt SYSTEM PRIVATE "${NXRT_LIBVPX_INCLUDE}")
@@ -63,9 +69,9 @@ else()
     endif()
     list(TRANSFORM _nxrt_vorbis_roots APPEND "/include" OUTPUT_VARIABLE _nxrt_vorbis_inc)
     list(TRANSFORM _nxrt_vorbis_roots APPEND "/lib" OUTPUT_VARIABLE _nxrt_vorbis_lib)
-    find_path(NXRT_VORBIS_INCLUDE vorbis/codec.h PATHS ${_nxrt_vorbis_inc} NO_DEFAULT_PATH)
-    find_library(NXRT_VORBIS_LIB NAMES vorbis PATHS ${_nxrt_vorbis_lib} NO_DEFAULT_PATH)
-    find_library(NXRT_OGG_LIB NAMES ogg PATHS ${_nxrt_vorbis_lib} NO_DEFAULT_PATH)
+    find_path(NXRT_VORBIS_INCLUDE vorbis/codec.h PATHS ${_nxrt_vorbis_inc} NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    find_library(NXRT_VORBIS_LIB NAMES vorbis PATHS ${_nxrt_vorbis_lib} NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    find_library(NXRT_OGG_LIB NAMES ogg PATHS ${_nxrt_vorbis_lib} NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
     if(NXRT_VORBIS_INCLUDE AND NXRT_VORBIS_LIB AND NXRT_OGG_LIB)
         message(STATUS "nxrt: libvorbis ${NXRT_VORBIS_LIB} (movie audio)")
         target_include_directories(nxrt SYSTEM PRIVATE "${NXRT_VORBIS_INCLUDE}")

@@ -183,8 +183,6 @@ jobs:
             -DNXRT_ASTC2BC7=OFF \
             -DNXRT_LIBVPX_ROOT="$CODEC_PREFIX" \
             -DNXRT_VORBIS_ROOT="$CODEC_PREFIX" \
-            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
-            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
             -DNXRECOMP_DIR="$REPO/third_party/nxrecomp" \
             "-DNXRT_GAMES=xc3ns2;fefw" \
             -DNXRT_TEST_GAME=fefw \
