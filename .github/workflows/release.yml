@@ -437,11 +437,10 @@ jobs:
           cat SHA256SUMS.txt
           test -s SHA256SUMS.txt || { echo "no assets to checksum" >&2; exit 1; }
 
-      # A workflow_dispatch run has no tag to publish under, and gh release create would either fail or
-    # create a release named after the branch. The build is still useful, so it is left as the workflow
-    # artifacts from the jobs above and publishing is skipped.
-    - name: Create GitHub Release
-      if: startsWith(github.ref, 'refs/tags/')
+      # A workflow_dispatch run has no tag to publish under, so publishing is skipped: gh release create would
+      # either fail or create a release named after the branch. The per-job artifacts above still hold the build.
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
