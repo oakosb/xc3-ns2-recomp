@@ -15,6 +15,97 @@
 namespace nxrt::os {
 namespace posix_detail {
 
+namespace {
+// One descriptor and one recent copy per (thread, file). Threads come and go, so the table is bounded and dropped in full
+// when it fills: a stale tid costs one failed read and is re-opened only if that tid is ever seen again.
+struct TaskFds { int stat_fd = -1; int status_fd = -1; };
+struct CachedRead {
+    char buf[4096];
+    ssize_t n = -1;
+    int64_t at_ns = 0;
+};
+struct TaskCache {
+    TaskFds fds;
+    CachedRead stat, status;
+    void reset() {
+        if (fds.stat_fd >= 0) ::close(fds.stat_fd);
+        if (fds.status_fd >= 0) ::close(fds.status_fd);
+        fds = TaskFds{};
+        stat = CachedRead{};
+        status = CachedRead{};
+    }
+};
+
+std::mutex g_task_fds_mu;
+std::map<uint32_t, TaskCache> g_task_fds;
+constexpr size_t kMaxCachedThreads = 512;
+
+// The guard asks for the same thread twice in one poll: thread_is_ready (scheduler state) and then its CPU time, both from
+// /proc/self/task/<tid>/stat. Formatting that line is `do_task_stat` in the kernel, which was 19% of the process's samples
+// once the descriptors were cached, so a read within kReuseNs of the previous one is served from the copy: those values
+// change at CLK_TCK (10 ms) granularity, so a few milliseconds of staleness is below what the file can show.
+constexpr int64_t kReuseNs = 4'000'000;
+
+int64_t mono_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
+ssize_t read_task_file(uint32_t tid, const char* leaf, char* buf, size_t cap) {
+    if (!buf || cap < 2 || !tid || !leaf) return -1;
+    const bool want_status = std::strcmp(leaf, "status") == 0;
+    std::lock_guard<std::mutex> lk(g_task_fds_mu);
+    auto it = g_task_fds.find(tid);
+    if (it == g_task_fds.end()) {
+        if (g_task_fds.size() >= kMaxCachedThreads) {
+            for (auto& e : g_task_fds) e.second.reset();
+            g_task_fds.clear();
+        }
+        it = g_task_fds.emplace(tid, TaskCache{}).first;
+    }
+    TaskCache& tc = it->second;
+    CachedRead& cached = want_status ? tc.status : tc.stat;
+    int& fd = want_status ? tc.fds.status_fd : tc.fds.stat_fd;
+    const int64_t now = mono_ns();
+    if (cached.n > 0 && now - cached.at_ns < kReuseNs) {   // same poll, same file: reuse the copy
+        const size_t copy = std::min<size_t>(static_cast<size_t>(cached.n), cap - 1);
+        std::memcpy(buf, cached.buf, copy);
+        buf[copy] = 0;
+        return static_cast<ssize_t>(copy);
+    }
+    if (fd < 0) {
+        char path[96];
+        std::snprintf(path, sizeof path, "/proc/self/task/%u/%s", tid, leaf);
+        fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            g_task_fds.erase(it);
+            return -1;
+        }
+    }
+    ssize_t n;
+    do {
+        n = ::pread(fd, cached.buf, sizeof cached.buf - 1, 0);
+        if (n < 0 && errno == ESPIPE) {   // not seekable: rewind and read instead
+            if (::lseek(fd, 0, SEEK_SET) < 0) break;
+            do {
+                n = ::read(fd, cached.buf, sizeof cached.buf - 1);
+            } while (n < 0 && errno == EINTR);
+            break;
+        }
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) {   // the thread is gone, or the file cannot be read: drop it so a reused tid starts clean
+        tc.reset();
+        g_task_fds.erase(it);
+        return -1;
+    }
+    cached.buf[n] = 0;
+    cached.n = n;
+    cached.at_ns = now;
+    const size_t copy = std::min<size_t>(static_cast<size_t>(n), cap - 1);
+    std::memcpy(buf, cached.buf, copy);
+    buf[copy] = 0;
+    return static_cast<ssize_t>(copy);
+}
 
 std::mutex g_thread_handles_mu;
 std::set<void*> g_thread_handles;
@@ -313,18 +404,12 @@ bool thread_is_ready(void* handle, uint64_t* context_switches) {
     posix_detail::ThreadRec* r = static_cast<posix_detail::ThreadHandle*>(handle)->rec;
     const uint32_t tid = r->tid.load();
     if (!tid || r->done.load(std::memory_order_acquire)) return false;
-    char path[96];
     // The scheduler state: field 3 of /proc/<pid>/task/<tid>/stat, after the "(comm)" field.
-    std::snprintf(path, sizeof path, "/proc/self/task/%u/stat", tid);
     bool ready = false;
     bool have_state = false;
-    if (int fd = open(path, O_RDONLY | O_CLOEXEC); fd >= 0) {
+    {
         char buf[1024];
-        ssize_t n = 0;
-        while ((n = read(fd, buf, sizeof buf - 1)) < 0 && errno == EINTR) {}
-        close(fd);
-        if (n > 0) {
-            buf[n] = 0;
+        if (posix_detail::read_task_file(tid, "stat", buf, sizeof buf) > 0) {
             if (const char* rp = std::strrchr(buf, ')')) {
                 char state = 0;
                 if (sscanf(rp + 1, " %c", &state) == 1) {
@@ -335,15 +420,10 @@ bool thread_is_ready(void* handle, uint64_t* context_switches) {
         }
     }
     // The context switches: /proc/<pid>/task/<tid>/status.
-    std::snprintf(path, sizeof path, "/proc/self/task/%u/status", tid);
     unsigned long long voluntary = 0, nonvoluntary = 0;
-    if (int fd = open(path, O_RDONLY | O_CLOEXEC); fd >= 0) {
+    {
         char buf[4096];
-        ssize_t n = 0;
-        while ((n = read(fd, buf, sizeof buf - 1)) < 0 && errno == EINTR) {}
-        close(fd);
-        if (n > 0) {
-            buf[n] = 0;
+        if (posix_detail::read_task_file(tid, "status", buf, sizeof buf) > 0) {
             const char* v = std::strstr(buf, "voluntary_ctxt_switches:");
             const char* nv = std::strstr(buf, "nonvoluntary_ctxt_switches:");
             if (v) sscanf(v + 24, "%llu", &voluntary);
@@ -355,4 +435,3 @@ bool thread_is_ready(void* handle, uint64_t* context_switches) {
 }
 
 }  // namespace nxrt::os
-

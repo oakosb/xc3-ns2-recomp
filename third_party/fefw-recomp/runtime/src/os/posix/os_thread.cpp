@@ -253,17 +253,10 @@ bool cpu_times_of(ThreadRec* r, int64_t* user, int64_t* kernel) {
     if (user) *user = 0;
     if (kernel) *kernel = 0;
     if (r->done.load(std::memory_order_acquire)) return false;
-    // /proc/self/task/<tid>/stat: fields 14 and 15 are utime and stime in clock ticks.
-    char path[64];
-    std::snprintf(path, sizeof path, "/proc/self/task/%u/stat", r->tid.load());
-    const int in = open(path, O_RDONLY | O_CLOEXEC);
-    if (in < 0) return false;
+    // /proc/self/task/<tid>/stat: fields 14 and 15 are utime and stime in clock ticks. Read through the same cached
+    // descriptor thread_is_ready uses: the guard calls both on every thread four times a second.
     char buf[1024];
-    ssize_t n = 0;
-    while ((n = read(in, buf, sizeof buf - 1)) < 0 && errno == EINTR) {}
-    close(in);
-    if (n <= 0) return false;
-    buf[n] = 0;
+    if (read_task_file(r->tid.load(), "stat", buf, sizeof buf) <= 0) return false;
     // The comm field is in parentheses and may hold spaces: skip past the last ')'. After it come the
     // state and ten more fields, then utime and stime (fields 14 and 15 of the line) in clock ticks.
     const char* rp = std::strrchr(buf, ')');

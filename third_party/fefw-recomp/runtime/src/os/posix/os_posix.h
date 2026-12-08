@@ -318,5 +318,13 @@ void guarded_return_ok();
 // A stderr line for "the host cannot do that", printed once per message.
 void warn_once(const char* what);
 
+// ---- per-thread /proc files --------------------------------------------------------------------------------------------
+// Reads /proc/self/task/<tid>/<leaf> from a descriptor opened once per thread and re-read at offset 0. The starvation guard
+// polls every thread four times a second instead of once, so opening, reading and closing these files per call cost ~2,700
+// opens/s (measured with strace: 16,045 openat in 6 s over 55 threads) - mostly path lookup in the kernel, for a few hundred
+// bytes of text. `leaf` is "stat" or "status". Returns the bytes read, or -1 when the thread is gone: the cached descriptors
+// are dropped then, so a reused tid is opened again. The buffer is NUL-terminated when > 0 is returned.
+ssize_t read_task_file(uint32_t tid, const char* leaf, char* buf, size_t cap);
+
 }  // namespace posix_detail
 }  // namespace nxrt::os
