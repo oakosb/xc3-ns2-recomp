@@ -275,6 +275,9 @@ int main(int argc, char **argv) {
     if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "0");
     // Keep graphics-stage storage writes in the mirror copy (same as XC2 NS2): avoids ~70-115 MiB / 10 s GPU->CPU writeback.
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
+    // Cap software VP9/AV1 decode threads to 2 by default: XC3 plays 4K VP9 video simultaneously with heavy 3D cutscenes,
+    // and 8 unpinned libvpx threads preempt nvn-render on P-cores (p99 68.0 ms -> 54.6 ms with 2 threads, still 30.0 fps).
+    if (!nxrt::config_has("media", "video_decoder_threads")) nxrt::config_set("media", "video_decoder_threads", "2");
     if (!nxrt::config_has("upscale", "render_quality")) nxrt::config_set("upscale", "render_quality", "native");
 #ifndef _WIN32
     // Issue #49 (vkGetPipelineCacheData crash on Intel igvk64) is Windows-only; on Linux Mesa ANV

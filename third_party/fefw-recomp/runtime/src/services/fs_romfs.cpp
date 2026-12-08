@@ -600,7 +600,7 @@ ModsResult apply_mods(Node& root, const std::filesystem::path& host_abs) {
             if (e) return {};
             // Inside [aoc] dir / <16 hex id> / romfs (aoc_image's layout), and only there.
             const std::filesystem::path rel = host_abs.lexically_relative(aoc_root);
-            if (rel.empty() || rel.native() == "." || *rel.begin() == "..") return {};
+            if (rel.empty() || rel == "." || *rel.begin() == "..") return {};
             replace_only = true;
         }
     }
