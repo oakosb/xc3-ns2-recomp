@@ -987,7 +987,9 @@ fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, 
         let _ = fs::remove_file(&marker);
         let mut c = Command::new(p.python());
         c.arg("-I").arg(p.extractor()).arg("--romfs").arg(&p.romfs).arg("--main").arg(p.plain_exefs().join("main"));
-        c.arg("--exefs").arg(p.plain_exefs()).arg("--out").arg(p.corpus()).args(["--jobs", &jobs.min(8).to_string(), "--progress"]);
+        // Was jobs.min(8): on a 20-core machine that left 12 threads idle. The extractor inflates in a thread pool,
+        // so it scales with cores and the last one is left for the UI.
+        c.arg("--exefs").arg(p.plain_exefs()).arg("--out").arg(p.corpus()).args(["--jobs", &jobs.saturating_sub(1).max(2).to_string(), "--progress"]);
         if !r.run("shaders", "Finding the shaders in your romfs", c, cwd)? {
             return Ok(false);
         }

@@ -674,7 +674,11 @@ def main() -> int:
             "--cache", str(cache_dir),
             "--harness", str(harness),
             "--no-val",
-            "--jobs", str(min(jobs, 8)),
+            # The cap used to be 8, which on a 20-core machine left 12 threads idle and made this the slowest step
+            # by far (436 s for 28,797 blocks). Both halves are thread-based - extract_embedded inflates in a
+            # ThreadPoolExecutor and the harness translates on native workers - so they scale with cores rather
+            # than forking per block, and the whole pipeline stays within a normal desktop's memory.
+            "--jobs", str(max(2, jobs - 1)),
         ]
         for ard in archives:
             cmd += ["--ard", str(ard)]

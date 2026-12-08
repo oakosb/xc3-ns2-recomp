@@ -513,7 +513,7 @@ jobs:
           cat > release-notes.md <<'EOF'
           ## Xenoblade Chronicles 3 NS2 — Portable Release
 
-          ### Windows (recommended)
+          ### Windows
           Download **`xc3-ns2-windows-x64.zip`**, unzip anywhere, run **`xc3-launcher.exe`**, select your legal Nintendo Switch 2 Edition dump (or `.nup`), and click **Set up**. Everything needed to lift, compile, link `xc3_boot.exe`, and translate shaders is bundled inside `app/` — no Visual Studio, Python, Zig, or .NET installation required.
 
           ### Linux
@@ -538,11 +538,7 @@ jobs:
 
           > **Note:** Per GPL-3.0 and project invariants, releases ship **only** the launcher, generic runtime libraries, and build tools — no game files, NSOs, RomFS, lifted C++, shader caches, or `xc3_boot` binaries are included.
 
-          ### Checksums (`SHA256SUMS.txt`)
-          ```
           EOF
-          cat dist/SHA256SUMS.txt >> release-notes.md
-          echo '```' >> release-notes.md
 
           # Only the top-level files are release assets. dist also holds the unpacked win-runtime intermediate
           # artifact (runtime/, nxrecomp/), and "dist/*" handed a directory to the upload, which failed with
