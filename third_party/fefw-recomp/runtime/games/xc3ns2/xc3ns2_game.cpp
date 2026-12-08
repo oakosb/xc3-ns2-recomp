@@ -230,6 +230,55 @@ bool primary_dimensions(uint64_t dims) {
     return dims && mem::is_mapped(dims, kViewIndex + sizeof(uint32_t)) && guest_read<uint32_t>(dims + kViewIndex) == 0;
 }
 
+// Resolution/scaling trace. The pinned size is only half the story: what matters when the picture is missing or
+// mis-scaled is whether the guest agrees, so this reports the guest's own base and target dimensions next to the
+// sizes the runtime forced, and the scale ratio derived from them. Logged only when the state changes (plus a short
+// burst at the start), because keep_scene_size runs every frame and a per-frame line would drown the log. Set
+// NXRT_XC3_RES_TRACE=1 to also print every change after the burst (a resolution is changed by the F1 menu, then
+// the state settles, so the burst usually covers it).
+void log_resolution_state(uint64_t dims, uint64_t view, uint32_t stage) {
+    struct Prev { uint32_t base_w, base_h, w, h, sec_w, sec_h, stage, out_w, out_h; bool valid; };
+    static Prev prev{};
+    static int burst = 0;
+    const uint32_t base_w = guest_read<uint32_t>(dims + kBaseWidth);
+    const uint32_t base_h = guest_read<uint32_t>(dims + kBaseHeight);
+    const uint32_t w = guest_read<uint32_t>(dims + kWidth);
+    const uint32_t h = guest_read<uint32_t>(dims + kHeight);
+    const uint32_t sec_w = guest_read<uint32_t>(dims + kSecondaryWidth);
+    const uint32_t sec_h = guest_read<uint32_t>(dims + kSecondaryHeight);
+    const bool same = prev.valid && prev.base_w == base_w && prev.base_h == base_h && prev.w == w && prev.h == h &&
+                      prev.sec_w == sec_w && prev.sec_h == sec_h && prev.stage == stage &&
+                      prev.out_w == g_output_size.width && prev.out_h == g_output_size.height;
+    const bool verbose = config_get_bool("xc3", "res_trace", false);
+    if (same) return;
+    if (burst > 4 && !verbose) {
+        // Keep the first few states (boot, title, scene) and then only speak when the sizes themselves move, not
+        // when the rebuild stage cycles through 0..4 on the way to the same picture.
+        static Prev sizes{};
+        const bool size_same = sizes.valid && sizes.base_w == base_w && sizes.base_h == base_h && sizes.w == w &&
+                               sizes.h == h && sizes.sec_w == sec_w && sizes.sec_h == sec_h &&
+                               sizes.out_w == g_output_size.width && sizes.out_h == g_output_size.height;
+        if (size_same) return;
+        sizes = Prev{base_w, base_h, w, h, sec_w, sec_h, stage, g_output_size.width, g_output_size.height, true};
+    } else {
+        ++burst;
+    }
+    prev = Prev{base_w, base_h, w, h, sec_w, sec_h, stage, g_output_size.width, g_output_size.height, true};
+    const double rx = base_w ? static_cast<double>(w) / base_w : 0.0;
+    const double ry = base_h ? static_cast<double>(h) / base_h : 0.0;
+    NXLOG_I("xc3ns2", "resolution: pinned %ux%u, output %ux%u, guest base %ux%u -> target %ux%u (secondary %ux%u), "
+                      "ratio %.3fx%.3f, rebuild stage %u",
+            g_render_size.width, g_render_size.height, g_output_size.width, g_output_size.height,
+            base_w, base_h, w, h, sec_w, sec_h, rx, ry, stage);
+    if (base_w && base_h && (w > base_w || h > base_h)) {
+        // A target larger than the guest's own base is not a scale-up the game's pipeline expects anywhere.
+        NXLOG_W("xc3ns2", "resolution: the target (%ux%u) is larger than the guest's base (%ux%u); the console never "
+                          "renders above its base, so this path has no reference to compare against",
+                w, h, base_w, base_h);
+    }
+    (void)view;
+}
+
 uint64_t active_dimensions(uint64_t render) {
     const uint64_t at = render + kActiveDimensions;
     return mem::is_mapped(at, sizeof(uint64_t)) ? guest_read<uint64_t>(at) : 0;
@@ -283,6 +332,8 @@ void keep_scene_size(::Ctx* c, uint64_t, void*) {
                                guest_read<uint32_t>(dims + kSecondaryWidth) != g_render_size.width ||
                                guest_read<uint32_t>(dims + kSecondaryHeight) != g_render_size.height;
     const bool forced = (c->x[21] & 1) != 0;
+    log_resolution_state(dims, view,
+                         (view && mem::is_mapped(view + kRebuildStage, 6)) ? guest_read<uint32_t>(view + kRebuildStage) : 0u);
     // Double- and triple-buffered scene targets rebuild one frame slot per stage (stages 1..3),
     // whereas stage 0 rebuilds every slot in one pass. Letting stage 2/3 finish avoids leaving
     // the alternate ping-pong slot at the boot-time half resolution.
@@ -471,6 +522,22 @@ void install_render_hooks(uint64_t base, const play::DisplaySettings&, int, int)
     const int scene_base_w = g_uw_active ? std::min(out_w, out_h * 16 / 9) : out_w;
     g_render_size = {static_cast<uint32_t>(fixed_render_dimension(scene_base_w, share)),
                      static_cast<uint32_t>(fixed_render_dimension(out_h, share))};
+    // Never pin a scene larger than the guest will build (clamp_xc3_scene documents the measurement): the target would
+    // stay at 1920x1080 with a half-size secondary buffer, `size_mismatch` would never clear, and the rebuild would
+    // restart every frame - a stall on an iGPU, a black world with the UI still drawn elsewhere.
+    {
+        const uint32_t asked_w = g_render_size.width, asked_h = g_render_size.height;
+        int clamp_w = static_cast<int>(asked_w), clamp_h = static_cast<int>(asked_h);
+        if (clamp_xc3_scene(clamp_w, clamp_h)) {
+            g_render_size.width = static_cast<uint32_t>(clamp_w);
+            g_render_size.height = static_cast<uint32_t>(clamp_h);
+        NXLOG_W("xc3ns2", "fixed scene %ux%u is above the %ux%u the guest will build: pinning %ux%u instead and "
+                          "letting the game's 0794 blit scale it into the %dx%d output (a scene larger than 1920x1080 "
+                          "never converges - the target stays at 1920x1080 and the rebuild restarts every frame)",
+                asked_w, asked_h, kXc3SceneMaxWidth, kXc3SceneMaxHeight, g_render_size.width, g_render_size.height,
+                out_w, out_h);
+        }
+    }
     if (quality->share < 0.50) {
         NXLOG_W("xc3ns2", "render_quality=%s (%.0f%%) clamped to 50%% (%ux%u) because XC3's DLSS network requires >= 0.5x input",
                 quality->key, quality->share * 100.0, g_render_size.width, g_render_size.height);

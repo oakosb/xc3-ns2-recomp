@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <set>
+#include <utility>
 #include <unordered_set>
 
 #include "nvn_cmd.h"
@@ -174,7 +176,25 @@ void nvnDlssNetworkFinalize(NVNdlssNetwork* n) {
 // The driver refuses a size above the one the network was initialized with; otherwise the output size changes.
 NVNboolean nvnDlssNetworkResize(NVNdlssNetwork* n, int w, int h) {
     Ref<DlssNet> net = net_of(n);
-    if (!net || w <= 0 || h <= 0 || w > net->max_w || h > net->max_h) return 0;
+    if (!net) return 0;
+    if (w <= 0 || h <= 0 || w > net->max_w || h > net->max_h) {
+        // Refusing is correct (the driver does), but refusing silently is not: the game then reconstructs at the
+        // network's size into a target of whatever size it asked for, which looks like a black or wrongly scaled
+        // world with no line in the log to say why. The render size the runtime pins comes from the output
+        // resolution, so this is where a resolution the network was not built for shows up.
+        static std::mutex told_mu;
+        static std::set<std::pair<int, int>> told;
+        bool first = false;
+        {
+            std::lock_guard lk(told_mu);
+            first = told.emplace(w, h).second;
+        }
+        if (first)
+            NXLOG_W(kTag, "resize to %dx%d refused: the network was initialized for %dx%d and the driver does not "
+                          "accept a larger output (%d distinct size(s) refused so far)",
+                    w, h, net->max_w, net->max_h, static_cast<int>(told.size()));
+        return 0;
+    }
     net->out_w = w;
     net->out_h = h;
     return 1;
@@ -276,6 +296,27 @@ void nvnCommandBufferEvaluateDlss(NVNcommandBuffer* cmd, const NVNdlssNetwork* n
     if (!e->color || !e->output) {
         if (!told_tex.exchange(true)) NXLOG_W(kTag, "nvnCommandBufferEvaluateDlss without an input or output texture: nothing recorded (first)");
         return;
+    }
+    // The evaluation writes net->out_w x out_h. If the output texture is a different size, the picture is either
+    // scaled or missing in the rest of the frame - and nothing else in the log would say so. Report the first
+    // distinct (network size, target size) pair.
+    {
+        const Texture* ot = be::host_of<Texture>(reinterpret_cast<const void*>(e->p.output));
+        const int tw = ot ? ot->b.width : 0;
+        const int th = ot ? ot->b.height : 0;
+        if (tw > 0 && th > 0 && (tw != e->out_w || th != e->out_h)) {
+            static std::mutex size_mu;
+            static std::set<std::pair<std::pair<int, int>, std::pair<int, int>>> told_sizes;
+            bool first = false;
+            {
+                std::lock_guard lk(size_mu);
+                first = told_sizes.emplace(std::make_pair(e->out_w, e->out_h), std::make_pair(tw, th)).second;
+            }
+            if (first)
+                NXLOG_W(kTag, "evaluate: the network reconstructs %dx%d but the output texture is %dx%d (%d distinct "
+                              "mismatch(es) so far); the result does not fill the target",
+                        e->out_w, e->out_h, tw, th, static_cast<int>(told_sizes.size()));
+        }
     }
     std::lock_guard<std::mutex> lk(cb->lock);
     if (!cb->recording || !cb->rec) return;

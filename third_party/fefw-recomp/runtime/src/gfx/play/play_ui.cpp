@@ -1145,9 +1145,20 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             const double share = kRenderQuality[std::clamp(g3d.res_preset, 0, kRenderQualityCount - 1)].share;
             char line[160];
             if (share > 0.0) {
-                const int in_h = fixed ? fixed_render_dimension(out_h, share) : static_cast<int>(std::lround(out_h * share));
-                const int in_w = fixed ? fixed_render_dimension(out_w, share) : static_cast<int>(std::lround(out_w * share));
-                std::snprintf(line, sizeof line, tr("渲染 %dx%d -> 输出 %dx%d（输出分辨率见「显示」页）", "Renders %dx%d -> output %dx%d (output resolution: Display page)"), in_w, in_h, out_w, out_h);
+                int in_h = fixed ? fixed_render_dimension(out_h, share) : static_cast<int>(std::lround(out_h * share));
+                int in_w = fixed ? fixed_render_dimension(out_w, share) : static_cast<int>(std::lround(out_w * share));
+                // The 3D scene tops out at 1920x1080 whatever the output is (clamp_xc3_scene), so report the size that
+                // will really render rather than the one the share alone implies - at a 4K output those differ, and
+                // the old line claimed a 4K scene the game will never build.
+                const int asked_w = in_w, asked_h = in_h;
+                const bool clamped = clamp_xc3_scene(in_w, in_h);
+                if (clamped)
+                    std::snprintf(line, sizeof line,
+                                  tr("渲染 %dx%d（3D 场景上限，%dx%d 会被放大到输出）-> 输出 %dx%d",
+                                     "Renders %dx%d (3D scene cap; %dx%d is scaled up into it) -> output %dx%d"),
+                                  in_w, in_h, asked_w, asked_h, out_w, out_h);
+                else
+                    std::snprintf(line, sizeof line, tr("渲染 %dx%d -> 输出 %dx%d（输出分辨率见「显示」页）", "Renders %dx%d -> output %dx%d (output resolution: Display page)"), in_w, in_h, out_w, out_h);
             } else {
                 std::snprintf(line, sizeof line, "%s", tr("渲染 最高 1280x720（游戏动态分辨率）-> 1920x1080 -> 窗口",
                                                          "Renders up to 1280x720 (the game's dynamic resolution) -> 1920x1080 -> the window"));

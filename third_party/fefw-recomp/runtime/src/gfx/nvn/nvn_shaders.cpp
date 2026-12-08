@@ -1553,13 +1553,42 @@ const ShaderInfo* ShaderCache::load(const std::string& hash, const uint8_t* code
     if (nxrt::config_get_bool("nvn", "dump_all", false)) dump_missing_block(hash, code, control, code_size);
     // No file I/O under lock_. dir_ is written once, by open(), before the cache is used.
     auto miss = [&](const std::string& why) -> const ShaderInfo* {
-        {
+{
             std::lock_guard lk(lock_);
             auto r = by_hash_.emplace(hash, nullptr);
             if (!r.second) return r.first->second.get();   // another thread settled this hash while we were loading
             missing_++;
         }
         NXLOG_W("nvn", "shader %s (code %#x bytes): %s", hash.c_str(), code_size, why.c_str());
+        // A missing block does not fail loudly anywhere else: the program that needs it is never linked and its draws
+        // are skipped, which in the worst case is a black world with only the UI drawn - and ten warnings among ten
+        // thousand lines are easy to miss. Say what it costs and how to fill the gap, once, with the running count.
+        static std::mutex summary_mu;
+        static size_t summary_count = 0;
+        static std::string summary_sample;
+        bool speak = false;
+        size_t count = 0;
+        std::string sample;
+        {
+            std::lock_guard lk(summary_mu);
+            count = ++summary_count;
+            if (summary_sample.size() < 96) {
+                if (!summary_sample.empty()) summary_sample += ' ';
+                summary_sample += hash;
+            }
+            speak = count == 1 || count % 10 == 0;
+            sample = summary_sample;
+        }
+        if (speak) {
+            if (count == 1)
+                NXLOG_W("nvn", "the shader cache has no usable block for a hash the game asked for: the program that "
+                               "needs it is not linked and its draws are skipped (missing geometry or a black scene, "
+                               "with the UI still drawn). Fill the cache: run with \"[nvn] dump_missing = <folder>\" "
+                               "to write code_<hash>.bin/ctrl_<hash>.bin, translate them with spirv_harness --batch, "
+                               "and put the .spv files in the cache");
+            NXLOG_W("nvn", "%llu shader block(s) missing from the cache so far (programs using them are not linked): %s%s",
+                    static_cast<unsigned long long>(count), sample.c_str(), count > 8 ? " ..." : "");
+        }
         return nullptr;
     };
     NXFT("shader.load");

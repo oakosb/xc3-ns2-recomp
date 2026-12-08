@@ -2,6 +2,7 @@
 // [upscale] render_quality: stored as intent; the scene and output scales are derived from it and the output height at start-up.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -28,6 +29,20 @@ inline const RenderQualityMode* render_quality_mode(const char* key) {
 // The scene dimensions used by titles that set their render size in-engine.
 inline int fixed_render_dimension(int output, double share) {
     return static_cast<int>(std::lround(output * share / 4.0)) * 4;
+}
+
+// The largest 3D scene XC3 will build. Its own base is 3840x2160 and compute shader 0794 scales the reconstruction
+// into that, so the scene itself tops out at 1920x1080. A pin above it does not fail loudly: the guest keeps its
+// target at 1920x1080 with a half-size secondary buffer, the rebuild stage machine in keep_scene_size restarts every
+// frame, and the picture never becomes valid. Clamps (w, h) in place, keeping the aspect, and returns true when it did.
+inline constexpr int kXc3SceneMaxWidth = 1920, kXc3SceneMaxHeight = 1080;
+inline bool clamp_xc3_scene(int& w, int& h) {
+    if (w <= kXc3SceneMaxWidth && h <= kXc3SceneMaxHeight) return false;
+    const double fit = std::min(static_cast<double>(kXc3SceneMaxWidth) / w,
+                                static_cast<double>(kXc3SceneMaxHeight) / h);
+    w = fixed_render_dimension(static_cast<int>(w * fit), 1.0);
+    h = fixed_render_dimension(static_cast<int>(h * fit), 1.0);
+    return true;
 }
 
 // The scales a mode implies at output height out_h. False for the console mode (no scaling, no lock).
