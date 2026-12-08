@@ -876,6 +876,42 @@ NXTEST(system_tick_monotonic_and_rate) {
     end_case();
 }
 
+// The tick has two implementations: the QPC path (clock_gettime and two divisions) for the first second, then the TSC map
+// ([kernel] tsc_tick, rdtsc and one multiply) once the rate has been measured. The test above runs for about 100 ms and so
+// only ever sees the first, which is exactly the one that was never going to be wrong. This crosses the handover and checks
+// that the mapped tick neither goes back at the switch nor drifts against wall time.
+NXTEST(system_tick_across_the_tsc_handover) {
+    begin();
+    const uint64_t hz = k::tick_hz();
+    const auto wait_ns = [](int64_t ns) {
+        const int64_t t0 = mono_ns();
+        while (mono_ns() - t0 < ns) k::system_tick();   // spin on the tick itself, as the guest does
+    };
+    // 1.5 s: past the 1 s measurement window, so the map is in use by the end of the loop.
+    uint64_t prev = k::system_tick();
+    bool monotonic = true;
+    const int64_t t0 = mono_ns();
+    while (mono_ns() - t0 < 1500000000ll) {
+        const uint64_t v = k::system_tick();
+        if (v < prev) monotonic = false;
+        prev = v;
+    }
+    CHECK(monotonic);
+
+    // The mapped rate against wall time: 500 ms of ticks must be 500 ms of CLOCK_MONOTONIC to within 5 % (the QPC path is
+    // good to far better than that, and a wrong TSC ratio - a bad mult, a wrong base - misses by much more).
+    const uint64_t a = k::system_tick();
+    const int64_t w0 = mono_ns();
+    wait_ns(500000000ll);
+    const int64_t wall = mono_ns() - w0;
+    const uint64_t b = k::system_tick();
+    const int64_t ticks = static_cast<int64_t>(b - a);
+    const int64_t tick_ns = static_cast<int64_t>(ticks) * 1000000000ll / static_cast<int64_t>(hz);
+    CHECK(tick_ns >= wall * 95 / 100);
+    CHECK(tick_ns <= wall * 105 / 100);
+    end_case();
+}
+
 NXTEST(sleep_ns_and_sleep_svc) {
     begin();
     const int64_t t0 = mono_ns();

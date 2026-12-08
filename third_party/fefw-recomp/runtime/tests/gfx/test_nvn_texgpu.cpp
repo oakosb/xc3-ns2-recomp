@@ -1380,7 +1380,8 @@ NXTEST(attachment_scale_xc2_targets) {
     CHECK(near_f(gpu::compute_attachment_scale(1280, 720, T2D, 0, false, 1, 1, 2.0f, o1440, 1920, 0, true, 1440), 2.0f));
     CHECK(near_f(gpu::compute_attachment_scale(1536, 864, T2D, 0, false, 1, 1, 2.0f, o1440, 1920, 0, true, 1440), o1440));
     CHECK(near_f(gpu::compute_attachment_scale(960, 540, T2D, 0, false, 1, 1, 2.0f, o1440, 1920, 0, true, 1440), o1440));
-    CHECK(near_f(gpu::compute_attachment_scale(3840, 2160, T2D, 0, false, 1, 1, 2.0f, o1440, 1920, 0, true, 1440), 2.0f / 3.0f));
+    // the 4K set is not downscaled by a fraction while the 1080p set above it is scaled up (issue #3: the UI shrank to 2/3)
+    CHECK(near_f(gpu::compute_attachment_scale(3840, 2160, T2D, 0, false, 1, 1, 2.0f, o1440, 1920, 0, true, 1440), 1.0f));
     // 1080p Quality: scene=1.0, out=1.0, out_h=1080 -> 3840x2160 targets still downscale to 0.5x (1920x1080)
     CHECK(near_f(gpu::compute_attachment_scale(3840, 2160, T2D, 0, false, 1, 1, 1.0f, 1.0f, 1920, 0, true, 1080), 0.5f));
     CHECK(near_f(gpu::compute_attachment_scale(1280, 720, T2D, 0, false, 1, 1, 1.0f, 1.0f, 1920, 0, true, 1080), 1.0f));
@@ -1401,12 +1402,12 @@ NXTEST(scale_viewport_info_for_overlay) {
     CHECK_EQ(v4k.render_h, 2160u);
     CHECK_EQ(v4k.base_w, 3840u);
     CHECK_EQ(v4k.base_h, 2160u);
-    // 1440p Quality: 1280x720 * 4/3 = 1707x960 against 2560x1440
+    // 1440p Quality: 1280x720 * 4/3 = 1707x960; the base (4K set) stays whole
     auto v1440 = nxrt::nvn::scale_viewport_info(gvi, 4.0f / 3.0f, 4.0f / 3.0f, 1440);
     CHECK_EQ(v1440.render_w, 1707u);
     CHECK_EQ(v1440.render_h, 960u);
-    CHECK_EQ(v1440.base_w, 2560u);
-    CHECK_EQ(v1440.base_h, 1440u);
+    CHECK_EQ(v1440.base_w, 3840u);   // the 4K set stays whole at 1440p (see compute_attachment_scale)
+    CHECK_EQ(v1440.base_h, 2160u);
     // Console mode (no scaling): unchanged
     auto vcon = nxrt::nvn::scale_viewport_info(gvi, 1.0f, 1.0f, 0);
     CHECK_EQ(vcon.render_w, 1280u);
