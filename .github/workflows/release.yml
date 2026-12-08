@@ -19,7 +19,9 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build curl xz-utils git unzip
+          # nasm assembles libvpx's SSE2/AVX paths for the codec build below; without it configure
+          # reports "unable to find assembler" and the decoder is built without them.
+          sudo apt-get install -y cmake ninja-build curl xz-utils git unzip nasm
 
       - name: Install llvm-mingw (UCRT x86_64)
         run: |
@@ -256,10 +258,13 @@ jobs:
       - name: Stamp the tag version into the launcher
         run: |
           set -euo pipefail
+          # A workflow_dispatch run has ref_name = the branch, not a tag, so there is no version to stamp. Fall
+          # back to whatever tauri.conf.json already says and keep going: a manual run is for verifying the build,
+          # not for shipping, and failing here would abort before anything is compiled.
           ver="${GITHUB_REF_NAME#v}"
           if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            echo "release tag '$GITHUB_REF_NAME' is not vX.Y.Z" >&2
-            exit 1
+            ver="$(python3 -c "import json;print(json.load(open('launcher/src-tauri/tauri.conf.json'))['version'])")"
+            echo "not a release tag ($GITHUB_REF_NAME); keeping launcher version $ver"
           fi
           python3 - "$ver" <<'PYEOF'
           import json, sys
@@ -432,7 +437,11 @@ jobs:
           cat SHA256SUMS.txt
           test -s SHA256SUMS.txt || { echo "no assets to checksum" >&2; exit 1; }
 
-      - name: Create GitHub Release
+      # A workflow_dispatch run has no tag to publish under, and gh release create would either fail or
+    # create a release named after the branch. The build is still useful, so it is left as the workflow
+    # artifacts from the jobs above and publishing is skipped.
+    - name: Create GitHub Release
+      if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
