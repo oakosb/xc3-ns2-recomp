@@ -105,11 +105,61 @@ jobs:
           # find toolchain file" and the compiler/Ninja errors after it were only the cascade.
           # Same pins as build.sh: FetchContent is not allowed to reach the network, so every dependency source is
           # named explicitly from the cache this job fetches in the step above.
+          # ---- media codecs (libvpx, libogg, libvorbis), built with the same llvm-mingw as the runtime ----
+          #
+          # Without these the runtime compiles its VP9 and Vorbis paths out (NXRT_HAVE_LIBVPX=0 /
+          # NXRT_HAVE_VORBIS=0) and every cutscene draws a blank frame with no audio. media_deps.cmake wants them
+          # from vcpkg, but x64-windows-static is an MSVC triple and will not link against llvm-mingw, which is why
+          # no Windows package ever shipped a decoder. Built from source here, decode-only, with nasm.
+          CODEC_PREFIX="$REPO/build/codec"
+          CODEC_SRC="$REPO/build/codec-src"
+          mkdir -p "$CODEC_PREFIX" "$CODEC_SRC"
+
+          # libvpx. Its platform tuple is x86_64-win64-gcc, and configure writes /-rooted posix paths into its
+          # makefiles, which the native make cannot resolve - so the three that matter are rewritten below.
+          if [ ! -d "$CODEC_SRC/libvpx" ]; then
+            git clone --quiet --depth 1 --branch v1.15.0 https://chromium.googlesource.com/webm/libvpx "$CODEC_SRC/libvpx"
+          fi
+          mkdir -p "$CODEC_SRC/libvpx-build"
+          (
+            cd "$CODEC_SRC/libvpx-build"
+            export PATH="/opt/llvm-mingw/bin:$PATH" AS=nasm
+            "$CODEC_SRC/libvpx/configure" --target=x86_64-win64-gcc --as=nasm \
+              --disable-vp9-encoder --enable-vp9-decoder --disable-vp8-encoder \
+              --disable-examples --disable-tools --disable-docs --disable-unit-tests \
+              --enable-static --disable-shared --prefix="$CODEC_PREFIX" >/dev/null
+            sed -i "s|^SRC_PATH=.*|SRC_PATH=\"$CODEC_SRC/libvpx\"|; s|^SRC_PATH_BARE=.*|SRC_PATH_BARE=$CODEC_SRC/libvpx|; s|^ASM_CONVERSION=.*|ASM_CONVERSION=$CODEC_SRC/libvpx/build/make/ads2gas.pl|" libs-*.mk
+            make -j"$(nproc)" >/dev/null
+            cp libvpx.a "$CODEC_PREFIX/libvpx.a"
+          )
+
+          # libogg + libvorbis: both have CMakeLists, so none of the above applies. CMake 4 rejects their old
+          # cmake_minimum_required, hence the policy floor.
+          if [ ! -d "$CODEC_SRC/ogg" ]; then
+            git clone --quiet --depth 1 --branch v1.3.5 https://github.com/xiph/ogg.git "$CODEC_SRC/ogg"
+            git clone --quiet --depth 1 --branch v1.3.7 https://github.com/xiph/vorbis.git "$CODEC_SRC/vorbis"
+          fi
+          cmake -S "$CODEC_SRC/ogg" -B "$CODEC_SRC/ogg-build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$RUNTIME/cmake/mingw-w64-x86_64.toolchain.cmake" \
+            -DNXRT_MINGW_BIN=/opt/llvm-mingw/bin -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+            -DCMAKE_INSTALL_PREFIX="$CODEC_PREFIX" >/dev/null
+          cmake --build "$CODEC_SRC/ogg-build" --target install -j"$(nproc)" >/dev/null
+          cmake -S "$CODEC_SRC/vorbis" -B "$CODEC_SRC/vorbis-build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$RUNTIME/cmake/mingw-w64-x86_64.toolchain.cmake" \
+            -DNXRT_MINGW_BIN=/opt/llvm-mingw/bin -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+            -DOGG_INCLUDE_DIR="$CODEC_PREFIX/include" -DOGG_LIBRARY="$CODEC_PREFIX/lib/libogg.a" \
+            -DCMAKE_INSTALL_PREFIX="$CODEC_PREFIX" >/dev/null
+          cmake --build "$CODEC_SRC/vorbis-build" --target install -j"$(nproc)" >/dev/null
+
           cmake -S "$RUNTIME" -B "$RT_BUILD" -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$RUNTIME/cmake/mingw-w64-x86_64.toolchain.cmake" \
             -DNXRT_MINGW_BIN=/opt/llvm-mingw/bin \
             -DCMAKE_BUILD_TYPE=Release \
             -DNXRT_ASTC2BC7=OFF \
+            -DNXRT_LIBVPX_ROOT="$CODEC_PREFIX" \
+            -DNXRT_VORBIS_ROOT="$CODEC_PREFIX" \
             -DNXRECOMP_DIR="$REPO/third_party/nxrecomp" \
             "-DNXRT_GAMES=xc3ns2;fefw" \
             -DNXRT_TEST_GAME=fefw \

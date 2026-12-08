@@ -60,6 +60,17 @@ RUNTIME_LIBS = [
 ]
 BOOT_OBJS = ["xc3_boot.obj", "sdk_opus.obj", "sdk_audio.obj"]
 
+# The media codecs, built for Windows with llvm-mingw and shipped inside the package.
+#
+# libvpx decodes the VP9 cutscenes and libvorbis (over libogg) their audio. The runtime only compiles the codec
+# paths in when it is built with NXRT_LIBVPX_ROOT / NXRT_VORBIS_ROOT pointing at them, so the shipped libnxrt.a
+# must be built with those, and these archives then supply the symbols at link time.
+#
+# They are deliberately not taken from vcpkg: x64-windows-static is an MSVC triple and those archives do not link
+# with the llvm-mingw the runtime uses, which is why no Windows package ever had VP9. Built from source with the
+# same clang, decode-only, with nasm assembly. ~2.7 MB total.
+CODEC_LIBS = ["libvpx.a", "libvorbis.a", "libogg.a"]
+
 # The Windows import libraries.
 #
 # The runtime's `#pragma comment(lib, "uuid.lib")` / "mfuuid.lib" / "xaudio2.lib" are recorded in libnxrt.a as
@@ -593,6 +604,7 @@ def main() -> int:
         if not args.dry_run:
             boot_objs = [rt_dir / o for o in BOOT_OBJS]
             rt_libs = [rt_dir / l for l in RUNTIME_LIBS]
+            codec_libs = [rt_dir / l for l in CODEC_LIBS if (rt_dir / l).is_file()]
             link_cmd = [str(zig), "c++", *target_flags, "-static", "-o", str(exe_out)]
             link_cmd += [str(p) for p in boot_objs]
             if os.name == "nt":
@@ -608,6 +620,10 @@ def main() -> int:
             link_cmd += [str(p) for p in lifted_libs]
             link_cmd += [str(p) for p in rt_libs]
             if os.name == "nt":
+                # The media codecs travel with the package (see CODEC_LIBS): the runtime is compiled against them so
+                # libnxrt.a carries the vpx/vorbis calls, and these archives supply those symbols at link time. They
+                # are mingw-built on purpose - vcpkg's x64-windows-static archives are MSVC and will not link here.
+                link_cmd += [str(p) for p in codec_libs]
                 link_cmd += WIN_SYS_LIBS
             else:
                 link_cmd += ["-lSDL3", "-lvulkan", "-lvpx", "-lvorbis", "-logg", "-lpthread", "-ldl", "-lm"]
