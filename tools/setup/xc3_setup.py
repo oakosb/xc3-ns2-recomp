@@ -37,7 +37,8 @@ MODULES = [
     ("subsdk1", "0x7640000000", "4"),
 ]
 
-PACKAGE_STEPS = ["doctor", "ingest", "lift", "link", "shaders", "done"]
+PACKAGE_STEPS = ["doctor", "ingest", "lift", "link", "shaders", "prepare", "done"]
+
 STATE_FILE = "status.json"
 LOG_FILE = "setup.log"
 MANIFEST_FILE = "install-manifest.json"
@@ -666,7 +667,47 @@ def main() -> int:
                 raise RuntimeError(f"shader cache build failed (rc={rc}):\n" + "\n".join(tail[-10:]))
         return "shader cache ready"
 
-    # ---- 6. done ------------------------------------------------------------------------------------------------
+    # ---- 6. prepare ----------------------------------------------------------------------------------------------
+    def step_prewarm():
+        """Precompile the paired shader programs, so the first real launch does not have to.
+
+        A graphics pipeline is built the first time a draw needs its exact combination of shaders and baked state,
+        and that costs milliseconds on the render thread - the stutter in a first session. prepare_shaders() compiles
+        the parts of every paired program up front from programs.bin (the list of shader pairings the archives
+        declared), on worker threads, and writes prepare.state to record that this GPU and driver were done.
+
+        This is deliberately NOT a timed run of the game. Recording pipeline keys by playing would be a race against
+        whatever the player actually does, the key file is bound to one GPU and driver version so it is worthless
+        anywhere else, and it cannot be shipped without also shipping an artifact derived from the game. Preparing
+        from programs.bin asks nothing of the game: the pairings come from the player's own archives and the SPIR-V
+        from the shader cache this install just built.
+
+        xc3_boot only auto-prepares on a windowed launch ([nvn] auto_prepare), which would put the whole cost in the
+        player's face the first time they press Play instead of here, under a progress bar. --prepare-shaders runs
+        the same path headless and exits.
+        """
+        state = install / "shader_cache" / "prepare.state"
+        programs = install / "shader_cache" / "programs.bin"
+        boot = install / ("xc3_boot.exe" if os.name == "nt" else "xc3_boot")
+        if not boot.is_file():
+            return "skipped (no build to prepare)"
+        if not programs.is_file():
+            return "skipped (no programs.bin; the shader step makes it)"
+        if args.dry_run:
+            return "dry run"
+        r.log("  preparing paired shader programs (this is the once-per-GPU cost)...")
+        cmd = [str(boot), "--exefs", str(exefs), "--gfx", "headless", "--prepare-shaders",
+               "--programs", str(programs), "--log", str(install / "setup" / "prepare.log")]
+        proc = subprocess.run(cmd, cwd=str(install), capture_output=True, text=True)
+        # prepare.state carries the GPU and driver it was made for; a stale one is rewritten by --force-prepare, but
+        # a missing one just means the first launch prepares again. Neither is worth failing the install over.
+        if proc.returncode != 0 or not state.is_file():
+            tail = [ln for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()][-3:]
+            r.log("  shader preparation did not complete (%s)" % (tail[-1].strip() if tail else "no output"))
+            return "skipped (preparation did not complete; the first launch will do it)"
+        return "shader programs prepared"
+
+    # ---- 7. done ------------------------------------------------------------------------------------------------
     def step_done():
         ini_path = install / "nxrt.ini"
         updates = {
@@ -697,6 +738,7 @@ def main() -> int:
         "lift": step_lift,
         "link": step_link,
         "shaders": step_shaders,
+        "prepare": step_prewarm,
         "done": step_done,
     }
 

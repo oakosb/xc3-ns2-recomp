@@ -36,7 +36,7 @@ pub const STEPS: [(&str, &str); 7] = [
 
 /// The steps a release package runs: the engine has nothing to fetch and no runtime to build there, because the
 /// runtime and the compilers travel with it. Must match what xc2_setup.py reports in package mode.
-pub const PACKAGE_STEP_IDS: [&str; 6] = ["doctor", "ingest", "lift", "link", "shaders", "done"];
+pub const PACKAGE_STEP_IDS: [&str; 7] = ["doctor", "ingest", "lift", "link", "shaders", "prepare", "done"];
 
 fn step_title(id: &str) -> &'static str {
     match id {
@@ -47,6 +47,7 @@ fn step_title(id: &str) -> &'static str {
         "lift" => "Recompile the game code",
         "link" => "Link the game",
         "shaders" => "Translate the shaders",
+        "prepare" => "Prepare the pipelines",
         "done" => "Finish",
         _ => "Working",
     }
