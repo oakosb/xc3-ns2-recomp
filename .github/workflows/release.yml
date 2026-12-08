@@ -172,6 +172,10 @@ jobs:
           echo "--- codec prefix ---"
           find "$CODEC_PREFIX" -name '*.a' -o -name 'vpx_decoder.h' -o -name 'codec.h' | sort
 
+          # The toolchain sets CMAKE_FIND_ROOT_PATH_MODE_LIBRARY/INCLUDE to ONLY, which re-roots every
+          # find_path/find_library under the mingw sysroot - so media_deps.cmake said "libvpx not found" with
+          # the header and archive both sitting in $CODEC_PREFIX. BOTH also searches the host paths, which is
+          # what lets it see the codec prefix; the sysroot is still searched for the bundled SDL3.
           cmake -S "$RUNTIME" -B "$RT_BUILD" -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$RUNTIME/cmake/mingw-w64-x86_64.toolchain.cmake" \
             -DNXRT_MINGW_BIN=/opt/llvm-mingw/bin \
@@ -179,6 +183,8 @@ jobs:
             -DNXRT_ASTC2BC7=OFF \
             -DNXRT_LIBVPX_ROOT="$CODEC_PREFIX" \
             -DNXRT_VORBIS_ROOT="$CODEC_PREFIX" \
+            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
             -DNXRECOMP_DIR="$REPO/third_party/nxrecomp" \
             "-DNXRT_GAMES=xc3ns2;fefw" \
             -DNXRT_TEST_GAME=fefw \
