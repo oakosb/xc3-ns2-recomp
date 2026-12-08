@@ -329,7 +329,7 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
         let n = runner.iter().take_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.contains('/'))).count();
         let (assign, words) = runner.split_at(n);
         let _ = std::fs::create_dir_all(&dir);
-        let mut cmd = if !package {
+        let mut cmd = {
             let log = dir.join("xc3_boot.log");
             let mut c = if let Some((prog, rest)) = words.split_first() {
                 let mut r = Command::new(prog);
@@ -347,13 +347,16 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
             };
             c.arg("--exefs").arg(to_game(&exefs)).arg("--log").arg(to_game(&log));
             c.env("NXRT_LOG", to_game(&log));
+            c.env("NXRT_INI", to_game(&dir.join(crate::settings::GAME_INI)));
             c.env("NXRT_FS_ROMFS", to_game(&romfs));
+            if package {
+                c.env("NXRT_FS_SAVE_DIR", to_game(&dir.join("save")));
+                c.env("NXRT_NVN_SHADER_CACHE", to_game(&dir.join("shader_cache").join("spirv")));
+            }
             if let Some(ref d) = dlc {
                 c.env("NXRT_AOC_DIR", to_game(d));
             }
             c
-        } else {
-            package_command(&payload, &dir, &exe)
         };
         crate::setup::host_env(&mut cmd);
         if safe_mode {

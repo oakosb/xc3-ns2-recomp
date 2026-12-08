@@ -372,7 +372,7 @@ fn mcpu_for_setup() -> Option<&'static str> {
 }
 
 fn engine_script_for_repo(repo: &Path) -> PathBuf {
-    let in_repo = repo.join("engine").join("xc2_setup.py");
+    let in_repo = repo.join("engine").join("xc3_setup.py");
     if in_repo.is_file() {
         return in_repo;
     }
@@ -448,7 +448,7 @@ pub fn manifest_gate(p: &Paths) -> ManifestGate {
             ok: false,
             upgrade_needed: false,
             stale_steps: vec!["link".into()],
-            reason: "xc2_boot.exe is not built yet".into(),
+            reason: "xc3_boot is not built yet".into(),
         };
     }
     let key = manifest_cache_key(&p.repo, &p.game_dir);
@@ -1034,23 +1034,22 @@ fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, 
 /// `repo` is the payload root: <install>/app in a migrated package, the install root in one from before #92 phase 2, the
 /// checkout in a checkout. The engine is in <payload>/engine/ for a package and in tools/setup/ in a checkout.
 fn engine_script(repo: &Path) -> PathBuf {
-    let in_payload = repo.join("engine").join("xc2_setup.py");
+    let in_payload = repo.join("engine").join("xc3_setup.py");
     if in_payload.is_file() {
         return in_payload;
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            // an install that still has its payload at the root: the engine sits next to the launcher
-            let p = dir.join("engine").join("xc2_setup.py");
+            let p = dir.join("engine").join("xc3_setup.py");
             if p.is_file() {
                 return p;
             }
         }
     }
-    repo.join("tools").join("setup").join("xc2_setup.py")
+    repo.join("tools").join("setup").join("xc3_setup.py")
 }
 
-/// Runs the setup engine (engine/xc2_setup.py). The launcher is only the view: the engine writes setup/status.json and the
+/// Runs the setup engine (engine/xc3_setup.py). The launcher is only the view: the engine writes setup/status.json and the
 /// checklist above reads it back.
 fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
     let install_sh = p.repo.join("install.sh");
@@ -1076,10 +1075,13 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
     }
     let engine = engine_script(&p.repo);
     if !engine.is_file() {
-        return Err(format!("the setup engine was not found at {}", engine.display()));
+        if p.repo.join("engine").join("xc2_setup.py").is_file() {
+            return Err("Found an XC2 setup engine (xc2_setup.py) instead of XC3 (xc3_setup.py). Download the full xc3-ns2-windows-x64.zip portable package — do not place xc3-launcher inside an xc2-ns2-recomp folder.".into());
+        }
+        return Err(format!("the XC3 setup engine was not found at {}", engine.display()));
     }
     if python_path().is_none() && !p.python().is_file() {
-        return Err("Python was not found. Install Python 3.12 with zstandard, or set XC2_PYTHON to its python.exe.".into());
+        return Err("Python was not found. Use the full xc3-ns2-windows-x64.zip portable package, or install Python 3.12 with capstone, lz4, and zstandard.".into());
     }
     let mut c = Command::new(p.python());
     c.arg("-u")
@@ -1092,14 +1094,15 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
         .arg(&p.exefs)
         .arg("--romfs")
         .arg(&p.romfs)
-        // the page's own tool card is this check; doctor.ps1 does not consult XC2_ENV yet, so on a machine that builds
-        // it still reports cmake/ninja missing (measured 2026-11-17: exit 1 with the toolchain active)
-        // A package's doctor step only says "the package carries everything" (0.4 s), and skipping it left the page's
-        // first circle unticked for the whole run. A checkout still skips it: doctor.ps1 does not consult XC2_ENV yet
-        // and reports the toolchain missing on a machine that builds.
+        .arg("--jobs")
+        .arg(jobs.max(1).to_string())
         .arg("--skip")
         .arg(if p.package.is_some() { "" } else { "doctor" });
+    if let Some(mcpu) = mcpu_for_setup() {
+        c.arg("--cpu").arg(mcpu);
+    }
     if let Some(dlc) = &p.dlc {
+        c.env("XC3_AOC_DIR", dlc);
         c.env("XC2_AOC_DIR", dlc);
     }
     if !r.run("setup", "Setting up...", c, &p.repo)? {

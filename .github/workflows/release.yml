@@ -1,4 +1,4 @@
-name: Release Launcher (Linux AppImage + Windows EXE)
+name: Release (Windows Portable Package + Linux AppImage)
 
 on:
   push:
@@ -10,6 +10,102 @@ permissions:
   contents: write
 
 jobs:
+  build-win-runtime:
+    name: Windows Runtime Libs (llvm-mingw)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build curl xz-utils git
+
+      - name: Install llvm-mingw (UCRT x86_64)
+        run: |
+          curl -sSL --fail --retry 3 \
+            https://github.com/mstorsjo/llvm-mingw/releases/download/20241217/llvm-mingw-20241217-ucrt-ubuntu-20.04-x86_64.tar.xz \
+            -o /tmp/llvm-mingw.tar.xz
+          sudo mkdir -p /opt/llvm-mingw
+          sudo tar -xJf /tmp/llvm-mingw.tar.xz --strip-components=1 -C /opt/llvm-mingw
+          rm -f /tmp/llvm-mingw.tar.xz
+          /opt/llvm-mingw/bin/x86_64-w64-mingw32-clang++ --version
+
+      - name: Bootstrap & patch nxrecomp
+        run: |
+          git clone --depth 1 https://github.com/niclasl/nxrecomp.git third_party/nxrecomp
+          for p in tools/lifter/*.patch; do
+            git -C third_party/nxrecomp apply "$(realpath "$p")"
+          done
+          mkdir -p third_party/nxrecomp/games/xc3ns2
+          cp -f xc3/recomp/xc3ns2/config.py third_party/nxrecomp/games/xc3ns2/config.py
+
+      - name: Build Windows runtime libraries & XC3 entry objects
+        run: |
+          set -euo pipefail
+          REPO="$PWD"
+          RUNTIME="$REPO/third_party/fefw-recomp/runtime"
+          RT_BUILD="$REPO/build/mingw"
+          DEPS_CACHE="$REPO/build/deps-src"
+          CXX="/opt/llvm-mingw/bin/x86_64-w64-mingw32-clang++"
+
+          cmake -S "$RUNTIME" -B "$RT_BUILD" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$RUNTIME/cmake/mingw-toolchain.cmake" \
+            -DLLVM_MINGW=/opt/llvm-mingw \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNXRT_ASTC2BC7=OFF \
+            -DNXRECOMP_DIR="$REPO/third_party/nxrecomp" \
+            -DFETCHCONTENT_BASE_DIR="$DEPS_CACHE"
+
+          for tgt in nxrt_os nxrt nxrt_gfx nxrt_game_xc3ns2_data nxrt_game_xc3ns2_core nxrt_game_xc3ns2; do
+            cmake --build "$RT_BUILD" --target "$tgt" -j"$(nproc)"
+          done
+
+          INCS=(
+            -I"$REPO/third_party/nxrecomp/recomp/include"
+            -I"$RUNTIME/include"
+            -I"$RUNTIME/games"
+            -I"$REPO/xc3/src"
+            -I"$DEPS_CACHE/volk-src"
+            -I"$DEPS_CACHE/vulkan_headers-src/include"
+            -I"$DEPS_CACHE/vma-src/include"
+            -I"$DEPS_CACHE/imgui-src"
+            -I"$DEPS_CACHE/sdl3-src/include"
+          )
+          for src in "$REPO/xc3/src/xc3_boot.cpp" "$REPO/xc3/src/sdk_opus.cpp" "$REPO/xc3/src/sdk_audio.cpp"; do
+            o="$RT_BUILD/$(basename "${src%.cpp}").obj"
+            "$CXX" -std=c++20 -O2 -w -fno-strict-aliasing \
+              -DVMA_STATIC_VULKAN_FUNCTIONS=0 -DVMA_DYNAMIC_VULKAN_FUNCTIONS=1 \
+              "${INCS[@]}" -c "$src" -o "$o"
+          done
+
+          STAGE="$REPO/win-runtime-stage"
+          mkdir -p "$STAGE/runtime/include/nxrecomp" "$STAGE/nxrecomp"
+          cp "$RT_BUILD/xc3_boot.obj" "$RT_BUILD/sdk_opus.obj" "$RT_BUILD/sdk_audio.obj" "$STAGE/runtime/"
+          cp "$RT_BUILD/games/xc3ns2/libnxrt_game_xc3ns2.a" \
+             "$RT_BUILD/games/xc3ns2/libnxrt_game_xc3ns2_core.a" \
+             "$RT_BUILD/games/xc3ns2/libnxrt_game_xc3ns2_data.a" \
+             "$RT_BUILD/libnxrt_gfx.a" \
+             "$RT_BUILD/libnxrt_imgui.a" \
+             "$RT_BUILD/libnxrt_volk.a" \
+             "$RT_BUILD/libnxrt_tiling.a" \
+             "$RT_BUILD/libnxrt_astc2bc7.a" \
+             "$RT_BUILD/libnxrt_zstd.a" \
+             "$RT_BUILD/third_party/dav1d/libnxrt_dav1d.a" \
+             "$RT_BUILD/_deps/sdl3-build/libSDL3.a" \
+             "$RT_BUILD/libnxrt.a" \
+             "$RT_BUILD/libnxrt_os.a" \
+             "$STAGE/runtime/"
+          cp -r "$REPO/third_party/nxrecomp/recomp/include/nxrecomp/"* "$STAGE/runtime/include/nxrecomp/"
+          cp -r "$REPO/third_party/nxrecomp/nxrecomp" "$STAGE/nxrecomp/"
+          cp -r "$REPO/third_party/nxrecomp/games" "$STAGE/nxrecomp/"
+          printf '{"commit":"%s","built_at":"%s"}\n' "${GITHUB_SHA}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STAGE/runtime/manifest.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-runtime
+          path: win-runtime-stage
+
   build-linux:
     name: Linux AppImage (x86_64)
     runs-on: ubuntu-22.04
@@ -59,7 +155,8 @@ jobs:
           path: release-assets/*
 
   build-windows:
-    name: Windows EXE & NSIS Installer (x64)
+    name: Windows Portable Package & Installer (x64)
+    needs: [build-win-runtime]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -70,20 +167,85 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: launcher/src-tauri -> target
 
-      - name: Build Tauri Windows NSIS + Portable EXE
+      - name: Build Tauri Windows Launcher & NSIS Installer
         working-directory: launcher
         run: |
           npm ci
           npm run tauri build -- --bundles nsis
 
-      - name: Collect Windows artifacts
+      - name: Build self-contained spirv_harness.exe
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          pwsh -File third_party\fefw-recomp\tools\shaders\scripts\setup_ryujinx.ps1
+          dotnet publish third_party\fefw-recomp\tools\shaders\harness\SpirvHarness.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o spirv-harness-out
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-runtime
+          path: win-runtime-stage
+
+      - name: Assemble self-contained Windows portable package (xc3-ns2-windows-x64.zip)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = "$PWD\xc3-ns2-windows-x64"
+          $app = "$pkg\app"
+          New-Item -ItemType Directory -Force -Path `
+            "$app\engine", "$app\runtime", "$app\xc3\recomp\xc3ns2", "$app\xc3\sites", `
+            "$app\tools\python", "$app\tools\zig", "$app\tools\spirv_harness", "$app\tools\shader-cache" | Out-Null
+
+          # 1. Launcher executable & version marker
+          Copy-Item launcher\src-tauri\target\release\xc3-launcher.exe "$pkg\xc3-launcher.exe"
+          $ver = (Get-Content launcher\src-tauri\tauri.conf.json | ConvertFrom-Json).version
+          Set-Content -Path "$pkg\.package-version" -Value $ver -NoNewline
+
+          # 2. Setup engine, XC3 config & hook sites, shader cache tools
+          Copy-Item tools\setup\xc3_setup.py "$app\engine\xc3_setup.py"
+          Copy-Item xc3\recomp\xc3ns2\config.py "$app\xc3\recomp\xc3ns2\config.py"
+          Copy-Item xc3\sites\sites-*.txt "$app\xc3\sites\"
+          Copy-Item tools\shader\cache\*.py "$app\tools\shader-cache\"
+
+          # 3. Prebuilt Windows runtime libs + XC3 entry objs + headers
+          Copy-Item -Recurse win-runtime-stage\runtime\* "$app\runtime\"
+
+          # 4. Self-contained spirv_harness.exe
+          Copy-Item spirv-harness-out\spirv_harness.exe "$app\tools\spirv_harness\spirv_harness.exe"
+
+          # 5. Embedded Python 3.12 + capstone, lz4, zstandard + patched nxrecomp
+          $pyZip = "$env:TEMP\python-embed.zip"
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip" -OutFile $pyZip
+          Expand-Archive -Path $pyZip -DestinationPath "$app\tools\python" -Force
+          $pth = Get-ChildItem "$app\tools\python\python*._pth" | Select-Object -First 1
+          Add-Content -Path $pth.FullName -Value "Lib/site-packages"
+          Add-Content -Path $pth.FullName -Value "import site"
+          New-Item -ItemType Directory -Force "$app\tools\python\Lib\site-packages" | Out-Null
+          python -m pip install --target "$app\tools\python\Lib\site-packages" --only-binary=:all: `
+            --platform win_amd64 --python-version 3.12 capstone lz4 zstandard
+          Copy-Item -Recurse win-runtime-stage\nxrecomp\nxrecomp "$app\tools\python\Lib\site-packages\nxrecomp"
+          Copy-Item -Recurse win-runtime-stage\nxrecomp\games "$app\tools\python\Lib\site-packages\games"
+
+          # 6. Bundled Zig 0.14.0 (C++ compiler & linker for lifted code)
+          $zigZip = "$env:TEMP\zig-win.zip"
+          Invoke-WebRequest -Uri "https://ziglang.org/download/0.14.0/zig-windows-x86_64-0.14.0.zip" -OutFile $zigZip
+          $zigTmp = "$env:TEMP\zig-extract"
+          Expand-Archive -Path $zigZip -DestinationPath $zigTmp -Force
+          $zigInner = Get-ChildItem $zigTmp -Directory | Select-Object -First 1
+          Move-Item "$($zigInner.FullName)\*" "$app\tools\zig\"
+
+          # 7. Package into zip + collect release assets
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          Compress-Archive -Path "$pkg\*" -DestinationPath "release-assets\xc3-ns2-windows-x64.zip" -CompressionLevel Optimal
           Copy-Item launcher\src-tauri\target\release\bundle\nsis\*.exe release-assets\
           Copy-Item launcher\src-tauri\target\release\xc3-launcher.exe release-assets\xc3-launcher-windows-x64.exe
 
@@ -121,11 +283,15 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
           cat > release-notes.md <<'EOF'
-          ## Xenoblade Chronicles 3 NS2 — Launcher
+          ## Xenoblade Chronicles 3 NS2 — Portable Release
 
-          Prebuilt **Tauri 2 GUI launcher** for Linux (`.AppImage` + standalone binary) and Windows (`.exe` portable + NSIS installer).
+          ### Windows (recommended)
+          Download **`xc3-ns2-windows-x64.zip`**, unzip anywhere, run **`xc3-launcher.exe`**, select your legal Nintendo Switch 2 Edition dump (or `.nup`), and click **Set up**. Everything needed to lift, compile, link `xc3_boot.exe`, and translate shaders is bundled inside `app/` — no Visual Studio, Python, Zig, or .NET installation required.
 
-          > **Note:** Per GPL-3.0 and project invariants, releases ship **only** the launcher — no game files, NSOs, RomFS, lifted C++, shader caches, or `xc3_boot` binaries are included. Point the launcher (or `./install.sh`) at your own legal Nintendo Switch 2 Edition dump to build `xc3_boot` locally.
+          ### Linux
+          Download **`xc3-launcher_*_amd64.AppImage`** (or clone and run `./install.sh --launcher`).
+
+          > **Note:** Per GPL-3.0 and project invariants, releases ship **only** the launcher, generic runtime libraries, and build tools — no game files, NSOs, RomFS, lifted C++, shader caches, or `xc3_boot` binaries are included.
 
           ### Checksums (`SHA256SUMS.txt`)
           ```
@@ -134,6 +300,6 @@ jobs:
           echo '```' >> release-notes.md
 
           gh release create "$TAG" dist/* \
-            --title "XC3 NS2 Launcher $TAG" \
+            --title "XC3 NS2 $TAG" \
             --notes-file release-notes.md \
             $PRERELEASE_FLAG
