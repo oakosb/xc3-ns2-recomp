@@ -328,7 +328,22 @@ class Runner:
         if not self.dry:
             tmp = self.status_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.status, indent=1), encoding="utf-8")
-            os.replace(tmp, self.status_path)
+            # The launcher reads status.json to draw the progress list, and it reads it while a step is running.
+            # On Windows a reader holds the file open against deletion, so os.replace fails with WinError 5
+            # ("access is denied") if the read lands between our write and the swap. It is a pure timing race, and
+            # it once failed the whole run at "ready to play" after every step had already succeeded. Retry briefly
+            # instead of dying: the status file is cosmetic, and losing the run over it is not worth it.
+            for attempt in range(40):
+                try:
+                    os.replace(tmp, self.status_path)
+                    return
+                except PermissionError:
+                    time.sleep(0.05)
+            # Still locked after ~2 s: leave the file alone rather than fail the run.
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
     def announce(self) -> None:
         print(f"@progress setup {self.done_steps} {self.total_steps}", flush=True)
