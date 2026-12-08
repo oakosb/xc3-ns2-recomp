@@ -20,11 +20,12 @@ body:
     id: os
     attributes:
       label: Operating System
-      description: Native Windows 11 x64 is the primary target covered by release testing. Windows 10 x64 and Linux / SteamOS (Proton / Wine) receive best-effort compatibility without guaranteed full regression support — community PRs and forks are welcome.
+      description: Linux native is the primary target — it is where the game is developed and measured. The Windows build is cross-compiled with llvm-mingw and verified to compile, link and boot under Wine; native Windows is not regression-tested here, so reports from it are especially useful.
       options:
-        - "Windows 11 x64 (primary target)"
-        - "Windows 10 x64 (best-effort compatibility)"
-        - "Linux / SteamOS / Proton / Wine (best-effort compatibility)"
+        - "Linux native (primary target)"
+        - "Windows 11 x64 (cross-built; not regression-tested here)"
+        - "Windows 10 x64 (cross-built; not regression-tested here)"
+        - "Windows build under Wine / Proton / SteamOS"
         - "Other (community / fork)"
     validations:
       required: true
