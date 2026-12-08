@@ -23,11 +23,14 @@ jobs:
 
       - name: Install llvm-mingw (UCRT x86_64)
         run: |
-          # 20241217's libc++ is built with no thread API (_LIBCPP_HAS_NO_THREADS in __config_site), so <stop_token>
-          # compiles to an empty namespace and amiibo.h fails with "no type named 'stop_token' in namespace 'std'".
-          # 20261202 configures pthread threads and provides it.
+          # This must stay on the libc++ generation that the bundled zig can link against. The package links the
+          # lifted game with zig 0.14.0 (tools/zig), whose libc++ is clang 19, so a runtime built with a newer
+          # llvm-mingw pulls in symbols clang 19 does not have and the link dies on a user's machine with
+          # "undefined symbol: std::__1::__hash_memory". 20261202 did exactly that (clang 23): it was chosen for
+          # <stop_token>, which amiibo no longer needs - nxrt/cancel.h replaced it with <atomic> - so the newer
+          # toolchain buys nothing and costs ABI compatibility.
           curl -sSL --fail --retry 3 \
-            https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64.tar.xz \
+            https://github.com/mstorsjo/llvm-mingw/releases/download/20241217/llvm-mingw-20241217-ucrt-ubuntu-20.04-x86_64.tar.xz \
             -o /tmp/llvm-mingw.tar.xz
           sudo mkdir -p /opt/llvm-mingw
           sudo tar -xJf /tmp/llvm-mingw.tar.xz --strip-components=1 -C /opt/llvm-mingw

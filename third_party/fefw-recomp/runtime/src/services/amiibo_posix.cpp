@@ -117,7 +117,7 @@ public:
 
     bool ready() const { return fd_ >= 0 && input_size_ >= 362 && input_size_ <= Report{}.size(); }
 
-    bool enable(std::stop_token stop) {
+    bool enable(nxrt::CancelToken stop) {
         changed_mode_ = true;
         if (!subcommand(3, 0x31, stop) || !subcommand(0x22, 0, stop)) return false;
         // The Pro Controller can retain its previous NFC session across scans.
@@ -131,7 +131,7 @@ public:
         return nfc(1, polling);
     }
 
-    std::optional<Tag> read_tag(std::stop_token stop) {
+    std::optional<Tag> read_tag(nxrt::CancelToken stop) {
         const auto deadline = Clock::now() + 45s;
         while (!stop.stop_requested() && Clock::now() < deadline) {
             if (!nfc(4)) break;
@@ -190,7 +190,7 @@ private:
     }
 
     template <typename Predicate>
-    std::optional<Report> wait_report(uint8_t kind, std::stop_token stop, std::chrono::milliseconds timeout, Predicate accepts) {
+    std::optional<Report> wait_report(uint8_t kind, nxrt::CancelToken stop, std::chrono::milliseconds timeout, Predicate accepts) {
         const auto deadline = Clock::now() + timeout;
         while (!stop.stop_requested() && !io_failed_ && Clock::now() < deadline) {
             Report report{};
@@ -199,12 +199,12 @@ private:
         return {};
     }
 
-    bool subcommand(uint8_t command, std::span<const uint8_t> data, std::stop_token stop, std::chrono::milliseconds timeout = 1s) {
+    bool subcommand(uint8_t command, std::span<const uint8_t> data, nxrt::CancelToken stop, std::chrono::milliseconds timeout = 1s) {
         if (stop.stop_requested() || !send(1, command, data)) return false;
         auto reply = wait_report(0x21, stop, timeout, [command](const Report& report) { return report[14] == command; });
         return reply && ((*reply)[13] & 0x80);
     }
-    bool subcommand(uint8_t command, uint8_t value, std::stop_token stop, std::chrono::milliseconds timeout = 1s) {
+    bool subcommand(uint8_t command, uint8_t value, nxrt::CancelToken stop, std::chrono::milliseconds timeout = 1s) {
         return subcommand(command, std::span(&value, 1), stop, timeout);
     }
 
@@ -216,7 +216,7 @@ private:
     }
 
     template <typename Send, typename Predicate>
-    std::optional<Report> query(Send send_query, Predicate accepts, std::stop_token stop, std::chrono::milliseconds timeout) {
+    std::optional<Report> query(Send send_query, Predicate accepts, nxrt::CancelToken stop, std::chrono::milliseconds timeout) {
         const auto deadline = Clock::now() + timeout;
         while (!stop.stop_requested() && Clock::now() < deadline && send_query()) {
             if (auto reply = wait_report(0x31, stop, 100ms, accepts)) return reply;
@@ -225,18 +225,18 @@ private:
         return {};
     }
 
-    bool wait_mode(uint8_t mode, std::stop_token stop) {
+    bool wait_mode(uint8_t mode, nxrt::CancelToken stop) {
         return query([this] { return send(0x11, 1); }, [mode](const Report& report) { return report[49] == 1 && report[56] == mode; },
                      stop, 3s).has_value();
     }
-    bool wait_nfc(uint8_t status, std::stop_token stop, std::chrono::milliseconds timeout) {
+    bool wait_nfc(uint8_t status, nxrt::CancelToken stop, std::chrono::milliseconds timeout) {
         return query([this] { return nfc(4); },
                      [status](const Report& report) {
                          return report[49] == 0x2a && report[50] == 0 && report[51] == 5 && report[55] == 0x31 && report[56] == status;
                      }, stop, timeout).has_value();
     }
 
-    std::optional<Tag> read_pages(std::stop_token stop) {
+    std::optional<Tag> read_pages(nxrt::CancelToken stop) {
         // Read the 135 four-byte pages in three ranges (00-3b, 3c-77, 78-86).
         constexpr std::array<uint8_t, 19> read{0xd0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 3, 0, 0x3b, 0x3c, 0x77, 0x78, 0x86, 0, 0};
         if (!nfc(6, read)) return {};
@@ -309,7 +309,7 @@ std::wstring find_controller() {
     return match;
 }
 
-std::optional<Tag> scan(const std::wstring& path, std::stop_token stop) {
+std::optional<Tag> scan(const std::wstring& path, nxrt::CancelToken stop) {
     static std::mutex scan_mutex;
     std::unique_lock lock(scan_mutex, std::try_to_lock);
     if (!lock || stop.stop_requested()) return {};

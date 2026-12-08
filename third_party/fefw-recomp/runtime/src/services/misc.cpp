@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "nxrt/cancel.h"
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 #include "nxrt/os.h"
@@ -801,6 +802,17 @@ struct NfpSession {
     NfpSession(amiibo::FindController find, amiibo::ScanTag scan)
         : find(std::move(find)), scan(std::move(scan)) {}
 
+    // std::jthread joined and cancelled itself; this libc++ has no <stop_token> (see nxrt/cancel.h), so the
+    // worker and its cancel source are plain members and the join has to happen here. It must: the thread
+    // publishes `tag` and signals `activate`/`deactivate` under `mutex`, so it may not outlive them.
+    ~NfpSession() {
+        cancel.request_stop();
+        if (worker.joinable()) worker.join();
+    }
+
+    NfpSession(const NfpSession&) = delete;
+    NfpSession& operator=(const NfpSession&) = delete;
+
     const amiibo::FindController find;
     const amiibo::ScanTag scan;
     std::mutex probe_mutex;
@@ -813,7 +825,8 @@ struct NfpSession {
     NfpDeviceState device = NfpDeviceState::Initialized;
     std::optional<amiibo::Tag> tag;
     ServiceEvent activate, deactivate, available;
-    std::jthread worker; // Joins before the state and events are destroyed.
+    nxrt::CancelSource cancel;
+    std::thread worker; // Joined in ~NfpSession, before the state and events are destroyed.
 
     std::wstring controller_path() {
         using Clock = std::chrono::steady_clock;
@@ -828,7 +841,7 @@ struct NfpSession {
     }
 
     void stop(bool finalize = false) {
-        worker.request_stop();
+        cancel.request_stop();
         if (worker.joinable()) worker.join();
         std::lock_guard lock(mutex);
         if (tag && !finalize) deactivate.signal();
@@ -857,10 +870,11 @@ struct NfpSession {
         std::lock_guard lock(mutex);
         deactivate.clear();
         device = NfpDeviceState::Searching;
-        worker = std::jthread([this, path](std::stop_token stop) {
-            auto scanned = scan(path, stop);
+        cancel = nxrt::CancelSource{};
+        worker = std::thread([this, path, token = cancel.token()] {
+            auto scanned = scan(path, token);
             std::lock_guard lock(mutex);
-            if (stop.stop_requested()) return;
+            if (token.stop_requested()) return;
             if (!scanned) {
                 device = NfpDeviceState::Removed;
                 deactivate.signal();

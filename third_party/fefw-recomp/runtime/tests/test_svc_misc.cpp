@@ -351,7 +351,7 @@ NXTEST(misc_nfp_cached_no_controller) {
     NfpClient nfp{amiibo::make_nfp_user([&] {
         ++probes;
         return std::wstring{};
-    }, [](const std::wstring&, std::stop_token) -> std::optional<amiibo::Tag> { return {}; })};
+    }, [](const std::wstring&, nxrt::CancelToken) -> std::optional<amiibo::Tag> { return {}; })};
 
     CHECK_EQ(nfp.list(), 0u);
     CHECK_EQ(probes, 0);
@@ -378,9 +378,16 @@ NXTEST(misc_nfp_scan_mount_unmount) {
     NfpClient nfp{amiibo::make_nfp_user([&] {
         ++probes;
         return std::wstring(L"test controller");
-    }, [&](const std::wstring& path, std::stop_token stop) -> std::optional<amiibo::Tag> {
+    }, [&](const std::wstring& path, nxrt::CancelToken stop) -> std::optional<amiibo::Tag> {
         std::unique_lock lock(mutex);
-        if (path != L"test controller" || !gate.wait(lock, stop, [&] { return read_ready; })) return {};
+        if (path != L"test controller") return {};
+        // condition_variable_any::wait(lock, stop_token, pred) is unavailable with this libc++ (see
+        // nxrt/cancel.h), so the wait polls the cancel flag instead. Same behaviour: return early when the
+        // service is stopped, otherwise once the main thread has published the tag.
+        while (!read_ready) {
+            if (stop.stop_requested()) return {};
+            gate.wait_for(lock, std::chrono::milliseconds(5));
+        }
         return tag;
     })};
 

@@ -59,12 +59,30 @@ RUNTIME_LIBS = [
 ]
 BOOT_OBJS = ["xc3_boot.obj", "sdk_opus.obj", "sdk_audio.obj"]
 
+# The Windows import libraries.
+#
+# The runtime's `#pragma comment(lib, "uuid.lib")` / "mfuuid.lib" / "xaudio2.lib" are recorded in libnxrt.a as
+# .drectve records, so lld-link opens libuuid.a / libmfuuid.a / libxaudio2.a by name no matter what this command
+# line says. The zig that this package bundles (0.14.0) ships NONE of those three - it has xaudio2_9 but no
+# xaudio2, and no uuid or mfuuid at all - which made the link die on a real Windows machine with
+# "lld-link: error: could not open 'libmfuuid.a'". The three names are supplied by SHIM_LIBS below.
 WIN_SYS_LIBS = [
     "-lkernel32", "-luser32", "-lgdi32", "-lwinmm", "-limm32", "-lole32", "-loleaut32",
-    "-lversion", "-luuid", "-ladvapi32", "-lsetupapi", "-lshell32", "-ldinput8",
+    "-lversion", "-ladvapi32", "-lsetupapi", "-lshell32", "-ldinput8",
     "-lpsapi", "-ldbghelp", "-lbcrypt", "-lshlwapi", "-lxaudio2_9", "-lavrt",
-    "-lwindowscodecs", "-lhid", "-ldxgi", "-lmfplat", "-lmfreadwrite", "-lmfuuid",
+    "-lwindowscodecs", "-lhid", "-ldxgi", "-lmfplat", "-lmfreadwrite",
     "-lcrypt32", "-lwintrust", "-lws2_32",
+]
+
+# Import libraries that the runtime's #pragma comments require but zig does not ship, built once per install into
+# <install>/work/mingw-lib and put on the link line with -L. Each entry is (archive name, how to make it):
+#   ("gcd", source) - compile that mingw libsrc .c and archive the object; it holds the GUID definitions.
+#   ("def", .def)   - turn a mingw .def into an import library with zig dlltool; it satisfies an alias.
+# xaudio2 only needs aliasing: the runtime uses the XAudio2 2.9 entry points and zig ships xaudio2_9.
+SHIM_LIBS = [
+    ("libuuid.a", "gcd", "uuid.c"),
+    ("libmfuuid.a", "gcd", "mfuuid.c"),
+    ("libxaudio2.a", "def", "xaudio2_9.def"),
 ]
 
 
@@ -96,6 +114,43 @@ def find_zig(repo: Path) -> Path | None:
             return cand
     found = shutil.which(exe)
     return Path(found) if found else None
+
+
+def build_shim_libs(zig: Path, dest: Path) -> list[Path]:
+    """Make the import libraries libnxrt.a's #pragma comments name but zig does not ship.
+
+    Returns the directories to hand the linker as -L, so that `libuuid.a` and friends resolve. Failures are not
+    fatal here: the link that follows names the missing library, which is the more useful message than anything
+    this could say about a missing .c file in a zig layout it did not expect.
+    """
+    mingw = zig.parent / "lib" / "libc" / "mingw"
+    libsrc = mingw / "libsrc"
+    made: list[Path] = []
+    dest.mkdir(parents=True, exist_ok=True)
+    for archive, how, source in SHIM_LIBS:
+        target = dest / archive
+        if target.is_file():
+            made.append(target)
+            continue
+        if how == "gcd":
+            src = libsrc / source
+            if not src.is_file():
+                continue
+            obj = dest / (src.stem + ".obj")
+            if subprocess.run([str(zig), "c++", "-c", "-o", str(obj), str(src)],
+                              capture_output=True, text=True).returncode != 0:
+                continue
+            if subprocess.run([str(zig), "ar", "rcs", str(target), str(obj)],
+                              capture_output=True, text=True).returncode == 0:
+                made.append(target)
+        else:
+            src = mingw / "lib-common" / source
+            if not src.is_file():
+                continue
+            if subprocess.run([str(zig), "dlltool", "-d", str(src), "-l", str(target), "-k"],
+                              capture_output=True, text=True).returncode == 0:
+                made.append(target)
+    return [dest] if made else []
 
 
 def find_harness(repo: Path) -> Path | None:
@@ -526,7 +581,11 @@ def main() -> int:
             if os.name == "nt":
                 # zig's linker rejects -Wl,--disable-high-entropy-va; the bit is cleared in the header after the
                 # link instead (clear_high_entropy_va), which is all that flag did.
+                # libnxrt.a records #pragma comment(lib, ...) for uuid/mfuuid/xaudio2 as .drectve records, so the
+                # linker opens those archives by name. Build them and put them first on the -L path.
                 link_cmd += ["-Wl,--stack,67108864"]
+                for d in build_shim_libs(zig, install / "work" / "mingw-lib"):
+                    link_cmd += ["-L", str(d)]
             else:
                 link_cmd += ["-Wl,-z,stack-size=67108864", "-Wl,--export-dynamic"]
             link_cmd += [str(p) for p in lifted_libs]
