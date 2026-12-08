@@ -346,8 +346,9 @@ jobs:
       - name: Collect Linux artifacts
         run: |
           mkdir -p release-assets
+          # Only the AppImage: the bare binary beside it was the same executable Tauri had just packed, so
+          # publishing both gave every Linux user two assets for one job.
           cp launcher/src-tauri/target/release/bundle/appimage/*.AppImage release-assets/
-          cp launcher/src-tauri/target/release/xc3-launcher release-assets/xc3-launcher-linux-x86_64
           chmod +x release-assets/*
 
       - uses: actions/upload-artifact@v4
@@ -397,11 +398,13 @@ jobs:
           $j | ConvertTo-Json -Depth 32 | Set-Content $conf -Encoding UTF8
           Write-Host "launcher version stamped: $ver"
 
-      - name: Build Tauri Windows Launcher & NSIS Installer
+      - name: Build the Windows launcher
         working-directory: launcher
         run: |
           npm ci
-          npm run tauri build -- --bundles nsis
+          # Launcher binary only, no NSIS installer: it would bundle no app/ and could not set the game up.
+          # The portable zip below is the Windows release.
+          npm run tauri build -- --no-bundle
 
       - name: Build self-contained spirv_harness.exe
         shell: pwsh
@@ -468,8 +471,6 @@ jobs:
           # 7. Package into zip + collect release assets
           New-Item -ItemType Directory -Force release-assets | Out-Null
           Compress-Archive -Path "$pkg\*" -DestinationPath "release-assets\xc3-ns2-windows-x64.zip" -CompressionLevel Optimal
-          Copy-Item launcher\src-tauri\target\release\bundle\nsis\*.exe release-assets\
-          Copy-Item launcher\src-tauri\target\release\xc3-launcher.exe release-assets\xc3-launcher-windows-x64.exe
 
       - uses: actions/upload-artifact@v4
         with:
