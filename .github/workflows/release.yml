@@ -129,12 +129,29 @@ jobs:
           (
             cd "$CODEC_SRC/libvpx-build"
             export PATH="/opt/llvm-mingw/bin:$PATH" AS=nasm
+            # configure defaults CC to "${CROSS}gcc", and with CROSS empty that is the host gcc - so this
+            # produced an archive of Linux ELF objects and the player's link died with
+            # "lld-link: error: unknown file type: vpx_codec.c.o". Name the cross compilers explicitly.
+            export CC=x86_64-w64-mingw32-clang CXX=x86_64-w64-mingw32-clang++ \
+                   AR=x86_64-w64-mingw32-llvm-ar NM=x86_64-w64-mingw32-llvm-nm \
+                   RANLIB=x86_64-w64-mingw32-llvm-ranlib LD=x86_64-w64-mingw32-ld
             "$CODEC_SRC/libvpx/configure" --target=x86_64-win64-gcc --as=nasm \
               --disable-vp9-encoder --enable-vp9-decoder --disable-vp8-encoder \
               --disable-examples --disable-tools --disable-docs --disable-unit-tests \
               --enable-static --disable-shared --prefix="$CODEC_PREFIX" >/dev/null
             sed -i "s|^SRC_PATH=.*|SRC_PATH=\"$CODEC_SRC/libvpx\"|; s|^SRC_PATH_BARE=.*|SRC_PATH_BARE=$CODEC_SRC/libvpx|; s|^ASM_CONVERSION=.*|ASM_CONVERSION=$CODEC_SRC/libvpx/build/make/ads2gas.pl|" libs-*.mk
             make -j"$(nproc)" >/dev/null
+            # The archive must hold COFF objects; ELF means the host gcc got used and the package would fail to
+            # link on a player's machine. Check one member's magic rather than trusting configure.
+            _o=$(mktemp -d)
+            ( cd "$_o" && ar x "$CODEC_SRC/libvpx-build/libvpx.a" vpx_codec.c.o 2>/dev/null )
+            _magic=$(od -An -tx1 -N2 "$_o/vpx_codec.c.o" 2>/dev/null | tr -d ' \n')
+            rm -rf "$_o"
+            if [ "$_magic" != "6486" ]; then
+              echo "libvpx.a holds non-COFF objects (magic '$_magic', expected 6486): the build used a host compiler" >&2
+              exit 1
+            fi
+            echo "libvpx.a objects are COFF x86-64 ($_magic)"
             mkdir -p "$CODEC_PREFIX/lib" "$CODEC_PREFIX/include"
             cp libvpx.a "$CODEC_PREFIX/lib/libvpx.a"
             # media_deps.cmake looks for include/vpx/vpx_decoder.h, so the headers have to travel with the archive.
