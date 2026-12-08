@@ -33,12 +33,23 @@ jobs:
 
       - name: Bootstrap & patch nxrecomp
         run: |
-          git clone --depth 1 https://github.com/niclasl/nxrecomp.git third_party/nxrecomp
-          for p in tools/lifter/*.patch; do
-            git -C third_party/nxrecomp apply "$(realpath "$p")"
+          set -euo pipefail
+          mkdir -p third_party/nxrecomp
+          curl -sSL --fail --retry 3 \
+            https://github.com/weile10000/xc2-ns2-recomp/releases/download/v0.1.0/nxrecomp-e7a5a54-xc2.tar.gz \
+            -o /tmp/nxrecomp.tar.gz
+          tar -xzf /tmp/nxrecomp.tar.gz -C third_party/nxrecomp --strip-components=1
+          rm -f /tmp/nxrecomp.tar.gz
+          for p in tools/lifter/patches/*.patch; do
+            if patch -d third_party/nxrecomp -p1 --forward --dry-run < "$p" >/dev/null 2>&1; then
+              echo "Applying $p"
+              patch -d third_party/nxrecomp -p1 --forward < "$p"
+            else
+              echo "Already applied (skipping): $p"
+            fi
           done
-          mkdir -p third_party/nxrecomp/games/xc3ns2
-          cp -f xc3/recomp/xc3ns2/config.py third_party/nxrecomp/games/xc3ns2/config.py
+          mkdir -p third_party/nxrecomp/recomp/games/xc3ns2
+          cp -f xc3/recomp/xc3ns2/config.py third_party/nxrecomp/recomp/games/xc3ns2/config.py
 
       - name: Build Windows runtime libraries & XC3 entry objects
         run: |
@@ -97,8 +108,8 @@ jobs:
              "$RT_BUILD/libnxrt_os.a" \
              "$STAGE/runtime/"
           cp -r "$REPO/third_party/nxrecomp/recomp/include/nxrecomp/"* "$STAGE/runtime/include/nxrecomp/"
-          cp -r "$REPO/third_party/nxrecomp/nxrecomp" "$STAGE/nxrecomp/"
-          cp -r "$REPO/third_party/nxrecomp/games" "$STAGE/nxrecomp/"
+          cp -r "$REPO/third_party/nxrecomp/recomp/nxrecomp" "$STAGE/nxrecomp/"
+          cp -r "$REPO/third_party/nxrecomp/recomp/games" "$STAGE/nxrecomp/"
           printf '{"commit":"%s","built_at":"%s"}\n' "${GITHUB_SHA}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STAGE/runtime/manifest.json"
 
       - uses: actions/upload-artifact@v4
