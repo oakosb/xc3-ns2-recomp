@@ -363,7 +363,11 @@ jobs:
           cat dist/SHA256SUMS.txt >> release-notes.md
           echo '```' >> release-notes.md
 
-          gh release create "$TAG" dist/* \
+          # Only the top-level files are release assets. dist also holds the unpacked win-runtime intermediate
+          # artifact (runtime/, nxrecomp/), and "dist/*" handed a directory to the upload, which failed with
+          # "read dist/runtime: is a directory" (run 47968356209).
+          mapfile -t ASSETS < <(find dist -maxdepth 1 -type f ! -name SHA256SUMS.txt | sort)
+          gh release create "$TAG" "${ASSETS[@]}" dist/SHA256SUMS.txt \
             --title "XC3 NS2 $TAG" \
             --notes-file release-notes.md \
             $PRERELEASE_FLAG
