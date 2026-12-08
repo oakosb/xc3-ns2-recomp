@@ -932,6 +932,8 @@ def _sha256_bytes(blob):
 
 def file_fingerprint_fast(path):
     """Content fingerprint that stays O(1) on multi-GB archives (size + first/last 64 KiB SHA-256)."""
+    if not path:
+        return ""          # archive_file() returns None when the romfs holds no archive at all
     p = Path(path)
     try:
         st = p.stat()
@@ -1232,7 +1234,7 @@ def shader_inputs_hash(repo, install):
     if patch_ds.is_file():
         pairs.append(("shader/patch_ds_samplers.py", patch_ds))
     payload = {
-        "ard": file_fingerprint_fast(install / "romfs" / "bf2.ard"),
+        "ard": file_fingerprint_fast(archive_file(install / "romfs")),
         "tools": _hash_named_files(pairs),
     }
     return _sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
@@ -1930,9 +1932,9 @@ def romfs_missing(looked_near, romfs_in):
     missing bf2.ard (issue #11, 2026-11-19).
     """
     if romfs_in:
-        return ("the romfs at %s has no bf2.ard; the archive is required, and it has to sit directly in that folder"
+        return ("the romfs at %s has no bf3.ard or bf2.ard; the archive is required, and it has to sit directly in that folder"
                 % romfs_in)
-    return ("no bf2.ard in %s, %s, %s or %s; pass --romfs <the folder that holds bf2.ard>"
+    return ("no bf3.ard or bf2.ard in %s, %s, %s or %s; pass --romfs <the folder that holds the archive>"
             % (looked_near, looked_near / "romfs", looked_near.parent, looked_near.parent / "romfs"))
 
 
@@ -1950,6 +1952,20 @@ def _update_version_in_path(path):
         if parts[i] == "updates" and parts[i + 1].isdigit():
             best = max(best, int(parts[i + 1]))
     return best
+
+
+def archive_file(romfs):
+    """The game's archive inside `romfs`, or None.
+
+    XC3 names it bf3.ard in both editions - the Switch 1 dump carries bf3.arh too. bf2.* belongs to XC2, so the old
+    checks for "bf2.ard" rejected every XC3 dump, which is what made the ingest step fail with "has no bf2.ard" on a
+    folder that holds bf3.ard (issue #1).
+    """
+    for name in ("bf3.ard", "bf2.ard"):
+        candidate = romfs / name
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def find_addon_romfs(addon_dir, max_depth=6):
@@ -1981,8 +1997,8 @@ def find_addon_romfs(addon_dir, max_depth=6):
 
     def rank(item):
         p, depth = item
-        ard = p / "bf2.ard"
-        has_ard = ard.is_file()
+        ard = archive_file(p)
+        has_ard = ard is not None
         ard_size = ard.stat().st_size if has_ard else 0
         return (1 if has_ard else 0, ard_size, _update_version_in_path(p), -depth)
 
@@ -2006,7 +2022,7 @@ def find_ns2_upgrade_romfs(root):
             for entry in entries:
                 if entry.is_dir() and entry.name.lower() == NS2_UPGRADE_PACK_ID:
                     romfs = find_addon_romfs(entry)
-                    if romfs is not None and (romfs / "bf2.ard").is_file():
+                    if romfs is not None and archive_file(romfs) is not None:
                         return romfs
     return None
 
@@ -2016,12 +2032,12 @@ def find_romfs(dump, explicit):
     # maintainer tree instead, and had not - Path.resolve() dereferences a junction, and the folder passed in WAS a
     # junction to that one, so the install's link named the real target. Both names reach the same files.
     if explicit:
-        return explicit if (explicit / "bf2.ard").is_file() else None
+        return explicit if archive_file(explicit) is not None else None
     upgrade = find_ns2_upgrade_romfs(dump)
     if upgrade is not None:
         return upgrade
     for candidate in (dump, dump / "romfs", dump.parent, dump.parent / "romfs"):
-        if (candidate / "bf2.ard").is_file():
+        if archive_file(candidate) is not None:
             return candidate
     return None
 
@@ -2115,7 +2131,7 @@ def step_ingest(r, repo, install, nup, dump, exefs_in, romfs_in):
     if nup:
         if r.run([py, extract, "--nup", nup, "--pkg", "0", "--part", "exefs", "--out", exefs]) != 0:
             return r.end_step("ingest", started, False, "the exefs could not be unpacked (is zstandard installed?)")
-        if not (romfs / "bf2.ard").is_file():
+        if archive_file(romfs) is None:
             if r.run([py, extract, "--nup", nup, "--pkg", "0", "--part", "romfs", "--out", romfs]) != 0:
                 return r.end_step("ingest", started, False, "the romfs could not be unpacked")
     elif exefs_in:
@@ -2254,13 +2270,13 @@ def step_shaders_package(r, repo, install, py, jobs):
         return r.end_step("shaders", started, True, "the shader cache is already there")
     if not scanned or need_refresh:
         tool = first_file(repo / "tools" / "shader" / "cache" / "build_cache.py", repo / "tools" / "shader-cache" / "build_cache.py")
-        ard = install / "romfs" / "bf2.ard"
+        ard = archive_file(install / "romfs")
         if not tool.is_file():
             return r.end_step("shaders", started, False, "the package has no tools/shader-cache/build_cache.py")
         if not harness.is_file():
             return r.end_step("shaders", started, False, "the package has no shader harness")
         if not ard.is_file():
-            return r.end_step("shaders", started, False, "no bf2.ard under " + str(install / "romfs"))
+            return r.end_step("shaders", started, False, "no archive (bf3.ard/bf2.ard) under " + str(install / "romfs"))
         n = jobs if jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
         if need_refresh:
             r.log("  shader translator or archive changed; re-translating archive shaders in-place (append-only; takes about as long as first-time setup)")
@@ -2298,7 +2314,7 @@ def step_shaders_package(r, repo, install, py, jobs):
         r.log("  the archive scan is already there; only the headless prefill is missing")
     programs = spirv.parent / "programs.bin"
     tsv = install / "build" / "shader-cache" / "files.tsv"
-    ard = install / "romfs" / "bf2.ard"
+    ard = archive_file(install / "romfs")
     if not programs.is_file() and ard.is_file() and tsv.is_file():
         ext_tool = first_file(repo / "tools" / "shader" / "cache" / "extract_embedded.py",
                               repo / "tools" / "shader-cache" / "extract_embedded.py")

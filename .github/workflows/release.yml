@@ -19,7 +19,7 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build curl xz-utils git
+          sudo apt-get install -y cmake ninja-build curl xz-utils git unzip
 
       - name: Install llvm-mingw (UCRT x86_64)
         run: |
@@ -51,6 +51,35 @@ jobs:
           mkdir -p third_party/nxrecomp/recomp/games/xc3ns2
           cp -f xc3/recomp/xc3ns2/config.py third_party/nxrecomp/recomp/games/xc3ns2/config.py
 
+      - name: Fetch pinned dependency sources
+        run: |
+          set -euo pipefail
+          DEPS="$PWD/build/deps-src"
+          mkdir -p "$DEPS"
+          fetch() {   # fetch <dir-name> <url>
+            local dir="$DEPS/$1" url="$2"
+            if [ -d "$dir" ]; then echo "$1: already present"; return 0; fi
+            local tmp; tmp="$(mktemp -d)"
+            curl -sSL --fail --retry 3 "$url" -o "$tmp/pkg"
+            mkdir -p "$tmp/x"
+            case "$url" in
+              *.zip) unzip -q "$tmp/pkg" -d "$tmp/x" ;;
+              *)     tar -xf "$tmp/pkg" -C "$tmp/x" ;;
+            esac
+            # An archive usually wraps everything in one folder; SOURCE_DIR wants that folder's contents.
+            local root="$tmp/x"
+            if [ "$(ls -A "$root" | wc -l)" -eq 1 ] && [ -d "$root"/*/ ]; then root="$(ls -d "$root"/*/)"; fi
+            mv "$root" "$dir"
+            rm -rf "$tmp"
+            echo "$1: fetched"
+          }
+          fetch sdl3-src             https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz
+          fetch vulkan_headers-src   https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
+          fetch volk-src             https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
+          fetch vma-src              https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/archive/refs/tags/v3.4.0.zip
+          fetch imgui-src            https://github.com/ocornut/imgui/archive/refs/tags/v1.92.9b.zip
+          fetch zstd-src             https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+
       - name: Build Windows runtime libraries & XC3 entry objects
         run: |
           set -euo pipefail
@@ -60,13 +89,25 @@ jobs:
           DEPS_CACHE="$REPO/build/deps-src"
           CXX="/opt/llvm-mingw/bin/x86_64-w64-mingw32-clang++"
 
+          # The toolchain file is cmake/mingw-w64-x86_64.toolchain.cmake and it reads NXRT_MINGW_BIN (see build.sh). The
+          # job used to name cmake/mingw-toolchain.cmake and -DLLVM_MINGW, so CMake failed at project() with "Could not
+          # find toolchain file" and the compiler/Ninja errors after it were only the cascade.
+          # Same pins as build.sh: FetchContent is not allowed to reach the network, so every dependency source is
+          # named explicitly from the cache this job fetches in the step above.
           cmake -S "$RUNTIME" -B "$RT_BUILD" -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$RUNTIME/cmake/mingw-toolchain.cmake" \
-            -DLLVM_MINGW=/opt/llvm-mingw \
+            -DCMAKE_TOOLCHAIN_FILE="$RUNTIME/cmake/mingw-w64-x86_64.toolchain.cmake" \
+            -DNXRT_MINGW_BIN=/opt/llvm-mingw/bin \
             -DCMAKE_BUILD_TYPE=Release \
             -DNXRT_ASTC2BC7=OFF \
             -DNXRECOMP_DIR="$REPO/third_party/nxrecomp" \
-            -DFETCHCONTENT_BASE_DIR="$DEPS_CACHE"
+            -DFETCHCONTENT_BASE_DIR="$DEPS_CACHE" \
+            -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+            -DFETCHCONTENT_SOURCE_DIR_SDL3="$DEPS_CACHE/sdl3-src" \
+            -DFETCHCONTENT_SOURCE_DIR_VULKAN_HEADERS="$DEPS_CACHE/vulkan_headers-src" \
+            -DFETCHCONTENT_SOURCE_DIR_VOLK="$DEPS_CACHE/volk-src" \
+            -DFETCHCONTENT_SOURCE_DIR_VMA="$DEPS_CACHE/vma-src" \
+            -DFETCHCONTENT_SOURCE_DIR_IMGUI="$DEPS_CACHE/imgui-src" \
+            -DFETCHCONTENT_SOURCE_DIR_ZSTD="$DEPS_CACHE/zstd-src"
 
           for tgt in nxrt_os nxrt nxrt_gfx nxrt_game_xc3ns2_data nxrt_game_xc3ns2_core nxrt_game_xc3ns2; do
             cmake --build "$RT_BUILD" --target "$tgt" -j"$(nproc)"
