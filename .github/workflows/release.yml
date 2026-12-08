@@ -331,8 +331,11 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: |
-          sha256sum * > SHA256SUMS.txt
+          # The win-runtime intermediate artifact is a directory tree (runtime/, nxrecomp/), merged into dist with the
+          # release assets. Only the files at the top level are downloads, and `sha256sum *` aborted on the directory.
+          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          test -s SHA256SUMS.txt || { echo "no assets to checksum" >&2; exit 1; }
 
       - name: Create GitHub Release
         env:

@@ -331,6 +331,16 @@ def step_runtime(r, repo):
     gfx = repo / "third_party" / "fefw-recomp" / "build" / "runtime-gfx"
     game = repo / "third_party" / "fefw-recomp" / "build" / "xc2-game-probe"
     cc = ["-DCMAKE_C_COMPILER=clang-cl", "-DCMAKE_CXX_COMPILER=clang-cl"]
+    # A checkout builds the runtime with cmake/clang-cl/ninja. doctor.ps1 says so, but only when it runs: with
+    # `--skip doctor` the first symptom was "the graphics shell could not be configured", which names neither the
+    # missing tool nor what to do (issue #2). Say it here, where the tools are first needed.
+    missing = [t for t in ("cmake", "ninja", "clang-cl") if shutil.which(t) is None]
+    if missing:
+        r.log("  missing tool(s): %s" % ", ".join(missing))
+        return r.end_step("runtime", started, False,
+                          "this is a source checkout, which builds the runtime itself, so it needs %s on PATH "
+                          "(run tools\\setup\\doctor.ps1 or tools\\bootstrap\\env.ps1, or use the release package "
+                          "xc3-ns2-windows-x64.zip, which bundles them)" % ", ".join(missing))
     if not (gfx / "build.ninja").is_file():
         if r.run(["cmake", "-S", runtime, "-B", gfx, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
                   "-DNXRT_BUILD_GFX=ON", "-DNXRT_BUILD_GAMES=OFF", "-DNXRT_BUILD_TESTS=OFF", *cc]) != 0:
