@@ -41,7 +41,10 @@ jobs:
           # sl_security.h needs (WINTRUST_SIGNATURE_SETTINGS, _WINTRUST_DATA::pSignatureSettings), so
           # src/gfx/extras/temporal_dlss.cpp fails with "unknown type name 'WINTRUST_SIGNATURE_SETTINGS'".
           # The script backports the SDK declarations into the sysroot header and is idempotent.
-          python3 tools/setup/patch_mingw_wintrust.py /opt/llvm-mingw/x86_64-w64-mingw32/include
+          # sudo: the tarball above is extracted with `sudo tar`, so every file under /opt/llvm-mingw is
+          # root-owned and an unprivileged write to the sysroot header fails with EACCES - which is what
+            # made this step die before the toolchain check, and with it the whole Windows job.
+          sudo python3 tools/setup/patch_mingw_wintrust.py /opt/llvm-mingw/x86_64-w64-mingw32/include
           /opt/llvm-mingw/bin/x86_64-w64-mingw32-clang++ --version
 
       - name: Bootstrap & patch nxrecomp
