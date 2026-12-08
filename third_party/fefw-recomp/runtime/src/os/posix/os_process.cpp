@@ -282,7 +282,8 @@ size_t processor_groups(ProcessorGroup* out, size_t cap) {
     return 1;
 }
 
-size_t processor_cores(CoreInfo* out, size_t cap) {
+namespace {
+size_t processor_cores_scan(CoreInfo* out, size_t cap) {
     // The physical cores from /sys/devices/system/cpu/cpuN/topology: the processors sharing a (package, core)
     // id are one core. The efficiency class comes from the maximum frequency where the kernel exposes it.
     struct Cpu {
@@ -362,6 +363,21 @@ size_t processor_cores(CoreInfo* out, size_t cap) {
         ++n;
     }
     return n;
+}
+}  // namespace
+
+size_t processor_cores(CoreInfo* out, size_t cap) {
+    // Built once: /sys topology does not change while the process runs, and this query opens three files per CPU. The scheduler
+    // asks for the core list several times per decision and twice per call (once for the count, once to fill), which came to 14
+    // full scans in the first six seconds of a run - the boot stall's dominant cost (perf: half the samples in seq_read).
+    static const std::vector<CoreInfo> all = [] {
+        std::vector<CoreInfo> v(64);            // the mask width the scan builds against
+        v.resize(processor_cores_scan(v.data(), v.size()));
+        return v;
+    }();
+    const size_t n = (out && cap) ? std::min(cap, all.size()) : 0;
+    if (n) std::copy(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(n), out);
+    return all.size();
 }
 
 void cpu_info(char vendor[13], char* brand, size_t brand_cap) {
