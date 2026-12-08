@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -128,6 +129,40 @@ def find_sites_dir(repo: Path) -> Path:
 
 def find_runtime_dir(repo: Path) -> Path:
     return repo / "runtime"
+
+
+def clear_high_entropy_va(exe: Path) -> None:
+    """Clear IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA in a PE32+ image's header.
+
+    The runtime needs /HIGHENTROPYVA:NO (build.sh, cmake/mingw_compat.cmake): with it set, lld lets host
+    allocations land above 2^39 and the guest ranges at 0x71_0000_0000 stop being free, so src/ipc/hipc.cpp
+    rejects every descriptor with "A/B/W address above 39 bits".
+
+    The checkout build links with clang++, which takes -Wl,--disable-high-entropy-va. This one links with zig,
+    and zig's PE linker accepts every other flag on that line but rejects this one ("unsupported linker arg:
+    --disable-high-entropy-va", measured with 0.14.0 for both -target x86_64-windows-gnu and native), so the
+    link cannot carry it. The flag only clears one bit in the optional header, so clear it here instead.
+    """
+    with open(exe, "r+b") as f:
+        head = f.read(0x40)
+        if len(head) < 0x40 or head[:2] != b"MZ":
+            raise RuntimeError("%s is not a PE image" % exe.name)
+        pe = struct.unpack_from("<I", head, 0x3C)[0]
+        f.seek(pe)
+        sig = f.read(4)
+        if sig != b"PE\0\0":
+            raise RuntimeError("%s has no PE signature" % exe.name)
+        opt_off = pe + 4 + 20       # PE signature, then the 20-byte COFF header
+        f.seek(opt_off)
+        magic = struct.unpack("<H", f.read(2))[0]
+        if magic != 0x20B:      # only PE32+ carries the bit; a 32-bit image has no HighEntropyVA
+            return
+        # DllCharacteristics is at optional-header offset 70 for both PE32 and PE32+
+        f.seek(opt_off + 70)
+        chars = struct.unpack("<H", f.read(2))[0]
+        if chars & 0x20:
+            f.seek(opt_off + 70)
+            f.write(struct.pack("<H", chars & ~0x20))
 
 
 def compute_package_fingerprint(repo: Path, mcpu: str) -> str:
@@ -489,7 +524,9 @@ def main() -> int:
             link_cmd = [str(zig), "c++", *target_flags, "-static", "-o", str(exe_out)]
             link_cmd += [str(p) for p in boot_objs]
             if os.name == "nt":
-                link_cmd += ["-Wl,--disable-high-entropy-va", "-Wl,--stack,67108864"]
+                # zig's linker rejects -Wl,--disable-high-entropy-va; the bit is cleared in the header after the
+                # link instead (clear_high_entropy_va), which is all that flag did.
+                link_cmd += ["-Wl,--stack,67108864"]
             else:
                 link_cmd += ["-Wl,-z,stack-size=67108864", "-Wl,--export-dynamic"]
             link_cmd += [str(p) for p in lifted_libs]
@@ -503,6 +540,8 @@ def main() -> int:
             if res.returncode != 0:
                 tail = "\n".join((res.stdout + "\n" + res.stderr).splitlines()[-25:])
                 raise RuntimeError(f"link failed (rc={res.returncode}):\n{tail}")
+            if os.name == "nt" and exe_out.is_file():
+                clear_high_entropy_va(exe_out)
         return f"built {exe_out.name}"
 
     # ---- 5. shaders ---------------------------------------------------------------------------------------------
