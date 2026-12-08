@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Starts xc2_boot.exe in the run folder, watches it, and reports how it ended. On Linux xc2_boot.exe (a Windows program) runs through a
+//! Starts xc3_boot.exe in the run folder, watches it, and reports how it ended. On Linux xc3_boot.exe (a Windows program) runs through a
 //! runner: the launcher's `runner` setting, else Steam's own Proton, else umu-run, else wine.
 
 use serde::Serialize;
@@ -54,7 +54,7 @@ fn report_files(dir: &Path, started: SystemTime) -> Vec<ReportFile> {
         .collect()
 }
 
-/// The command that starts xc2_boot.exe: the program and its arguments before the exe. On Windows nothing (the exe itself). On Linux
+/// The command that starts xc3_boot.exe: the program and its arguments before the exe. On Windows nothing (the exe itself). On Linux
 /// `custom` (the runner setting, split into words like a shell does, so `"/path/Proton - Experimental/proton" run` works), else
 /// Steam's Proton (in the Steam Linux Runtime, as Steam starts a game), else umu-run, else wine.
 pub fn runner(custom: &str) -> Result<Vec<String>, String> {
@@ -73,7 +73,7 @@ pub fn runner(custom: &str) -> Result<Vec<String>, String> {
             return Ok(vec![r.to_string()]);
         }
     }
-    Err("xc2_boot.exe is a Windows program: on Linux it runs through Proton or Wine. Install Steam and its Proton (Library, Tools, Proton Experimental), umu-launcher (umu-run) or \
+    Err("xc3_boot.exe is a Windows program: on Linux it runs through Proton or Wine. Install Steam and its Proton (Library, Tools, Proton Experimental), umu-launcher (umu-run) or \
          Wine, or set the runner in Settings."
         .into())
 }
@@ -233,7 +233,7 @@ fn read_launch_env(dir: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Start the package's own xc2_boot.exe: no script, no file outside the install, every path under it. `app` is the payload
+/// Start the package's own xc3_boot.exe: no script, no file outside the install, every path under it. `app` is the payload
 /// root (<install>/app): the game itself reads nothing from there - its exe, its DLLs and every file it opens stay in `dir`,
 /// the install root - but the runtime DLL it loads is synced out of `app/runtime` first. `NXRT_LAUNCHER_DIR` is set in
 /// `start()` and stays the install root, where upscalers/ and fonts/ are.
@@ -284,15 +284,17 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
     if let Some(lang) = ini_value(dir, "system", "language") {
         c.env("NXRT_SYSTEM_LANGUAGE", lang);
     }
-    // launch.env locks NXRT_XC2_FPS=60 and NXRT_NVN_PRESENT_INTERVAL_HZ=60 by default; let [xc2] fps = 0/30 win here.
-    let (xc2_fps, present_hz) = fps_env_for_dir(dir);
-    c.env("NXRT_XC2_FPS", xc2_fps)
-        .env("NXRT_NVN_PRESENT_INTERVAL_HZ", present_hz);
-    c.env("NXRT_FS_ROMFS", dir.join("game").join("romfs-301"))
-        .env("NXRT_FS_SAVE_DIR", dir.join("save"))
+    // The frame rate is the title's own ([nvn] present_interval_hz in nxrt.ini, and the game's fixed-step flag decides
+    // 30 vs 60 in cutscenes); XC3 has no NXRT_XC2_FPS setting, so setting it only polluted the environment. The guest's
+    // RomFS and add-on content are the install's own folders - the -301 names belonged to the XC2 NS1 layout.
+    c.env("NXRT_FS_SAVE_DIR", dir.join("save"))
         .env("NXRT_NVN_SHADER_CACHE", dir.join("shader_cache").join("spirv"))
         .env("NXRT_NVN_DUMP_MISSING", dir.join("work").join("missing"));
-    let dlc = dir.join("game").join("dlc-301");
+    let romfs = dir.join("romfs");
+    if romfs.is_dir() {
+        c.env("NXRT_FS_ROMFS", romfs);
+    }
+    let dlc = dir.join("dlc");
     if dlc.is_dir() {
         c.env("NXRT_AOC_DIR", dlc);
     }
@@ -375,10 +377,10 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
         if is_umu(&runner) && std::env::var_os("GAMEID").is_none() && !assign.iter().any(|w| w.starts_with("GAMEID=")) {
             cmd.env("GAMEID", "0");
         }
-        // xc2_boot.exe reads fefw.ini from its working directory: every path comes from there
+        // xc3_boot.exe reads nxrt.ini from its working directory: every path comes from there
         cmd.current_dir(&dir);
         // the upscaler DLLs ship next to the launcher (upscalers/fsr, upscalers/streamline), which need not be the run folder
-        // (on Linux as xc2_boot.exe sees it under Wine: Z:/...)
+        // (on Linux as xc3_boot.exe sees it under Wine: Z:/...)
         if cfg!(windows) {
             cmd.env("NXRT_LAUNCHER_DIR", &launcher_dir);
         } else {
@@ -460,36 +462,35 @@ fn ini_value(dir: &Path, section: &str, key: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Maps [xc2] fps in nxrt.ini to (NXRT_XC2_FPS, NXRT_NVN_PRESENT_INTERVAL_HZ).
-fn fps_env_for_dir(dir: &Path) -> (String, String) {
-    match ini_value(dir, "xc2", "fps").as_deref() {
-        Some("0") | Some("30") => ("0".into(), "30".into()),
-        Some(v) => match v.parse::<u32>() {
-            Ok(n) if (31..=240).contains(&n) => {
-                let s = n.to_string();
-                (s.clone(), s)
-            }
-            _ => ("60".into(), "60".into()),
-        },
-        None => ("60".into(), "60".into()),
-    }
-}
-
 /// Translate the shader blocks the game dumped because the cache had none (`[nvn] dump_missing`). Idempotent: blocks
 /// already in the cache are skipped, so a second run costs a second. The output goes to `work\logs\fill-cache.log`.
 /// Keep the runtime DLL next to the exe in step with the one the package ships in runtime\. An install that had a
-/// newer package unzipped over it keeps its old `xc2_rt.dll`, and Set up only writes that copy at the end of its link
+/// newer package unzipped over it keeps its old runtime, and Set up only writes that copy at the end of its link
 /// step, which an already-built install skips - so a fixed runtime could sit unused while every setting it added
 /// looked broken (measured 2026-11-18, issue #4: the NVIDIA default never took effect).
 fn refresh_runtime_dll(app: &Path, dir: &Path) {
-    // the source is the payload's copy (app/runtime in a migrated install); the target stays next to xc2_boot.exe, which
-    // is the install root: a DLL is only found beside the exe
+    // The source is the payload's copy (app/runtime in a migrated install). XC3 links its runtime statically, so what
+    // travels is the static libraries and the entry objects Set up links against - there is no runtime DLL to put next
+    // to xc3_boot.exe. Refreshing "xc2_rt.dll" here silently did nothing on every XC3 install.
     let payload = app.join("runtime");
-    refresh_file(&payload.join("xc2_rt.dll"), &dir.join("xc2_rt.dll"), false);
-    // The map travels with the DLL. A new DLL beside an old map is a map the runtime refuses - its "Timestamp is" line
-    // belongs to the other build - so an updated install would quietly lose the names in its crash reports. Copied when
-    // missing too: an install that predates the map has none beside the exe.
-    refresh_file(&payload.join("xc2_rt.map"), &dir.join("xc2_rt.map"), true);
+    if !payload.is_dir() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(&payload) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let keep = p.extension().is_some_and(|x| {
+            ["a", "obj", "map", "lib", "dll"].iter().any(|k| x.eq_ignore_ascii_case(k))
+        });
+        if !keep {
+            continue;
+        }
+        let Some(name) = p.file_name() else { continue };
+        refresh_file(&p, &dir.join(name), true);
+    }
 }
 
 /// Copy `shipped` over `live` when it is newer (or, when the timestamps cannot be compared, when the sizes differ).
@@ -675,29 +676,29 @@ mod tests {
         let app = root.join("app");
         std::fs::create_dir_all(app.join("runtime")).unwrap();
         // the copy beside the exe is the old one; the payload's is newer
-        std::fs::write(root.join("xc2_rt.dll"), b"old").unwrap();
+        std::fs::write(root.join("libnxrt.a"), b"old").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(app.join("runtime/xc2_rt.dll"), b"new!").unwrap();
+        std::fs::write(app.join("runtime/libnxrt.a"), b"new!").unwrap();
         refresh_runtime_dll(&app, &root);
-        assert_eq!(std::fs::read(root.join("xc2_rt.dll")).unwrap(), b"new!", "app/runtime is the source");
+        assert_eq!(std::fs::read(root.join("libnxrt.a")).unwrap(), b"new!", "app/runtime is the source");
 
         // a runtime/ folder at the root is not the source any more: a newer copy there must not be picked up
         std::fs::create_dir_all(root.join("runtime")).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(root.join("runtime/xc2_rt.dll"), b"residue").unwrap();
+        std::fs::write(root.join("runtime/libnxrt.a"), b"residue").unwrap();
         refresh_runtime_dll(&app, &root);
-        assert_eq!(std::fs::read(root.join("xc2_rt.dll")).unwrap(), b"new!", "the root runtime/ is ignored");
+        assert_eq!(std::fs::read(root.join("libnxrt.a")).unwrap(), b"new!", "the root runtime/ is ignored");
 
         // the map follows the DLL: a newer payload map replaces the one beside the exe, and an install that predates the
         // map gets it even though it has nothing there yet (otherwise the pair is new DLL + no names in a dump)
-        std::fs::write(root.join("xc2_rt.map"), b"old-map").unwrap();
+        std::fs::write(root.join("nxrt.map"), b"old-map").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(app.join("runtime/xc2_rt.map"), b"new-map").unwrap();
+        std::fs::write(app.join("runtime/nxrt.map"), b"new-map").unwrap();
         refresh_runtime_dll(&app, &root);
-        assert_eq!(std::fs::read(root.join("xc2_rt.map")).unwrap(), b"new-map", "the map is refreshed with the DLL");
-        std::fs::remove_file(root.join("xc2_rt.map")).unwrap();
+        assert_eq!(std::fs::read(root.join("nxrt.map")).unwrap(), b"new-map", "the map is refreshed with the DLL");
+        std::fs::remove_file(root.join("nxrt.map")).unwrap();
         refresh_runtime_dll(&app, &root);
-        assert_eq!(std::fs::read(root.join("xc2_rt.map")).unwrap(), b"new-map", "a missing map is put there too");
+        assert_eq!(std::fs::read(root.join("nxrt.map")).unwrap(), b"new-map", "a missing map is put there too");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -709,7 +710,7 @@ mod tests {
         std::fs::write(root.join("shader_cache/spirv.preload.pack"), b"pack").unwrap();
         std::fs::write(root.join("shader_cache/spirv.preload.pack.new"), b"a killed prefill").unwrap();
         let app = root.join("app");
-        let _ = package_command(&app, &root, &root.join("xc2_boot.exe"));
+        let _ = package_command(&app, &root, &root.join("xc3_boot.exe"));
         assert!(!root.join("shader_cache/spirv.preload.pack").exists(), "a pack older than a replaced shader hides it");
         assert!(!root.join("shader_cache/spirv.preload.pack.new").exists(), "a killed prefill leaves a 48 MB half file");
         let _ = std::fs::remove_dir_all(&root);
@@ -722,7 +723,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let app = root.join("app");
-        let cmd = package_command(&app, &root, &root.join("xc2_boot.exe"));
+        let cmd = package_command(&app, &root, &root.join("xc3_boot.exe"));
         let mut env_log = None;
         for (k, v) in cmd.get_envs() {
             if k.to_string_lossy() == "NXRT_LOG" {
@@ -739,21 +740,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn ini_fps_maps_to_30_or_60_hz() {
-        let dir = std::env::temp_dir().join(format!("xc2-play-fps-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ini = dir.join(crate::settings::GAME_INI);
-        assert_eq!(fps_env_for_dir(&dir), ("60".into(), "60".into()));
-        std::fs::write(&ini, "[xc2]\nfps = 0\n").unwrap();
-        assert_eq!(fps_env_for_dir(&dir), ("0".into(), "30".into()));
-        std::fs::write(&ini, "[xc2]\nfps = 30\n").unwrap();
-        assert_eq!(fps_env_for_dir(&dir), ("0".into(), "30".into()));
-        std::fs::write(&ini, "[xc2]\nfps = 90\n").unwrap();
-        assert_eq!(fps_env_for_dir(&dir), ("90".into(), "90".into()));
-        std::fs::write(&ini, "[xc2]\nfps = 120\n").unwrap();
-        assert_eq!(fps_env_for_dir(&dir), ("120".into(), "120".into()));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

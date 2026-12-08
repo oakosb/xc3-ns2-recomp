@@ -70,7 +70,7 @@ pub(crate) fn exe_dir() -> PathBuf {
 }
 
 /// The folder a migrated package install keeps its program files in: <install root>/app (#92 phase 2). The root itself
-/// stays the player's: xc2_boot.exe, its DLLs, fonts/, upscalers/, shader_cache/, save/, build/ and nxrt.ini never move.
+/// stays the player's: xc3_boot.exe, its libraries, fonts/, upscalers/, shader_cache/, save/, build/ and nxrt.ini never move.
 pub fn app_dir(root: &Path) -> PathBuf {
     root.join("app")
 }
@@ -85,7 +85,7 @@ pub(crate) const PAYLOAD_VERSION: &str = "PAYLOAD-VERSION";
 /// Missing means the payload predates the marker, which the layout check treats as the older side.
 pub(crate) const APP_VERSION_MARKER: &str = ".payload";
 
-/// The engine's migration-in-flight marker inside app/ (xc2_setup.py `LAYOUT_MARKER`): a move was interrupted between
+/// The engine's migration-in-flight marker inside app/ (`.migrating`): a move was interrupted between
 /// two renames. Nothing may judge the two layouts while it is there - app/ holds neither the old nor the new payload.
 const LAYOUT_MARKER: &str = ".migrating";
 
@@ -102,7 +102,7 @@ fn payload_python(payload: &Path) -> Option<PathBuf> {
     linux.is_file().then_some(linux)
 }
 
-/// The folder holding the package's payload (tools/python, runtime/, engine/, xc2/, third_party/): <install root>/app once
+/// The folder holding the package's payload (tools/python, runtime/, engine/, xc3/, third_party/): <install root>/app once
 /// the install has been migrated, the install root itself for an install from before that, and the checkout in a checkout.
 pub(crate) fn payload_root(root: &Path) -> PathBuf {
     let app = app_dir(root);
@@ -199,13 +199,34 @@ fn parse_migrate_report(text: &str) -> Option<MigrateReport> {
     serde_json::from_str(text.trim()).ok()
 }
 
-/// Runs the package's own `<root>/engine/xc2_setup.py --migrate-layout --repo <root>` with the package's own interpreter.
+/// The setup engine a payload root carries. The XC3 package ships `engine/xc3_setup.py`; the `xc2_setup.py` fallback is
+/// for a payload laid down by an XC2-era package, which is the only one that ever had that name.
+fn payload_engine(root: &Path) -> Option<PathBuf> {
+    for name in ["xc3_setup.py", "xc2_setup.py"] {
+        let p = root.join("engine").join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Whether a payload root can move itself into `<root>/app`. Only the engine's `--migrate-layout` knows how, and an engine
+/// that does not implement it (the XC3 one does not - it never had a flat layout to migrate from) must not be started with
+/// the flag: it would exit non-zero and the caller would report a migration failure for a layout that is already correct.
+fn engine_can_migrate(root: &Path) -> bool {
+    let Some(engine) = payload_engine(root) else {
+        return false;
+    };
+    // the XC2 engine declares the flag in its argparse; the XC3 one has no --migrate-layout at all
+    std::fs::read_to_string(&engine).map(|t| t.contains("--migrate-layout")).unwrap_or(false)
+}
+
+/// Runs the payload's own `<root>/engine/<engine> --migrate-layout --repo <root>` with the package's own interpreter.
 /// The engine does the moving (it owns the payload layout); this only starts it and reads its answer.
 fn migrate_layout(root: &Path, python: &Path) -> Result<MigrateReport, String> {
-    let engine = root.join("engine").join("xc2_setup.py");
-    if !engine.is_file() {
-        return Err(format!("there is no setup engine at {}", engine.display()));
-    }
+    let engine = payload_engine(root)
+        .ok_or_else(|| format!("there is no setup engine under {}", root.join("engine").display()))?;
     let mut c = std::process::Command::new(python);
     c.arg("-u").arg(&engine).arg("--migrate-layout").arg("--repo").arg(root).current_dir(root).stdin(std::process::Stdio::null());
     setup::quiet(&mut c);
@@ -257,7 +278,7 @@ fn version_text(v: Option<&str>) -> &str {
 type MigrateFn = fn(&Path, &Path) -> Result<MigrateReport, String>;
 
 /// Moves a package install from before #92 phase 2 into the app/ layout, once, before anything reads a path: the engine
-/// moves the 5 payload folders (runtime, tools, engine, xc2, third_party) into <install>/app and leaves every player file
+/// moves the 5 payload folders (runtime, tools, engine, xc3, third_party) into <install>/app and leaves every player file
 /// where it is. Nothing is deleted here, and a failure only logs: the launcher then runs in the old flat layout, which still
 /// works, because package_tools() and payload_root() probe both.
 fn ensure_layout(root: &Path) -> Layout {
@@ -282,9 +303,9 @@ fn ensure_layout_with(root: &Path, migrate: MigrateFn) -> Layout {
                 // Only a flat copy the engine can actually move in may take a working app/ down: a hand-unpacked tree with
                 // tools/python but no engine script is not a package that can be migrated, and deleting app/ for it would
                 // leave the player with neither payload.
-                if !root.join("engine").join("xc2_setup.py").is_file() {
+                if !engine_can_migrate(root) {
                     eprintln!(
-                        "layout: the root copy is {}, app/ is {}: the root copy cannot be migrated (no engine/xc2_setup.py), keeping app/",
+                        "layout: the root copy is {}, app/ is {}: the root copy cannot be migrated (no engine that takes --migrate-layout), keeping app/",
                         version_text(rv),
                         version_text(av)
                     );
@@ -367,7 +388,7 @@ fn is_repo(dir: &Path) -> bool {
 /// The checkout the launcher runs in: the configured one, else the first parent of the launcher's exe that is one.
 fn repo_of(cfg: &Config) -> Option<PathBuf> {
     if package_tools().is_some() {
-        // the release package: the payload root holds tools/, runtime/xc2_rt.lib and xc2/sites even when the player
+        // the release package: the payload root holds tools/, runtime/ and xc3/sites even when the player
         // installs game data into a separate folder (cfg.game_dir); passing cfg.game_dir as --repo would send
         // xc2_setup.py into checkout mode instead of package mode (#58). Since #92 phase 2 that root is <install>/app.
         return Some(payload_root(&exe_dir()));
@@ -417,7 +438,7 @@ fn paths(cfg: &Config) -> Result<setup::Paths, String> {
     })
 }
 
-/// The supported build of main: the checkout's xc2/recomp/xc2ns2/config.py.
+/// The supported build of main: the checkout's xc3/recomp/xc3ns2/config.py.
 fn builds_of(repo: &Path) -> Vec<(String, String)> {
     dump::supported_builds(repo)
 }
@@ -516,7 +537,7 @@ fn get_overview(app: AppHandle) -> Overview {
     let cfg = load_config(&app);
     match repo_of(&cfg) {
         Some(repo) => {
-            let exe = if package_tools().is_some() { game_dir_of(&cfg, &repo).join("xc2_boot.exe") } else { setup::exe_path(&repo) };
+            let exe = if package_tools().is_some() { game_dir_of(&cfg, &repo).join(if cfg!(windows) { "xc3_boot.exe" } else { "xc3_boot" }) } else { setup::exe_path(&repo) };
             Overview {
                 repo_dir: dump::fwd(&repo),
                 repo_ok: true,
@@ -673,7 +694,7 @@ fn upscaler_files(app: AppHandle, fsr_dir: String, dlss_dir: String) -> Result<U
     let cfg = load_config(&app);
     let repo = need_repo(&cfg)?;
     let game = game_dir_of(&cfg, &repo);
-    let exe = if package_tools().is_some() { game.join("xc2_boot.exe") } else { setup::exe_path(&repo) };
+    let exe = if package_tools().is_some() { game.join(if cfg!(windows) { "xc3_boot.exe" } else { "xc3_boot" }) } else { setup::exe_path(&repo) };
     let mut fsr = upscaler_dirs(&fsr_dir, "fsr3", &game, &exe);
     for d in upscaler_dirs(&fsr_dir, "fsr", &game, &exe) {
         if !fsr.contains(&d) {
@@ -1316,7 +1337,7 @@ fn game_run_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let cfg = load_config(app);
     let repo = need_repo(&cfg)?;
     let game = game_dir_of(&cfg, &repo);
-    let exe = if package_tools().is_some() { game.join("xc2_boot.exe") } else { setup::exe_path(&repo) };
+    let exe = if package_tools().is_some() { game.join(if cfg!(windows) { "xc3_boot.exe" } else { "xc3_boot" }) } else { setup::exe_path(&repo) };
     Ok(exe.parent().map(|d| d.to_path_buf()).unwrap_or(game))
 }
 
@@ -1736,7 +1757,8 @@ mod tests {
         fs::create_dir_all(dir.join("tools/python")).unwrap();
         fs::write(dir.join("tools/python/python.exe"), b"x").unwrap();
         fs::write(dir.join("runtime/xc2_rt.dll"), b"rt").unwrap();
-        fs::write(dir.join("engine/xc2_setup.py"), b"pass").unwrap();
+        // the engine the migration path looks for: one that declares --migrate-layout
+        fs::write(dir.join("engine/xc3_setup.py"), b"# --migrate-layout").unwrap();
         if let Some(v) = version {
             fs::write(dir.join("PAYLOAD-VERSION"), v).unwrap();
         }
@@ -1997,7 +2019,7 @@ mod tests {
         // a half-unpacked zip: tools/python is there, the engine script is not, so it is not a package that can be moved in
         let root = tmp_root("no-engine");
         put_payload(&root, Some("0.3.2"));
-        fs::remove_file(root.join("engine/xc2_setup.py")).unwrap();
+        fs::remove_file(root.join("engine/xc3_setup.py")).unwrap();
         let app = app_dir(&root);
         put_payload(&app, None);
         put_app_marker(&app, "0.3.1");

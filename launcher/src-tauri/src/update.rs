@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Updates of the release package from inside the launcher: asks GitHub for the latest release, downloads its package for this
-//! platform (XC2-package-dist-*.zip) with curl (Windows' own curl.exe), checks it against the SHA-256 digest GitHub lists for
+//! platform (xc3-ns2-windows-x64.zip) with curl (Windows' own curl.exe), checks it against the SHA-256 digest GitHub lists for
 //! the asset, unpacks it with tar (Windows' own tar.exe) and moves the new files over the install folder. Everything the old
 //! package had is moved to update/old first and moved back if any step fails.
-//! The player's files (xc2_boot.exe, nxrt.ini, controls.ini, save/, shader_cache/, logs) are not in the zip and stay as they are.
-//! Afterwards `rebuild_needed` checks whether xc2_boot.exe is missing or the hook tables / stub sources changed.
+//! The player's files (xc3_boot.exe, nxrt.ini, controls.ini, save/, shader_cache/, logs) are not in the zip and stay as they are.
+//! Afterwards `rebuild_needed` checks whether xc3_boot.exe is missing or the hook tables / stub sources changed.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -18,18 +18,31 @@ use std::time::Duration;
 /// The GitHub repository whose releases the launcher follows. FEFW_UPDATE_REPO at build time: a fork's launcher follows the fork.
 pub const REPO: &str = match option_env!("FEFW_UPDATE_REPO") {
     Some(r) => r,
-    None => "weile10000/xc2-ns2-recomp",
+    None => "oakosb/xc3-ns2-recomp",
 };
 /// FEFW_BUILD_ID at build time: the release tag this launcher was built for (a fork tagging its releases by commit). Any other
 /// latest release then counts as newer, as tags like that have no order.
 pub const BUILD_ID: Option<&str> = option_env!("FEFW_BUILD_ID");
 /// The release asset for this platform, and files a downloaded package must have.
+///
+/// These must match what the release workflow actually publishes: `xc3-ns2-windows-x64.zip` (with its payload under
+/// `app/`, so `app/engine/xc3_setup.py` and `app/tools/python/python.exe`) and the Linux `xc3-launcher-*.AppImage`. The
+/// names were the XC2 ones, so a self-update looked for an asset the release never produces and found nothing.
 #[cfg(windows)]
-const PACKAGE: (&str, &str, [&str; 4]) = (".zip", "Windows", ["xc2-launcher.exe", "runtime/xc2_rt.dll", "engine/xc2_setup.py", "tools/python/python.exe"]);
+const PACKAGE: (&str, &str, [&str; 4]) = (
+    ".zip",
+    "Windows",
+    ["app/engine/xc3_setup.py", "app/tools/python/python.exe", "app/runtime/libnxrt.a", "app/runtime/xc3_boot.obj"],
+);
 #[cfg(not(windows))]
-const PACKAGE: (&str, &str, [&str; 4]) =
-    ("-linux-x64.tar.gz", "Linux", ["xc2-launcher.AppImage", "runtime/xc2_rt.dll", "engine/xc2_setup.py", "tools/python/bin/python3"]);
-const AGENT: &str = "xc2-launcher";
+const PACKAGE: (&str, &str, [&str; 4]) = (
+    "-linux-x64.AppImage",
+    "Linux",
+    ["xc3-launcher.AppImage", "runtime/libnxrt.a", "engine/xc3_setup.py", "tools/python/bin/python3"],
+);
+const AGENT: &str = "xc3-launcher";
+/// The prefix the release gives its portable package asset name.
+const PACKAGE_PREFIX: &str = "xc3-ns2-windows-x64";
 const CURL: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
 const TAR: &str = if cfg!(windows) { "tar.exe" } else { "tar" };
 /// The launcher's working folder inside the install folder: downloads, the unpacked package, the previous version's files.
@@ -106,9 +119,14 @@ fn parse_release(v: &serde_json::Value) -> Release {
     let version = tag.trim_start_matches(['v', 'V']).to_string();
     let assets = v["assets"].as_array().cloned().unwrap_or_default();
     let none = serde_json::Value::Null;
+    // PACKAGE.0 is the suffix this platform downloads ("-linux-x64.AppImage" on Linux, ".zip" on Windows). The portable
+    // package is preferred by name, then any asset with the suffix - an older release that renamed the package still
+    // offers something this build can install. Windows also accepts the .zip when its own suffix is in play.
+    let suffix_ok = |n: &str| n.ends_with(PACKAGE.0) || (cfg!(windows) && n.ends_with(".zip"));
     let zip = assets
         .iter()
-        .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("XC2-package-dist-") && n.ends_with(PACKAGE.0)))
+        .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with(PACKAGE_PREFIX) && suffix_ok(n)))
+        .or_else(|| assets.iter().find(|a| a["name"].as_str().is_some_and(suffix_ok)))
         .unwrap_or(&none);
     let digest = zip["digest"].as_str().unwrap_or_default();
     Release {
@@ -401,7 +419,11 @@ fn top_level_runtime_files(dir: &Path) -> Vec<(String, PathBuf)> {
         if !p.is_file() {
             continue;
         }
-        if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll") || x.eq_ignore_ascii_case("map")) {
+        // Everything the payload's runtime/ carries. XC3 links statically, so that is *.a and *.obj (plus *.map exports),
+        // not the *.dll of the XC2 build: filtering on "dll" alone synced nothing at all.
+        if !p.extension().is_some_and(|x| {
+            ["dll", "map", "a", "obj", "lib"].iter().any(|e| x.eq_ignore_ascii_case(e))
+        }) {
             continue;
         }
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
@@ -412,13 +434,13 @@ fn top_level_runtime_files(dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Syncs the payload's `app/runtime/*.dll` (and the runtime's `*.map`) next to an existing `game_dir/xc2_boot.exe`, backing up previous copies inside
+/// Syncs the payload's `app/runtime/*` (and the runtime's `*.map`) next to an existing `game_dir/xc3_boot.exe`, backing up previous copies inside
 /// `game_dir/.update-old-dlls` (same volume as `game_dir` so renames never fail across drives) and rolling back
 /// cleanly if any copy or rename fails. Player-added DLLs in `game_dir` are left untouched; only DLLs that previously
 /// shipped in `old_app/runtime/` (the payload the update replaced) and disappeared from `app/runtime/` are removed.
 /// The source is the payload root, the target is the install root: a DLL is only found beside the exe (#92 phase 2).
 fn sync_runtime_dlls(app: &Path, game_dir: &Path, old_app: &Path) -> Result<(), String> {
-    if !game_dir.join("xc2_boot.exe").is_file() {
+    if !game_dir.join("xc3_boot.exe").is_file() {
         return Ok(());
     }
     let runtime_dir = app.join("runtime");
@@ -501,8 +523,8 @@ fn sync_runtime_dlls(app: &Path, game_dir: &Path, old_app: &Path) -> Result<(), 
 
 /// The payload folders a package ships: the ones that live in <install>/app (#92 phase 2). Everything else a package
 /// carries (fonts/, upscalers/, voice_subtitles/, licenses/, locales/, the launcher, README.txt) stays at the root, next to
-/// xc2_boot.exe and the player's own files.
-pub const PAYLOAD_DIRS: [&str; 5] = ["runtime", "tools", "engine", "xc2", "third_party"];
+/// xc3_boot.exe and the player's own files.
+pub const PAYLOAD_DIRS: [&str; 5] = ["runtime", "tools", "engine", "xc3", "third_party"];
 
 fn is_payload_dir(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
@@ -628,7 +650,7 @@ fn restore_app(root_app: &Path, old_app: &Path, had_app: bool) {
 /// only disk space then.
 pub(crate) fn drop_flat_payload(install: &Path) {
     let app = install.join("app");
-    if crate::payload_root(install) != app || !app.join("runtime").join("xc2_rt.dll").is_file() {
+    if crate::payload_root(install) != app || !app.join("engine").join("xc3_setup.py").is_file() {
         return; // app/ is not a complete payload: the flat copy may be the only one that works
     }
     for name in PAYLOAD_DIRS {
@@ -644,13 +666,13 @@ pub(crate) fn drop_flat_payload(install: &Path) {
 }
 
 /// Puts the new package `top` in place over `install` (#92 phase 2). A package has two kinds of file, so there are two halves:
-/// - its payload (runtime/, tools/, engine/, xc2/, third_party/) is assembled into `stage/app` and swapped in as one folder:
+/// - its payload (runtime/, tools/, engine/, xc3/, third_party/) is assembled into `stage/app` and swapped in as one folder:
 ///   <install>/app -> old/app, then stage/app -> <install>/app. A folder cannot be replaced file by file while anything holds
 ///   a handle under it; one rename each way can.
-/// - everything else it ships (xc2-launcher.exe, README.txt, RELEASE-NOTES.md, fonts/, licenses/, locales/) goes in file by
+/// - everything else it ships (xc3-launcher.exe, README.txt, RELEASE-NOTES.md, fonts/, licenses/, locales/) goes in file by
 ///   file, each old file first to `old`, and in the package's own root folders the files it no longer has.
-/// Anything else in the install folder (xc2_boot.exe, its DLLs, nxrt.ini, save/, shader_cache/, build/, mods/, work/) is left
-/// alone. When `xc2_boot.exe` already exists in `game_dir`, the payload's `runtime/*.dll` are also synced beside it. Any
+/// Anything else in the install folder (xc3_boot.exe, its DLLs, nxrt.ini, save/, shader_cache/, build/, mods/, work/) is left
+/// alone. When `xc3_boot.exe` already exists in `game_dir`, the payload's `runtime/*.dll` are also synced beside it. Any
 /// failure puts back what was already moved, the previous payload included. The running launcher can be moved too (Windows
 /// allows renaming a running exe; on Linux the running AppImage keeps its old file until it exits).
 pub fn install(install: &Path, top: &Path, old: &Path) -> Result<(), String> {
@@ -833,11 +855,11 @@ fn dir_changed(install: &Path, old_dir: &Path, rel_dir: &str, missing_or_list_re
 
 /// Whether the updated package requires running Set up again. When the package's manifest check is available,
 /// consults it directly so routine ABI-compatible `runtime/*.dll` updates already synced by `install()` do not
-/// trigger an unnecessary Set up. Otherwise falls back to comparing `xc2/`, `runtime/`, and the shader toolchain
+/// trigger an unnecessary Set up. Otherwise falls back to comparing `xc3/`, `runtime/`, and the shader toolchain
 /// against `update/old/` saved aside during `install()`.
 pub fn rebuild_needed(install: &Path, game_dir: &Path) -> (Option<bool>, String) {
-    if !game_dir.join("xc2_boot.exe").is_file() {
-        return (Some(true), "xc2_boot.exe is not built yet".into());
+    if !game_dir.join("xc3_boot.exe").is_file() {
+        return (Some(true), "xc3_boot.exe is not built yet".into());
     }
     if let Some(gate) = crate::setup::check_package_manifest_readonly(install, game_dir) {
         return if gate.ok {
@@ -853,7 +875,7 @@ pub fn rebuild_needed(install: &Path, game_dir: &Path) -> (Option<bool>, String)
     // the payload lives in app/ (#92 phase 2); install() saves the previous one aside under update/old/app, so these paths
     // work on both sides of the comparison
     for (rel_dir, list_reason) in [
-        ("app/xc2", "hook tables or stub sources changed"),
+        ("app/xc3", "hook tables or stub sources changed"),
         ("app/runtime", "runtime libraries changed"),
         ("app/tools/spirv_harness", "shader translator changed"),
         ("app/tools/shader-cache", "shader cache scripts changed"),
@@ -924,23 +946,23 @@ mod tests {
     #[test]
     fn install_replaces_package_files_only() {
         let (inst, top, old) = (tmp("i1"), tmp("t1"), tmp("o1").join("old"));
-        put(inst.join("app/runtime/xc2_rt.dll"), "old dll");
+        put(inst.join("app/runtime/libnxrt.a"), "old dll");
         put(inst.join("app/tools/a.py"), "old a");
         put(inst.join("app/tools/gone.py"), "stale");
         put(inst.join("nxrt.ini"), "player ini");
         put(inst.join("save/x"), "player save");
-        put(top.join("runtime/xc2_rt.dll"), "new dll");
+        put(top.join("runtime/libnxrt.a"), "new dll");
         put(top.join("tools/a.py"), "new a");
         put(top.join("tools/sub/b.py"), "new b");
         install(&inst, &top, &old).unwrap();
-        assert_eq!(get(inst.join("app/runtime/xc2_rt.dll")), "new dll");
+        assert_eq!(get(inst.join("app/runtime/libnxrt.a")), "new dll");
         assert_eq!(get(inst.join("app/tools/a.py")), "new a");
         assert_eq!(get(inst.join("app/tools/sub/b.py")), "new b");
         assert!(!inst.join("app/tools/gone.py").exists(), "a file the new payload does not have goes");
         assert_eq!(get(inst.join("nxrt.ini")), "player ini");
         assert_eq!(get(inst.join("save/x")), "player save");
         // the previous payload is kept whole for rebuild_needed
-        assert_eq!(get(old.join("app/runtime/xc2_rt.dll")), "old dll");
+        assert_eq!(get(old.join("app/runtime/libnxrt.a")), "old dll");
         assert_eq!(get(old.join("app/tools/gone.py")), "stale");
         // and nothing of the payload is at the root any more
         assert!(!inst.join("runtime").exists());
@@ -953,18 +975,18 @@ mod tests {
         put(inst.join("locales/zh.ini"), "the player's own zh");
         put(inst.join("locales/mine.ini"), "a table the player wrote");
         put(top.join("locales/zh.ini"), "the shipped zh");
-        put(top.join("runtime/xc2_rt.dll"), "new dll");
+        put(top.join("runtime/libnxrt.a"), "new dll");
         install(&inst, &top, &old).unwrap();
         // the shipped table does not overwrite the copy already there
         assert_eq!(get(inst.join("locales/zh.ini")), "the player's own zh");
         // and a table only the player has is not treated as stale
         assert_eq!(get(inst.join("locales/mine.ini")), "a table the player wrote");
-        assert_eq!(get(inst.join("app/runtime/xc2_rt.dll")), "new dll");
+        assert_eq!(get(inst.join("app/runtime/libnxrt.a")), "new dll");
 
         // with no copy there yet, the shipped table is put in place
         let (inst2, top2, old2) = (tmp("i4"), tmp("t4"), tmp("o4").join("old"));
         put(top2.join("locales/zh.ini"), "the shipped zh");
-        put(top2.join("runtime/xc2_rt.dll"), "new dll");
+        put(top2.join("runtime/libnxrt.a"), "new dll");
         install(&inst2, &top2, &old2).unwrap();
         assert_eq!(get(inst2.join("locales/zh.ini")), "the shipped zh");
     }
@@ -972,16 +994,16 @@ mod tests {
     #[test]
     fn install_rolls_back_on_failure() {
         let (inst, top, old) = (tmp("i2"), tmp("t2"), tmp("o2").join("old"));
-        put(inst.join("app/runtime/xc2_rt.dll"), "old dll");
+        put(inst.join("app/runtime/libnxrt.a"), "old dll");
         put(inst.join("app/tools/a.py"), "old a");
         put(inst.join("app/tools/gone.py"), "stale");
         put(inst.join("zz"), "a file where the new package has a folder");
-        put(top.join("runtime/xc2_rt.dll"), "new dll");
+        put(top.join("runtime/libnxrt.a"), "new dll");
         put(top.join("tools/a.py"), "new a");
         put(top.join("zz/inner"), "cannot go under a file");
         // zz is a file in the install but a folder in the package: zz/inner cannot be created, after the other files moved
         assert!(install(&inst, &top, &old).is_err());
-        assert_eq!(get(inst.join("app/runtime/xc2_rt.dll")), "old dll");
+        assert_eq!(get(inst.join("app/runtime/libnxrt.a")), "old dll");
         assert_eq!(get(inst.join("app/tools/a.py")), "old a");
         assert_eq!(get(inst.join("app/tools/gone.py")), "stale");
         assert_eq!(get(inst.join("zz")), "a file where the new package has a folder");
@@ -992,7 +1014,7 @@ mod tests {
         // #92 phase 2: the zip is flat, the install is not. The 5 payload folders end up in app/; fonts/, licenses/, the
         // launcher and every player file stay at the root.
         let (inst, top, old) = (tmp("flat-i"), tmp("flat-t"), tmp("flat-o").join("old"));
-        put(inst.join("xc2_boot.exe"), "exe");
+        put(inst.join("xc3_boot.exe"), "exe");
         put(inst.join("nxrt.ini"), "player ini");
         put(inst.join("shader_cache/spirv/code_1.spv"), "shader");
         put(inst.join("build/exefs-patched/main"), "patched");
@@ -1003,7 +1025,7 @@ mod tests {
         put(top.join("fonts/font.otf"), "font");
         put(top.join("licenses/LICENSE"), "license");
         put(top.join("voice_subtitles/en.json"), "{}");
-        put(top.join("xc2-launcher.exe"), "launcher v2");
+        put(top.join("xc3-launcher.exe"), "launcher v2");
         put(top.join("README.txt"), "readme v2");
         install(&inst, &top, &old).unwrap();
         for d in PAYLOAD_DIRS {
@@ -1015,23 +1037,23 @@ mod tests {
         assert_eq!(get(inst.join("fonts/font.otf")), "font", "fonts/ stays at the root");
         assert_eq!(get(inst.join("licenses/LICENSE")), "license");
         assert_eq!(get(inst.join("voice_subtitles/en.json")), "{}");
-        assert_eq!(get(inst.join("xc2-launcher.exe")), "launcher v2");
+        assert_eq!(get(inst.join("xc3-launcher.exe")), "launcher v2");
         assert_eq!(get(inst.join("README.txt")), "readme v2");
         assert_eq!(get(inst.join("nxrt.ini")), "player ini");
         assert_eq!(get(inst.join("shader_cache/spirv/code_1.spv")), "shader", "shader_cache/ never moves");
         assert_eq!(get(inst.join("build/exefs-patched/main")), "patched");
-        assert!(!inst.join("app/xc2_boot.exe").exists(), "the exe stays at the root: its DLLs are found beside it");
+        assert!(!inst.join("app/xc3_boot.exe").exists(), "the exe stays at the root: its DLLs are found beside it");
     }
 
     /// An install from before #92 phase 2: the payload is flat at the root, the player's files are next to it.
     fn flat_install(inst: &Path) {
-        put(inst.join("runtime/xc2_rt.dll"), "old dll");
+        put(inst.join("runtime/libnxrt.a"), "old dll");
         put(inst.join("runtime/xc2_rt.lib"), "old lib");
         put(inst.join("tools/python/python.exe"), "old python");
-        put(inst.join("engine/xc2_setup.py"), "old engine");
-        put(inst.join("xc2/sites/main.txt"), "old sites");
+        put(inst.join("engine/xc3_setup.py"), "old engine");
+        put(inst.join("xc3/sites/main.txt"), "old sites");
         put(inst.join("third_party/nxrecomp/x.h"), "old h");
-        put(inst.join("xc2_boot.exe"), "exe");
+        put(inst.join("xc3_boot.exe"), "exe");
         put(inst.join("nxrt.ini"), "player ini");
         put(inst.join("save/x.sav"), "save");
         put(inst.join("fonts/font.otf"), "font");
@@ -1047,23 +1069,24 @@ mod tests {
             put(top.join(format!("{d}/file.txt")), "new");
         }
         put(top.join("tools/python/python.exe"), "new python");
-        put(top.join("runtime/xc2_rt.dll"), "new dll");
-        put(top.join("xc2-launcher.exe"), "launcher v2");
+        put(top.join("runtime/libnxrt.a"), "new dll");
+        put(top.join("engine/xc3_setup.py"), "new engine");   // app/ only counts as complete with its engine
+        put(top.join("xc3-launcher.exe"), "launcher v2");
         install(&inst, &top, &old).unwrap();
 
         for d in PAYLOAD_DIRS {
             assert!(!inst.join(d).exists(), "the flat {d} the old install kept at the root must be gone");
         }
         assert_eq!(get(inst.join("app/tools/python/python.exe")), "new python");
-        assert_eq!(get(inst.join("app/runtime/xc2_rt.dll")), "new dll");
+        assert_eq!(get(inst.join("app/runtime/libnxrt.a")), "new dll");
         // and nothing the player owns was touched
         assert_eq!(get(inst.join("nxrt.ini")), "player ini");
         assert_eq!(get(inst.join("save/x.sav")), "save");
         assert_eq!(get(inst.join("fonts/font.otf")), "font");
         assert_eq!(get(inst.join("upscalers/fsr/x.dll")), "upscaler");
         assert_eq!(get(inst.join("shader_cache/spirv/code_1.spv")), "shader");
-        assert_eq!(get(inst.join("xc2-launcher.exe")), "launcher v2");
-        assert_eq!(get(inst.join("xc2_boot.exe")), "exe");
+        assert_eq!(get(inst.join("xc3-launcher.exe")), "launcher v2");
+        assert_eq!(get(inst.join("xc3_boot.exe")), "exe");
     }
 
     /// A running program whose image is inside the folder: Windows cannot delete a mapped file, so removing that folder
@@ -1091,7 +1114,7 @@ mod tests {
             put(top.join(format!("{d}/file.txt")), "new");
         }
         put(top.join("tools/python/python.exe"), "new python");
-        put(top.join("runtime/xc2_rt.dll"), "new dll");
+        put(top.join("runtime/libnxrt.a"), "new dll");
         // a program still running out of the old tools/ (a player's own tool, a scanner) keeps that folder
         let Some(mut held) = hold_image_in(&inst.join("tools")) else {
             eprintln!("skipped: no helper program could be started");
@@ -1105,30 +1128,30 @@ mod tests {
         assert!(inst.join("tools/held.exe").is_file(), "the folder that could not go is left for next time");
         assert!(!inst.join("runtime").exists(), "the folders after it still go");
         assert_eq!(get(inst.join("app/tools/python/python.exe")), "new python");
-        assert_eq!(get(inst.join("app/runtime/xc2_rt.dll")), "new dll");
+        assert_eq!(get(inst.join("app/runtime/libnxrt.a")), "new dll");
         assert_eq!(get(inst.join("nxrt.ini")), "player ini");
         let _ = fs::remove_dir_all(&inst);
     }
 
     #[test]
     fn install_syncs_runtime_dlls_beside_boot_exe_and_preserves_player_dlls() {
-        // 1) Separate game_dir with existing xc2_boot.exe: the payload's runtime/*.dll sync beside it, stale runtime DLL
+        // 1) Separate game_dir with existing xc3_boot.exe: the payload's runtime/*.dll sync beside it, stale runtime DLL
         //    removed, player-added DLL kept, and temp backup folder cleaned up.
         let (inst, game, top, old) = (tmp("sync-i1"), tmp("sync-g1"), tmp("sync-t1"), tmp("sync-o1").join("old"));
-        put(inst.join("app/runtime/xc2_rt.dll"), "rt-v1");
+        put(inst.join("app/runtime/libnxrt.a"), "rt-v1");
         put(inst.join("app/runtime/avcodec-62.dll"), "ff-old");
-        put(game.join("xc2_boot.exe"), "exe");
-        put(game.join("xc2_rt.dll"), "rt-v1");
+        put(game.join("xc3_boot.exe"), "exe");
+        put(game.join("libnxrt.a"), "rt-v1");
         put(game.join("avcodec-62.dll"), "ff-old");
         put(game.join("amd_fidelityfx_upscaler_vk.dll"), "player-fsr");
-        put(top.join("runtime/xc2_rt.dll"), "rt-v2");
+        put(top.join("runtime/libnxrt.a"), "rt-v2");
         put(top.join("runtime/xc2_rt.map"), "map-v2");
         put(top.join("runtime/avcodec-63.dll"), "ff-new");
         put(game.join("xc2_rt.map"), "map-v1");
 
         install_with_game_dir(&inst, &game, &top, &old).unwrap();
-        assert_eq!(get(inst.join("app/runtime/xc2_rt.dll")), "rt-v2");
-        assert_eq!(get(game.join("xc2_rt.dll")), "rt-v2");
+        assert_eq!(get(inst.join("app/runtime/libnxrt.a")), "rt-v2");
+        assert_eq!(get(game.join("libnxrt.a")), "rt-v2");
         // The map follows the DLL: an old map beside a new DLL is refused by the runtime, so it would show offsets.
         assert_eq!(get(game.join("xc2_rt.map")), "map-v2", "the runtime map is synced with its DLL");
         assert_eq!(get(game.join("avcodec-63.dll")), "ff-new");
@@ -1136,13 +1159,13 @@ mod tests {
         assert_eq!(get(game.join("amd_fidelityfx_upscaler_vk.dll")), "player-fsr", "player DLL must stay untouched");
         assert!(!game.join(".update-old-dlls").exists());
 
-        // 2) Fresh install without xc2_boot.exe: runtime/*.dll must NOT be copied to root yet.
+        // 2) Fresh install without xc3_boot.exe: runtime/*.dll must NOT be copied to root yet.
         let (inst2, top2, old2) = (tmp("sync-i2"), tmp("sync-t2"), tmp("sync-o2").join("old"));
-        put(inst2.join("app/runtime/xc2_rt.dll"), "rt-v1");
-        put(top2.join("runtime/xc2_rt.dll"), "rt-v2");
+        put(inst2.join("app/runtime/libnxrt.a"), "rt-v1");
+        put(top2.join("runtime/libnxrt.a"), "rt-v2");
         install(&inst2, &top2, &old2).unwrap();
-        assert_eq!(get(inst2.join("app/runtime/xc2_rt.dll")), "rt-v2");
-        assert!(!inst2.join("xc2_rt.dll").exists());
+        assert_eq!(get(inst2.join("app/runtime/libnxrt.a")), "rt-v2");
+        assert!(!inst2.join("libnxrt.a").exists());
     }
 
     #[test]
@@ -1150,20 +1173,20 @@ mod tests {
         // A handle under app/ (the running launcher's own loaded files are one) keeps Windows from renaming the folder.
         // The root files were already replaced by then: they have to go back too.
         let (inst, top, old) = (tmp("sw-i"), tmp("sw-t"), tmp("sw-o").join("old"));
-        put(inst.join("app/runtime/xc2_rt.dll"), "old dll");
+        put(inst.join("app/runtime/libnxrt.a"), "old dll");
         put(inst.join("app/tools/a.py"), "old a");
-        put(inst.join("xc2-launcher.exe"), "launcher v1");
-        put(top.join("runtime/xc2_rt.dll"), "new dll");
+        put(inst.join("xc3-launcher.exe"), "launcher v1");
+        put(top.join("runtime/libnxrt.a"), "new dll");
         put(top.join("tools/a.py"), "new a");
-        put(top.join("xc2-launcher.exe"), "launcher v2");
+        put(top.join("xc3-launcher.exe"), "launcher v2");
 
         let held = fs::File::open(inst.join("app/tools/a.py")).unwrap();
         assert!(install(&inst, &top, &old).is_err());
         drop(held);
 
         assert_eq!(get(inst.join("app/tools/a.py")), "old a", "the previous payload must still be there");
-        assert_eq!(get(inst.join("app/runtime/xc2_rt.dll")), "old dll");
-        assert_eq!(get(inst.join("xc2-launcher.exe")), "launcher v1", "the root files must be put back");
+        assert_eq!(get(inst.join("app/runtime/libnxrt.a")), "old dll");
+        assert_eq!(get(inst.join("xc3-launcher.exe")), "launcher v1", "the root files must be put back");
         assert!(!old.join("app").exists(), "the previous payload must not be left in update/old");
     }
 
@@ -1175,7 +1198,7 @@ mod tests {
         put(inst.join("app/tools/old-only.py"), "only in v1");
         put(inst.join("app/tools/a.py"), "a-v1");
         put(inst.join("app/runtime/z_fail.dll"), "z-v1");
-        put(game.join("xc2_boot.exe"), "exe");
+        put(game.join("xc3_boot.exe"), "exe");
         put(game.join("z_fail.dll"), "z-v1");
         // Block z_fail.dll staging: the sync fails after the swap
         put(game.join(".z_fail.dll.upd-new/blocker"), "dir-blocker");
@@ -1198,21 +1221,21 @@ mod tests {
         // the source is app/runtime, not a runtime/ folder at the root: an install that still has one (from before the
         // migration) must not have its stale copy synced beside the exe
         let (inst, game, top, old) = (tmp("src-i"), tmp("src-g"), tmp("src-t"), tmp("src-o").join("old"));
-        put(inst.join("app/runtime/xc2_rt.dll"), "rt-v1");
+        put(inst.join("app/runtime/libnxrt.a"), "rt-v1");
         put(inst.join("app/runtime/gone-63.dll"), "ff-old");
-        put(inst.join("runtime/xc2_rt.dll"), "rt-v0-residue");
-        put(game.join("xc2_boot.exe"), "exe");
-        put(game.join("xc2_rt.dll"), "rt-v1");
+        put(inst.join("runtime/libnxrt.a"), "rt-v0-residue");
+        put(game.join("xc3_boot.exe"), "exe");
+        put(game.join("libnxrt.a"), "rt-v1");
         put(game.join("gone-63.dll"), "ff-old");
-        put(top.join("runtime/xc2_rt.dll"), "rt-v2");
+        put(top.join("runtime/libnxrt.a"), "rt-v2");
         put(top.join("runtime/new-64.dll"), "ff-new");
 
         install_with_game_dir(&inst, &game, &top, &old).unwrap();
-        assert_eq!(get(game.join("xc2_rt.dll")), "rt-v2", "the DLL beside the exe comes from app/runtime");
+        assert_eq!(get(game.join("libnxrt.a")), "rt-v2", "the DLL beside the exe comes from app/runtime");
         assert_eq!(get(game.join("new-64.dll")), "ff-new");
         assert!(!game.join("gone-63.dll").exists(), "a DLL the new payload no longer ships goes");
-        assert_eq!(get(inst.join("app/runtime/xc2_rt.dll")), "rt-v2");
-        assert_eq!(get(inst.join("runtime/xc2_rt.dll")), "rt-v0-residue", "the residue at the root is left alone");
+        assert_eq!(get(inst.join("app/runtime/libnxrt.a")), "rt-v2");
+        assert_eq!(get(inst.join("runtime/libnxrt.a")), "rt-v0-residue", "the residue at the root is left alone");
     }
 
     #[test]
@@ -1221,7 +1244,7 @@ mod tests {
         put(inst.join("app/runtime/a_ok.dll"), "a-v1");
         put(inst.join("app/runtime/z_fail.dll"), "z-v1");
         put(inst.join("app/tools/a.py"), "tool-v1");
-        put(game.join("xc2_boot.exe"), "exe");
+        put(game.join("xc3_boot.exe"), "exe");
         put(game.join("a_ok.dll"), "a-v1");
         put(game.join("z_fail.dll"), "z-v1");
         // Block z_fail.dll staging AFTER a_ok.dll has already been replaced, so we prove mid-sync rollback works.
@@ -1246,51 +1269,58 @@ mod tests {
                 "tag_name": "v0.2.3-draft",
                 "draft": true,
                 "prerelease": true,
-                "assets": [{"name": "XC2-package-dist-0.2.3.zip", "browser_download_url": "https://x/0.2.3.zip", "size": 10, "digest": "sha256:aa"}]
+                "assets": [{"name": "xc3-ns2-windows-x64-0.2.3.zip", "browser_download_url": "https://x/0.2.3.zip", "size": 10, "digest": "sha256:aa"}]
             },
             {
                 "tag_name": "v0.2.1",
                 "draft": false,
                 "prerelease": true,
-                "assets": [{"name": "XC2-package-dist-0.2.1.zip", "browser_download_url": "https://x/0.2.1.zip", "size": 20, "digest": "sha256:bb"}]
+                "assets": [{"name": "xc3-ns2-windows-x64-0.2.1.zip", "browser_download_url": "https://x/0.2.1.zip", "size": 20, "digest": "sha256:bb"}]
             },
             {
                 "tag_name": "v0.2.2",
                 "draft": false,
                 "prerelease": true,
                 "assets": [
-                    {"name": "xc2-launcher-0.2.2-src.zip", "browser_download_url": "https://x/src.zip", "size": 1, "digest": "sha256:cc"},
-                    {"name": "XC2-package-dist-0.2.2.zip", "browser_download_url": "https://x/0.2.2.zip", "size": 30, "digest": "sha256:dd"}
+                    {"name": "xc3-launcher-0.2.2-src.zip", "browser_download_url": "https://x/src.zip", "size": 1, "digest": "sha256:cc"},
+                    {"name": "xc3-ns2-windows-x64-0.2.2.zip", "browser_download_url": "https://x/0.2.2.zip", "size": 30, "digest": "sha256:dd"},
+                    {"name": "xc3-launcher-0.2.2-linux-x64.AppImage", "browser_download_url": "https://x/0.2.2.AppImage", "size": 40, "digest": "sha256:ee"}
                 ]
             }
         ]);
         let rel = select_latest_release(&list).unwrap();
         assert_eq!(rel.version, "0.2.2");
-        assert_eq!(rel.asset_name, "XC2-package-dist-0.2.2.zip");
-        assert_eq!(rel.sha256, "dd");
+        // the platform picks its own asset: the portable zip on Windows, the AppImage on Linux
+        let (name, digest) = if cfg!(windows) {
+            ("xc3-ns2-windows-x64-0.2.2.zip", "dd")
+        } else {
+            ("xc3-launcher-0.2.2-linux-x64.AppImage", "ee")
+        };
+        assert_eq!(rel.asset_name, name);
+        assert_eq!(rel.sha256, digest);
     }
 
     #[test]
-    fn rebuild_needed_tracks_boot_exe_xc2_runtime_and_shader_harness() {
+    fn rebuild_needed_tracks_boot_exe_xc3_runtime_and_shader_harness() {
         let inst = tmp("rb1");
         let old = inst.join(WORK).join("old");
         // the payload lives in app/, on both sides: install() saves the previous one to update/old/app (#92 phase 2)
-        put(inst.join("app/xc2/sites/main.txt"), "same");
-        put(old.join("app/xc2/sites/main.txt"), "same");
-        put(inst.join("app/runtime/xc2_rt.dll"), "dll-v1");
-        put(old.join("app/runtime/xc2_rt.dll"), "dll-v1");
+        put(inst.join("app/xc3/sites/main.txt"), "same");
+        put(old.join("app/xc3/sites/main.txt"), "same");
+        put(inst.join("app/runtime/libnxrt.a"), "dll-v1");
+        put(old.join("app/runtime/libnxrt.a"), "dll-v1");
         put(inst.join("app/tools/spirv_harness/Ryujinx.Graphics.Shader.dll"), "tr-v1");
         put(old.join("app/tools/spirv_harness/Ryujinx.Graphics.Shader.dll"), "tr-v1");
         assert_eq!(rebuild_needed(&inst, &inst).0, Some(true));
-        put(inst.join("xc2_boot.exe"), "exe");
+        put(inst.join("xc3_boot.exe"), "exe");
         assert_eq!(rebuild_needed(&inst, &inst), (Some(false), String::new()));
 
         // Runtime DLL change must trigger Set up so the new DLL is synced / manifest-checked.
-        put(inst.join("app/runtime/xc2_rt.dll"), "dll-v2");
+        put(inst.join("app/runtime/libnxrt.a"), "dll-v2");
         let (need, why) = rebuild_needed(&inst, &inst);
         assert_eq!(need, Some(true));
-        assert!(why.contains("app/runtime/xc2_rt.dll"), "unexpected reason: {why}");
-        put(inst.join("app/runtime/xc2_rt.dll"), "dll-v1");
+        assert!(why.contains("app/runtime/libnxrt.a"), "unexpected reason: {why}");
+        put(inst.join("app/runtime/libnxrt.a"), "dll-v1");
 
         // Shader translator change (including Spv.Generator.dll / AmpereDecoder.dll) must trigger Set up;
         // debug-symbol .pdb changes must not.
@@ -1313,10 +1343,10 @@ mod tests {
         put(inst.join("app/tools/spirv_harness/Ryujinx.Graphics.Shader.dll"), "tr-v1");
 
         // Hook table change still triggers Set up.
-        put(inst.join("app/xc2/sites/main.txt"), "changed");
+        put(inst.join("app/xc3/sites/main.txt"), "changed");
         let (need, why) = rebuild_needed(&inst, &inst);
         assert_eq!(need, Some(true));
-        assert!(why.contains("app/xc2/sites/main.txt"), "unexpected reason: {why}");
+        assert!(why.contains("app/xc3/sites/main.txt"), "unexpected reason: {why}");
     }
 
     /// End to end against GitHub: FEFW_UPDATE_TEST_DIR = an unpacked older package.
@@ -1336,8 +1366,8 @@ mod tests {
         let run = Run { shared: &shared, install: install.clone(), game_dir: install.clone(), emit: &emit };
         let st = run.run(&rel).expect("update");
         println!("done: {} rebuild {:?} ({})", st.message, st.rebuild, st.rebuild_reason);
-        assert!(install.join("app/runtime/xc2_rt.dll").is_file() && install.join("app/engine/xc2_setup.py").is_file());
-        assert!(install.join("update/old/app/runtime/xc2_rt.dll").is_file());
+        assert!(install.join("app/runtime/libnxrt.a").is_file() && install.join("app/engine/xc2_setup.py").is_file());
+        assert!(install.join("update/old/app/runtime/libnxrt.a").is_file());
         cleanup(&install);
         assert!(!install.join("update/old").exists());
         // #92 phase 2, L1: the swapped-in payload says which version it is, so the next start can tell it from a zip the
@@ -1371,7 +1401,7 @@ mod tests {
     #[test]
     fn assemble_app_records_unknown_without_a_version_file() {
         let top = tmp("pv-t2");
-        put(top.join("runtime/xc2_rt.dll"), "new dll");
+        put(top.join("runtime/libnxrt.a"), "new dll");
         let app = assemble_app(&top).unwrap();
         assert_eq!(marker(&app)["version"], "unknown", "a package with no marker is not guessed at");
     }
@@ -1389,12 +1419,12 @@ mod tests {
     #[test]
     fn a_payload_marker_that_cannot_be_written_does_not_fail_the_assembly() {
         let top = tmp("pv-t4");
-        put(top.join("runtime/xc2_rt.dll"), "new dll");
+        put(top.join("runtime/libnxrt.a"), "new dll");
         put(top.join("PAYLOAD-VERSION"), "0.3.2");
         // a folder where the marker goes: fs::write cannot replace it, and the update must not care
         fs::create_dir_all(top.join("app/.payload")).unwrap();
         let app = assemble_app(&top).expect("a marker that cannot be written must not fail the assembly");
-        assert_eq!(get(app.join("runtime/xc2_rt.dll")), "new dll");
+        assert_eq!(get(app.join("runtime/libnxrt.a")), "new dll");
     }
 
     #[test]
