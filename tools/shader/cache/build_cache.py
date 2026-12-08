@@ -88,6 +88,58 @@ def read_manifest(path):
     return header, rows, (i_code, i_ctrl)
 
 
+def merge_into(dest, src, programs_dest=None, programs_src=None, block_dirs=None):
+    """Merge one extraction's output into another's, returning how many blocks were new.
+
+    A game keeps its shaders in several archives - XC3 has bf3.ard plus bf3_dlc0N.ard for each add-on - and
+    extract_embedded.py writes manifest.tsv and programs.bin for a single archive, truncating both. Extracting
+    each archive on its own and folding the results together here is far simpler than teaching every magic scan
+    about a second input. Rows are appended by block hash, so a block that two archives both contain is kept
+    once, and the block files themselves are expected to already share a folder (both extractions wrote there).
+    """
+    added = 0
+    if not os.path.exists(dest):
+        shutil.copyfile(src, dest)
+    else:
+        seen = set()
+        with open(dest, encoding="utf-8") as f:
+            f.readline()
+            for line in f:
+                p = line.split("\t")
+                if p:
+                    seen.add(p[0])
+        with open(dest, "a", encoding="utf-8") as out, open(src, encoding="utf-8") as f:
+            f.readline()                       # both manifests share extract_embedded.py's header
+            for line in f:
+                p = line.split("\t")
+                if p and p[0] not in seen:
+                    seen.add(p[0])
+                    out.write(line)
+                    added += 1
+
+    # programs.bin: MPRPRG01, u32 count, u32 pad, then count triples of (vs, fs, gs) hashes.
+    if programs_dest and programs_src and os.path.exists(programs_dest) and os.path.exists(programs_src):
+        import struct
+        with open(programs_dest, "rb") as f:
+            a = f.read()
+        with open(programs_src, "rb") as f:
+            b = f.read()
+        if a[:8] == b"MPRPRG01" and b[:8] == b"MPRPRG01":
+            na = struct.unpack_from("<I", a, 8)[0]
+            nb = struct.unpack_from("<I", b, 8)[0]
+            triples = lambda buf, n: [buf[16 + i * 24:16 + (i + 1) * 24] for i in range(n)]
+            have = set(triples(a, na))
+            extra = [t for t in triples(b, nb) if t not in have]
+            if extra:
+                merged = a[:8] + struct.pack("<I", na + len(extra)) + a[12:16] + \
+                         b"".join(triples(a, na)) + b"".join(extra)
+                tmp = programs_dest + ".tmp"
+                with open(tmp, "wb") as f:
+                    f.write(merged)
+                os.replace(tmp, programs_dest)
+    return added
+
+
 def run_stream(cmd, rep):
     """Run a child command, streaming progress lines live when not emitting JSON."""
     tail = collections.deque(maxlen=40)
@@ -122,7 +174,10 @@ def main(argv):
     ap = argparse.ArgumentParser(
         description="Translate extracted shader blocks and install them. "
                     "With --ard it runs the whole chain: index, extract, translate, install, pack.")
-    ap.add_argument("--ard", default="", help="bf2.ard: run the index and extraction stages first")
+    ap.add_argument("--ard", action="append", default=[], metavar="ARD",
+                    help="archive whose embedded shaders to extract: run the index and extraction stages first. "
+                         "Repeat for a game that keeps shaders in more than one (XC3: bf3.ard and bf3_dlc0N.ard); "
+                         "blocks found in more than one are kept once.")
     ap.add_argument("--work", default="", help="scratch folder for the chain (default: next to --cache)")
     ap.add_argument("--blocks", default="", help="folder written by extract_embedded.py")
     ap.add_argument("--cache", required=True, help="the spirv cache folder (xc2/build/boot/shader_cache/spirv)")
@@ -145,28 +200,54 @@ def main(argv):
     here = os.path.dirname(os.path.abspath(__file__))
     work = a.work or (os.path.join(os.path.dirname(os.path.abspath(a.cache)), "shader-cache-work"))
     if a.ard:
-        if not os.path.exists(a.ard):
-            rep.fail(EXIT_INPUT, "no archive at " + a.ard)
-            return EXIT_INPUT
+        for arch in a.ard:
+            if not os.path.exists(arch):
+                rep.fail(EXIT_INPUT, "no archive at " + arch)
+                return EXIT_INPUT
         os.makedirs(work, exist_ok=True)
-        tsv = os.path.join(work, "files.tsv")
-        rep.step("index", ard=a.ard)
-        rc, tail = run_stream([sys.executable, os.path.join(here, "ard_index.py"),
-                               "--ard", a.ard, "--out", tsv], rep)
-        if rc != 0:
-            rep.say(tail[-600:])
-            rep.fail(EXIT_INPUT, "the index step failed")
-            return EXIT_INPUT
         a.blocks = os.path.join(work, "blocks")
         programs_out = a.programs or os.path.join(os.path.dirname(os.path.abspath(a.cache)), "programs.bin")
-        rep.step("extract", ard=a.ard, out=a.blocks, jobs=a.jobs)
-        rc, tail = run_stream([sys.executable, os.path.join(here, "extract_embedded.py"),
-                               "--ard", a.ard, "--tsv", tsv, "--out", a.blocks,
-                               "--programs", programs_out, "--jobs", str(a.jobs)], rep)
-        if rc != 0:
-            rep.say(tail[-600:])
-            rep.fail(EXIT_INPUT, "the extraction step failed")
-            return EXIT_INPUT
+        for n, arch in enumerate(a.ard):
+            tsv = os.path.join(work, "files.tsv" if n == 0 else "files-%d.tsv" % n)
+            rep.step("index", ard=arch)
+            rc, tail = run_stream([sys.executable, os.path.join(here, "ard_index.py"),
+                                   "--ard", arch, "--out", tsv], rep)
+            if rc != 0:
+                rep.say(tail[-600:])
+                rep.fail(EXIT_INPUT, "the index step failed")
+                return EXIT_INPUT
+
+            if n == 0:
+                out_dir, programs_arg = a.blocks, programs_out
+            else:
+                # extract_embedded.py truncates manifest.tsv and programs.bin, so each later archive is
+                # extracted beside the first and folded into it afterwards.
+                out_dir = os.path.join(work, "blocks-%d" % n)
+                programs_arg = os.path.join(work, "programs-%d.bin" % n)
+                os.makedirs(out_dir, exist_ok=True)
+            rep.step("extract", ard=arch, out=out_dir, jobs=a.jobs)
+            rc, tail = run_stream([sys.executable, os.path.join(here, "extract_embedded.py"),
+                                   "--ard", arch, "--tsv", tsv, "--out", out_dir,
+                                   "--programs", programs_arg, "--jobs", str(a.jobs)], rep)
+            if rc != 0:
+                rep.say(tail[-600:])
+                rep.fail(EXIT_INPUT, "the extraction step failed")
+                return EXIT_INPUT
+
+            if n > 0:
+                added = merge_into(os.path.join(a.blocks, "manifest.tsv"),
+                                   os.path.join(out_dir, "manifest.tsv"),
+                                   programs_dest=programs_out, programs_src=programs_arg)
+                # The manifest names its block files without a folder, so the new ones have to sit beside the
+                # first archive's. They are small (a few KB each) and there are a few thousand at most.
+                copied = 0
+                for name in os.listdir(out_dir):
+                    if name.startswith(("code_", "ctrl_")) and name.endswith(".bin"):
+                        target = os.path.join(a.blocks, name)
+                        if not os.path.exists(target):
+                            shutil.copyfile(os.path.join(out_dir, name), target)
+                            copied += 1
+                rep.say("  %s: %d new block(s), %d file(s)" % (os.path.basename(arch), added, copied))
     if not a.blocks:
         rep.fail(EXIT_ARGS, "give --blocks, or --ard to run the whole chain")
         return EXIT_ARGS

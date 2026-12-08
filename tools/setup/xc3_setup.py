@@ -153,6 +153,22 @@ def build_shim_libs(zig: Path, dest: Path) -> list[Path]:
     return [dest] if made else []
 
 
+def shader_archives(romfs: Path) -> list[Path]:
+    """The archives whose embedded shaders go into the cache, base game first.
+
+    XC3 splits them: bf3.ard holds the base game's, and each add-on title has its own bf3_dlc0N.ard under
+    <romfs>/dlcNN/. Only the ones that exist are returned, so a dump without add-ons still works.
+    """
+    found = []
+    base = romfs / "bf3.ard"
+    if base.is_file():
+        found.append(base)
+    for dlc in sorted(romfs.glob("dlc[0-9]*")):
+        for ard in sorted(dlc.glob("bf3_dlc*.ard")):
+            found.append(ard)
+    return found or [romfs / "bf3.ard"]
+
+
 def find_harness(repo: Path) -> Path | None:
     is_win = os.name == "nt"
     exe = "spirv_harness.exe" if is_win else "spirv_harness"
@@ -615,17 +631,24 @@ def main() -> int:
             return "skipped (on-demand compilation)"
         cache_dir.mkdir(parents=True, exist_ok=True)
         pack_tool = shader_tool.parent / "pack.py"
+        # Every archive that holds shaders, not just the base game's. XC3 keeps the add-on shaders in their own
+        # bf3_dlc0N.ard (dlc04 alone is 2.7 GB and yields ~10,000 blocks), so indexing bf3.ard alone left the
+        # cache ~6,900 shaders short: the game compiled them on demand during play instead, and a handful were
+        # not extractable from any archive at all, which failed its first frames outright. Found on Windows,
+        # 2026-12-08, by comparing the 21,906 shaders setup produced with the 28,785 of a full cache.
+        archives = shader_archives(romfs)
         cmd = [
             sys.executable, "-u", str(shader_tool),
-            "--ard", str(romfs / "bf3.ard"),
             "--cache", str(cache_dir),
             "--harness", str(harness),
             "--no-val",
             "--jobs", str(min(jobs, 8)),
         ]
+        for ard in archives:
+            cmd += ["--ard", str(ard)]
         if pack_tool.is_file():
             cmd += ["--pack-tool", str(pack_tool), "--pack", str(pack_path)]
-        r.log("  translating XC3 shaders from bf3.ard...")
+        r.log("  translating XC3 shaders from %s..." % ", ".join(a.name for a in archives))
         if not args.dry_run:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             assert proc.stdout is not None
