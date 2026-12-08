@@ -412,9 +412,9 @@ class ModCheckAndIndexTests(unittest.TestCase):
         self.assertEqual(mod_check.norm("//Ma61a\\Cache/Texture/RK050"), "ma61a/cache/texture/rk050")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            ams = tmp / "atmosphere" / "contents" / "0100E95004038000" / "romfs"
+            ams = tmp / "atmosphere" / "contents" / "010074F013262000" / "romfs"
             ams.mkdir(parents=True)
-            self.assertEqual(mod_check.mod_root(tmp, "0100E95004038000"), ams)
+            self.assertEqual(mod_check.mod_root(tmp, "010074F013262000"), ams)
 
     def test_classify_all_statuses(self):
         with tempfile.TemporaryDirectory() as td:

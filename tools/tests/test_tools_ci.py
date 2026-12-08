@@ -78,7 +78,7 @@ class ShaderAndCiToolsTests(unittest.TestCase):
         self.assertFalse(check_invariants.check_private_not_tracked(["work/foo.txt", "README.md"])[0])
         self.assertTrue(check_invariants.check_private_not_tracked(["README.md", "docs/images/a.jpg"])[0])
         self.assertFalse(check_invariants.check_game_data(["foo/bf2.ard"])[0])
-        self.assertFalse(check_invariants.check_no_extension_exefs(["xc2/game/main"])[0])
+        self.assertFalse(check_invariants.check_no_extension_exefs(["game/main"])[0])
         self.assertTrue(check_invariants.check_top_level(["README.md", "docs/COMPATIBILITY.md", "tools/tests/a.py"])[0])
         self.assertFalse(check_invariants.check_top_level(["stray_file.txt"])[0])
 

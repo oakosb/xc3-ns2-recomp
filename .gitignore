@@ -59,3 +59,12 @@ __pycache__/
 dev/out/
 *.log
 *.log.prev
+
+# ---- dev/: local throughput helpers from the cutscene-perf work ----
+# Not part of the build: dev/run.sh is the one the docs use, and it stays tracked. These are kept on disk, and are
+# ignored until they are needed again so they cannot ride along in an unrelated commit.
+dev/ab.sh
+dev/band.py
+dev/bench.sh
+dev/profile.sh
+dev/scripts/bench-cutscene.nxs

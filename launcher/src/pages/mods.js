@@ -326,8 +326,8 @@ export async function render(el, ctx) {
           </div>
           <div class="mods-pills">
             <span class="chip ${enabledCount ? 'ok' : ''}">${icon('package')}<span>${esc(summary)}</span></span>
-            <span class="mod-bid-pill" title="${esc(t('mods.versionStrip', { bid: snapshot.main_build_id || '8BEF68ED1EEBC24B' }))}">
-              ${icon('info')}<span>3.0.1 · ${esc(snapshot.main_build_id || '8BEF68ED1EEBC24B')}</span>
+            <span class="mod-bid-pill" title="${esc(t('mods.versionStrip', { bid: snapshot.main_build_id || '—' }))}">
+              ${icon('info')}<span>3.0.0 · ${esc(snapshot.main_build_id || '—')}</span>
             </span>
           </div>
         </div>

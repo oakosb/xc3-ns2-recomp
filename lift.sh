@@ -20,7 +20,7 @@ OUT="$PROJECT/build/lift"
 JOBS="${JOBS:-$(nproc)}"
 
 die() { printf 'lift.sh: %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 FILTER=()
 while [ $# -gt 0 ]; do
@@ -63,6 +63,22 @@ want_module() {
     done
     return 1
 }
+
+# A filter that matches no module is a typo or a dump path passed where a module name belongs. Both used to exit 0
+# having lifted nothing, which reads exactly like a successful no-op lift: name the modules and refuse instead.
+if [ ${#FILTER[@]} -gt 0 ]; then
+    known=""
+    for spec in "${ALL_MODULES[@]}"; do
+        IFS=: read -r m _base _idx <<< "$spec"
+        known="$known $m"
+    done
+    for f in "${FILTER[@]}"; do
+        case " $known " in
+            *" $f "*) ;;
+            *) die "'$f' is not a module (want one of:$known). The dump directory is chosen with XC3_DUMP_DIR or XC3_EXEFS_DIR, not as an argument." ;;
+        esac
+    done
+fi
 
 mkdir -p "$OUT"
 SUMMARY="$OUT/SUMMARY.txt"

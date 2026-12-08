@@ -112,8 +112,21 @@ const SECTIONS = [
   {
     title: 'settings.sec.frameRate', icon: 'gauge', file: 'game',
     fields: [
-      // [xc2] fps: 0/30 keeps the 30 Hz cadence/cap; 60 is retail 3.0.1 native (recommended); 90/120 scale via dual-clock (experimental, cutscenes stay 60).
+      // NOT WIRED FOR XC3 — shown disabled on purpose, see below.
+      //
+      // This writes [xc2] fps, which rewrote XC2's own frame limiter (0 = the console's 30 Hz step, 60 = double the
+      // presents, 120 = quadruple). That rewrite lives in the XC2 boot path; this tree builds xc3ns2 + fefw, so
+      // nothing reads the key and the dropdown changed nothing. Its companions ([xc2] fps_interval, fps_follow,
+      // cutscene_fps) are absent from the tree entirely.
+      //
+      // What actually governs frame rate for the shipped game:
+      //   [xc3] unlocked_fps = 1   (default on) — hooks main+0x10d08 to feed wall-clock dt, 30/60 Hz pacing in cutscenes
+      //   [display] fps_limit      — the host-side cap the real control should write
+      //
+      // Option 2 (keep the frame-rate section useful) means replacing this select with an [display] fps_limit control.
+      // The strings are already written and currently unused: settings.fpsLimit.{label,hint,auto,unit}.
       { id: 'fps', type: 'select', label: 'settings.fps.label', sec: 'xc2', key: 'fps', def: '60',
+        disabled: true,
         options: [['0', 'settings.fps.native'], ['60', 'settings.fps.fps60'], ['90', 'settings.fps.fps90'], ['120', 'settings.fps.fps120']],
         normalize: (v) => {
           const s = String(v).trim();
@@ -121,7 +134,7 @@ const SECTIONS = [
           if (s === '90' || s === '120') return s;
           return '60';
         },
-        hint: 'settings.fps.hint' },
+        hint: 'settings.fps.notWired' },
       { id: 'vsync_cap', type: 'toggle', label: 'settings.vsyncCap.label', sec: 'latency', key: 'vsync_cap', def: '1',
         hint: 'settings.vsyncCap.hint' },
     ],
@@ -246,7 +259,9 @@ export async function render(el, ctx) {
   const dirtyFields = () => all.filter((f) => JSON.stringify(model[f.id]) !== orig[f.id]);
 
   // ----- markup -----
-  const dis = (f) => (exists[f.file] ? '' : 'disabled');
+  // A field with `disabled: true` is drawn but not usable: no file yet, or (for [xc2] fps) wired to
+  // nothing the shipped game reads. Keeping it visible and greyed beats hiding it while it is pending.
+  const dis = (f) => (f.disabled || !exists[f.file] ? 'disabled' : '');
   const CONTROL = {
     select: (f, x) => {
       const base = typeof f.options === 'function' ? f.options() : f.options;

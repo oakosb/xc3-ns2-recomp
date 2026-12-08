@@ -11,6 +11,10 @@ if (-not (Test-Path $dst)) { throw "no .git/hooks: is this a checkout? ($dst)" }
 Get-ChildItem $src -File | ForEach-Object {
     $target = Join-Path $dst $_.Name
     Copy-Item -LiteralPath $_.FullName -Destination $target -Force
+    # git silently ignores a hook it cannot execute, and Copy-Item does not carry the Unix mode bits, so a hook
+    # installed from a checkout that lost them would never run - with nothing printed to say why. Windows has no
+    # such mode, and git for Windows runs hooks without it.
+    if (-not $IsWindows) { & chmod 755 $target }
     Write-Host ("installed " + $_.Name)
 }
 Write-Host "hooks installed into $dst"

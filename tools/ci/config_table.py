@@ -22,7 +22,12 @@ BACKLOG = os.path.join(ROOT, "config", "undocumented.tsv")
 LAUNCHER_JS = os.path.join(ROOT, "launcher", "src", "pages", "settings.js")
 INI_TEMPLATE = os.path.join(ROOT, "config", "nxrt.ini.in")
 RUNTIME = os.path.join(ROOT, "third_party", "fefw-recomp", "runtime", "src")
-GAME = os.path.join(ROOT, "xc2", "src")   # the game-specific half reads its own keys ([xc2] fps and friends)
+# The per-title half of the runtime. It was never scanned, so the keys it owns ([xc3] unlocked_fps, the
+# [fefw] debug switches) could be read with no row on the page and --check still said ok.
+GAMES = os.path.join(ROOT, "third_party", "fefw-recomp", "runtime", "games")
+# The game-specific half of THIS tree. It used to point at xc2/src, which no longer exists: the walk
+# found nothing and every key xc3/src reads went unchecked ([xc3] ultrawide was missing from the table).
+GAME = os.path.join(ROOT, "xc3", "src")
 
 HEADER = "| Section | Key | Default | Environment variable | Read by | Meaning |"
 RULE = "|---|---|---|---|---|---|"
@@ -83,7 +88,7 @@ KEY_RE = re.compile(r'config_get_(?:str|int|bool|float)\(\s*"([a-z0-9_]+)"\s*,\s
 
 def code_keys():
     found = set()
-    for root in (RUNTIME, GAME):
+    for root in (RUNTIME, GAMES, GAME):
         found |= _keys_under(root)
     return found
 

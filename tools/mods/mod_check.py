@@ -111,7 +111,7 @@ def main(argv=None) -> int:
     ap.add_argument("--catalog", default=str(ROOT / "work" / "mods" / "assets.tsv"))
     ap.add_argument("--out", default=str(ROOT / "work" / "mods" / "mods-report.json"))
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
-    ap.add_argument("--app-id", default="0100E95004038000", help="the application id the emulator layouts are filed under")
+    ap.add_argument("--app-id", default="010074F013262000", help="the application id the emulator layouts are filed under")
     a = ap.parse_args(argv)
 
     mod = Path(a.mod)

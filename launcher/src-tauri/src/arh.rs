@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Read-only XC2 `bf2.arh` path-table decoder (matches runtime `fs_romfs.cpp`) and `common.bdat` table-count validator.
+//! Read-only `.arh` path-table decoder (matches runtime `fs_romfs.cpp`); prefers XC3's `bf3.arh`.
 //! Zero game data is embedded: everything is derived at runtime from the player's own `romfs-301/bf2.arh`.
 
-use flate2::read::ZlibDecoder;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub const NS2_COMMON_BDAT_TABLES: u32 = 926;
 const TRIE_XOR: u32 = 0x0C0C_ACAC;
-const XBC1_HEADER_LEN: usize = 0x30;
 
 #[derive(Clone, Default)]
 pub struct ArhIndex {
@@ -234,61 +230,9 @@ pub fn decode_arh_paths(arh: &[u8]) -> Vec<String> {
     out
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BdatCheck {
-    Ok { tables: u32, compressed: bool },
-    Mismatch { tables: u32, compressed: bool },
-    Invalid(String),
-}
-
-/// Validates a `common.bdat` file (plain BDAT or `xbc1`-wrapped zlib BDAT).
-/// NS2 3.0.1 has exactly 926 tables; NS1 2.1.0 has 844 and will crash on boot.
-pub fn inspect_common_bdat(path: &Path) -> BdatCheck {
-    let mut f = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) => return BdatCheck::Invalid(format!("cannot open common.bdat: {e}")),
-    };
-    let mut head = [0u8; XBC1_HEADER_LEN];
-    let n = match f.read(&mut head) {
-        Ok(n) => n,
-        Err(e) => return BdatCheck::Invalid(format!("cannot read common.bdat: {e}")),
-    };
-    if n < 8 {
-        return BdatCheck::Invalid("common.bdat is too small (< 8 bytes)".into());
-    }
-
-    if &head[..4] == b"xbc1" {
-        if n < XBC1_HEADER_LEN {
-            return BdatCheck::Invalid("truncated xbc1 header in common.bdat".into());
-        }
-        // Only decompress the first 8 bytes from the zlib stream after the 0x30-byte xbc1 header.
-        let mut dec = ZlibDecoder::new(f);
-        let mut raw = [0u8; 8];
-        if let Err(e) = dec.read_exact(&mut raw) {
-            return BdatCheck::Invalid(format!("failed to decompress xbc1 common.bdat: {e}"));
-        }
-        let tables = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        if tables == NS2_COMMON_BDAT_TABLES {
-            BdatCheck::Ok { tables, compressed: true }
-        } else {
-            BdatCheck::Mismatch { tables, compressed: true }
-        }
-    } else {
-        let tables = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-        if tables == NS2_COMMON_BDAT_TABLES {
-            BdatCheck::Ok { tables, compressed: false }
-        } else {
-            BdatCheck::Mismatch { tables, compressed: false }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::write::ZlibEncoder;
-    use flate2::Compression;
-    use std::io::Write;
 
     fn build_minimal_arh(path_str: &str) -> Vec<u8> {
         // Build a tiny 2-node trie for "/<first_char>" + tail "<rest>" -> entry 0.
@@ -351,38 +295,4 @@ mod tests {
         assert!(!idx.is_known_romfs_path("wrong/common.bdat", None));
     }
 
-    #[test]
-    fn validates_plain_and_xbc1_common_bdat() {
-        let dir = std::env::temp_dir().join(format!("xc2-arh-bdat-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let write_plain = |name: &str, tables: u32| -> PathBuf {
-            let p = dir.join(name);
-            let mut b = vec![0u8; 16];
-            b[0..4].copy_from_slice(&tables.to_le_bytes());
-            fs::write(&p, b).unwrap();
-            p
-        };
-        let write_xbc1 = |name: &str, tables: u32| -> PathBuf {
-            let p = dir.join(name);
-            let mut raw = vec![0u8; 32];
-            raw[0..4].copy_from_slice(&tables.to_le_bytes());
-            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(&raw).unwrap();
-            let comp = enc.finish().unwrap();
-            let mut out = vec![0u8; XBC1_HEADER_LEN];
-            out[0..4].copy_from_slice(b"xbc1");
-            out.extend_from_slice(&comp);
-            fs::write(&p, out).unwrap();
-            p
-        };
-
-        assert_eq!(inspect_common_bdat(&write_plain("ok.bdat", 926)), BdatCheck::Ok { tables: 926, compressed: false });
-        assert_eq!(inspect_common_bdat(&write_plain("ns1.bdat", 844)), BdatCheck::Mismatch { tables: 844, compressed: false });
-        assert_eq!(inspect_common_bdat(&write_xbc1("ok_xbc1.bdat", 926)), BdatCheck::Ok { tables: 926, compressed: true });
-        assert_eq!(inspect_common_bdat(&write_xbc1("ns1_xbc1.bdat", 844)), BdatCheck::Mismatch { tables: 844, compressed: true });
-
-        let _ = fs::remove_dir_all(&dir);
-    }
 }

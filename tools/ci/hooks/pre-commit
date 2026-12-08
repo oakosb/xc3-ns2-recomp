@@ -1,15 +1,23 @@
 #!/bin/sh
-# Refuse a commit that would publish something private.
+# Refuse a commit that would publish something private, break a project rule, or leave the docs out of step.
 #
 # Install with:  pwsh -File tools/ci/install-git-hooks.ps1
 #
-# Two layers, because "git add -f" bypasses .gitignore:
-#   1. the staged path list is checked directly (fast, and it is the exact thing being committed);
-#   2. tools/ci/check_invariants.py --hook runs the project rules.
+# The checks, cheapest first. All of them together cost about a third of a second, so there is no reason to pick.
+#   1. the staged path list, checked directly ("git add -f" bypasses .gitignore, so this is the one rule the checks
+#      below cannot see: they look at the working tree, this looks at exactly what is being committed);
+#   2. tools/ci/check_invariants.py --hook          the project rules (no game data, no private paths, one root shape);
+#   3. tools/ci/check_links.py                      every relative link in the tracked Markdown resolves;
+#   4. tools/ci/check_install_template.py           config/nxrt.ini.in still holds the documented defaults;
+#   5. tools/ci/check_play_settings.py              every controls.ini key written is one the runtime reads, and back;
+#   6. tools/ci/check_profiles.py                   config/profiles/*.ini agree with the switches a package launches with;
+#   7. tools/ci/config_table.py --check             config/keys.tsv, runtime/docs/CONFIG.md and the code agree.
 #
 # Bypass once with:  git commit --no-verify   (and then think about why you needed to)
 
-private_paths=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '^(docs/internal/|work/|xc2/game/|xc2/build/)' || true)
+# Keep this list equal to PRIVATE_PREFIXES in check_invariants.py. It used to carry the xc2/ trees, which no longer
+# exist, so the fast staged-path check matched nothing while the real dump and build output went unlisted here.
+private_paths=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '^(docs/internal/|work/|dev/out/|game/|build/)' || true)
 if [ -n "$private_paths" ]; then
     echo "commit refused: these staged paths must never be published:" >&2
     echo "$private_paths" | sed 's/^/    /' >&2
@@ -28,13 +36,37 @@ for cand in "$XC2_PYTHON" python3 python py; do
     fi
 done
 if [ -z "$py" ]; then
-    echo "pre-commit: no working python found; skipping the invariant check" >&2
+    echo "pre-commit: no working python found; skipping the project checks" >&2
     echo "            (set XC2_PYTHON to the interpreter the build uses)" >&2
     exit 0
 fi
 
-"$py" tools/ci/check_invariants.py --hook || {
+# refuse <what failed> [how to fix it ...]
+refuse() {
+    what="$1"; shift
     echo "" >&2
-    echo "commit refused: the project invariants do not hold (see above)" >&2
+    echo "commit refused: $what" >&2
+    for line in "$@"; do
+        echo "  $line" >&2
+    done
     exit 1
 }
+
+"$py" tools/ci/check_invariants.py --hook || refuse "the project invariants do not hold (see above)" \
+    "the rules are listed in docs/INVARIANTS.md"
+
+"$py" tools/ci/check_links.py || refuse "a relative link in the Markdown does not resolve (see above)" \
+    "fix the link, or add the file it names"
+
+"$py" tools/ci/check_install_template.py || refuse "config/nxrt.ini.in no longer matches the documented defaults (see above)" \
+    "an install template value changed without the reference table: update config/keys.tsv, then --emit"
+
+"$py" tools/ci/check_play_settings.py || refuse "a controls.ini key is written but never read, or the reverse (see above)" \
+    "add the key to the reader, to the F1 page, or to the check's allowed one-sided list with a reason"
+
+"$py" tools/ci/check_profiles.py || refuse "a dev profile disagrees with the switches a package launches with (see above)" \
+    "a profile may add dev-only keys; it must not contradict tools/setup/xc2_setup.py GAME_ENV"
+
+"$py" tools/ci/config_table.py --check || refuse "the config reference is out of step with the code (see above)" \
+    "changed a documented key?   $py tools/ci/config_table.py --emit     # rewrite docs/CONFIG.md" \
+    "added an undocumented key?  $py tools/ci/config_table.py --backlog  # record it, then document it"

@@ -13,6 +13,11 @@ diag	wait_sites
 diag	ww_stats	
 display	unpaced_loading	
 dlss	hot_file	
+fefw	step_csv	
+fefw	tw_hooks	
+fefw	tw_probe_off	
+fefw	tw_probe_vt	
+fefw	tw_probe_watch	
 fs	tag_textures	
 fs	trace_reads	
 fs	trace_stack_file	

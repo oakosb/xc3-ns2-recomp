@@ -13,17 +13,23 @@ All scripts resolve their paths relative to themselves (`os.path.dirname(__file_
 | `check_invariants.py` | the project rules: no private paths, no game data, ASCII build inputs, CRLF in .cmd files |
 | `check_links.py` | every relative link in the tracked markdown resolves |
 | `config_table.py` | keeps `config/keys.tsv`, `docs/CONFIG.md` and the code in step: `--emit` writes the page, `--check` fails on a new undocumented key |
-| `install-git-hooks.ps1` | copies `hooks/pre-commit` into `.git/hooks`; the hook runs the two checks above on every commit |
+| `check_install_template.py` | the 19 template values of `config/nxrt.ini.in` are the documented defaults |
+| `check_play_settings.py` | every `controls.ini` key the F1 page writes is one the runtime reads, and vice versa |
+| `check_profiles.py` | `config/profiles/*.ini` launches the game the way a package does |
+| `install-git-hooks.ps1` | copies `hooks/pre-commit` into `.git/hooks` and makes it executable. The hook refuses a commit with private staged paths, and runs every check on this page (`check_invariants --hook`, `check_links`, `check_install_template`, `check_play_settings`, `check_profiles`, `config_table --check`) — about a third of a second |
 | `hooks/pre-commit` | the hook itself (needs `python` on PATH) |
 
 ## setup/
 
 | file | what |
 |---|---|
-| `xc2_setup.py` | the first-run program: doctor, sources, runtime build, lift, link, ingest a `.nup` |
-| `doctor.ps1` | what this machine is missing, checked against `deps.lock.json`; `-Json` for the setup page |
-| `check-env.ps1` | whether the toolchain is complete, and repairs the Python packages it can copy locally |
-| `deps.lock.json` | the pinned external sources and their hashes |
+| `xc3_setup.py` | **the first-run program for XC3**: doctor, ingest, lift, link, shaders, prepare, done |
+| `xc2_setup.py` | the upstream XC2 engine, kept because `tools/tests/test_setup_manifest.py` exercises it |
+| `doctor.ps1` | XC2-era: what this machine is missing, checked against `deps.lock.json` |
+| `check-env.ps1` | XC2-era: whether the toolchain is complete, and repairs the Python packages it can copy locally |
+| `deps.lock.json` | XC2-era: the pinned external sources and their hashes |
+
+[setup/README.md](setup/README.md) has the step table and the `status.json` contract.
 
 ## shader/
 
@@ -49,7 +55,7 @@ With `NXRT_NVN_SPV_HOT` set (see `run\hot.cmd`) the replacement takes effect in 
 | file | what |
 |---|---|
 | `play.ps1` | starts the game from `config/profiles/<name>.ini`: paths, switches and frame rate are data, not set lines. `-Headless`, `-Fps`, `-Dump`, `-Shots`, `-Seconds` for scripted runs |
-| `config/profiles/dev.ini` | the 3.0.1 development build: exe, working directory, romfs/dlc, save, cache and the 20 switches |
+| `config/profiles/dev.ini` | the XC2-era 3.0.1 development build: exe, working directory, romfs/dlc, save, cache and the 20 switches. Kept as the reference profile `check_profiles.py` validates; XC3 is driven by `run.sh` / `install.sh` |
 | `play-301.cmd` | the 3.0.1 route: `-60` for 60 fps, `-headless`, `-dump` to collect shaders, language switches |
 | `play60-301.cmd` | the same at 60 fps, double-clickable |
 | `hot.cmd` | launch with shader hot-swap on |
@@ -96,7 +102,7 @@ The scale is `raw = PFM / 2.78`; a tonemapped PNG is not a number.
 | `symat.py` | address to `module!symbol+offset` (MOD0/.dynsym); `--dump` writes a symbol table |
 | `dis.py` | disassembles a range with `llvm-objdump` and labels `bl`/`b` targets |
 | `bdat_cols.py`, `bdat_table.py`, `bdat_scan.py` | bdat column names, one table, or a scan of an archive |
-| `ard_get.py` | extract a record from `bf2.ard` by name |
+| `ard_get.py` | extract a record from an `.ard` archive by name (XC3's is `bf3.ard`) |
 | `nup_extract.py` | list, verify or unpack a `.nup` package |
 
 ## prompts/

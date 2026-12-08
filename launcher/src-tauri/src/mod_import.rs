@@ -3,9 +3,9 @@
 //! Accepts folders, `.zip` (native pure-Rust via flate2), `.7z` (via Windows `tar.exe`), or single loose files
 //! (`.txt` cheats, `.ips`/`.pchtxt` ExeFS patches, `.bdat`/`.wismt` assets via `bf2.arh` lookup),
 //! strips wrapper folders, flattens Atmosphere layouts into `<mods>/<name>/{romfs,exefs,cheats}`,
-//! blocks empty packages & NS1 `common.bdat` (table count != 926), and returns actionable warnings.
+//! blocks empty packages, and returns actionable warnings.
 
-use crate::arh::{inspect_common_bdat, ArhIndex, BdatCheck, NS2_COMMON_BDAT_TABLES};
+use crate::arh::ArhIndex;
 use crate::mods::{build_id_matches, parse_cheat_text, parse_pchtxt_header_pub, ExefsTargetInfo};
 use flate2::read::DeflateDecoder;
 use serde::Serialize;
@@ -16,7 +16,16 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const DEFAULT_MAIN_BID_16: &str = "8BEF68ED1EEBC24B";
+/// First 16 hex chars of the dump's `main` build id, upper-case: the name Atmosphere gives a cheat file
+/// (`cheats/<BID>.txt`). Read from the loaded ExeFS, so an XC3 dump gets XC3's id instead of another title's.
+fn main_bid_16(exefs: &ExefsTargetInfo) -> String {
+    exefs
+        .build_ids
+        .get("main")
+        .map(|b| b.chars().take(16).collect::<String>().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::mods::XC3_MAIN_BID_16.to_string())
+}
 
 /// Top-level folder names that belong directly inside `romfs/` if a mod author omitted the `romfs/` wrapper.
 const ROMFS_ROOT_MARKERS: &[&str] = &[
@@ -349,14 +358,22 @@ fn import_switch_cheats_db_json(src: &Path, dst_cheats: &Path) -> Result<usize, 
     Ok(written)
 }
 
-fn copy_cheats_files(src_dir: &Path, dst_cheats: &Path) -> Result<usize, String> {
+fn copy_cheats_files(src_dir: &Path, dst_cheats: &Path, main_bid: &str) -> Result<usize, String> {
     let mut count = 0usize;
     let Ok(rd) = fs::read_dir(src_dir) else { return Ok(0) };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_file() && p.extension().and_then(|s| s.to_str()).map_or(false, |x| x.eq_ignore_ascii_case("txt")) {
+            // Atmosphere finds a cheat file by the build id in its name; a file without one is never loaded,
+            // so give it this dump's id the way the single-file import path does.
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let target = if stem.len() >= 16 && is_hex(stem) {
+                e.file_name()
+            } else {
+                std::ffi::OsString::from(format!("{main_bid}.txt"))
+            };
             fs::create_dir_all(dst_cheats).map_err(|err| format!("cannot create cheats/: {err}"))?;
-            fs::copy(&p, dst_cheats.join(e.file_name())).map_err(|err| format!("cannot copy cheat file: {err}"))?;
+            fs::copy(&p, dst_cheats.join(target)).map_err(|err| format!("cannot copy cheat file: {err}"))?;
             count += 1;
         }
     }
@@ -382,7 +399,7 @@ fn copy_exefs_files(src_dir: &Path, dst_exefs: &Path) -> Result<usize, String> {
     Ok(count)
 }
 
-fn copy_content_bucket(bucket: &Path, dst: &Path) -> Result<(), String> {
+fn copy_content_bucket(bucket: &Path, dst: &Path, main_bid: &str) -> Result<(), String> {
     if bucket.join("romfs").is_dir() {
         copy_dir_merge(&bucket.join("romfs"), &dst.join("romfs"))?;
     }
@@ -390,13 +407,13 @@ fn copy_content_bucket(bucket: &Path, dst: &Path) -> Result<(), String> {
         copy_exefs_files(&bucket.join("exefs"), &dst.join("exefs"))?;
     }
     if bucket.join("cheats").is_dir() {
-        copy_cheats_files(&bucket.join("cheats"), &dst.join("cheats"))?;
+        copy_cheats_files(&bucket.join("cheats"), &dst.join("cheats"), main_bid)?;
     }
     Ok(())
 }
 
 /// Normalizes an extracted/source directory into standard `<dst>/{romfs,exefs,cheats,mod.json}`.
-fn normalize_folder_into(src_root: &Path, dst: &Path) -> Result<(), String> {
+fn normalize_folder_into(src_root: &Path, dst: &Path, main_bid: &str) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
     let root = unwrap_nested_root(src_root);
 
@@ -433,7 +450,7 @@ fn normalize_folder_into(src_root: &Path, dst: &Path) -> Result<(), String> {
     }
 
     // 2. Direct standard directories (`romfs/`, `exefs/`, `cheats/`, `exefs_patches/`).
-    copy_content_bucket(&root, dst)?;
+    copy_content_bucket(&root, dst, main_bid)?;
     if root.join("exefs_patches").is_dir() {
         copy_exefs_files(&root.join("exefs_patches"), &dst.join("exefs"))?;
     }
@@ -448,7 +465,7 @@ fn normalize_folder_into(src_root: &Path, dst: &Path) -> Result<(), String> {
         if let Ok(rd) = fs::read_dir(&atm_contents) {
             for e in rd.flatten() {
                 if e.path().is_dir() {
-                    copy_content_bucket(&e.path(), dst)?;
+                    copy_content_bucket(&e.path(), dst, main_bid)?;
                 }
             }
         }
@@ -457,7 +474,7 @@ fn normalize_folder_into(src_root: &Path, dst: &Path) -> Result<(), String> {
     if let Ok(rd) = fs::read_dir(&contents) {
         for e in rd.flatten() {
             if e.path().is_dir() {
-                copy_content_bucket(&e.path(), dst)?;
+                copy_content_bucket(&e.path(), dst, main_bid)?;
             }
         }
     }
@@ -476,7 +493,7 @@ fn normalize_folder_into(src_root: &Path, dst: &Path) -> Result<(), String> {
             }
             if p.is_dir() {
                 if looks_like_title_id(&low) {
-                    copy_content_bucket(&p, dst)?;
+                    copy_content_bucket(&p, dst, main_bid)?;
                 } else if preserved_opt_roots.contains(&low) {
                     copy_dir_merge(&p, &dst.join(&name))?;
                 } else if ROMFS_ROOT_MARKERS.contains(&low.as_str()) {
@@ -497,7 +514,7 @@ fn normalize_folder_into(src_root: &Path, dst: &Path) -> Result<(), String> {
                             {
                                 name.clone()
                             } else {
-                                format!("{DEFAULT_MAIN_BID_16}.txt")
+                                format!("{main_bid}.txt")
                             };
                             fs::create_dir_all(dst.join("cheats")).map_err(|err| err.to_string())?;
                             fs::copy(&p, dst.join("cheats").join(target_name)).map_err(|err| err.to_string())?;
@@ -517,7 +534,7 @@ fn normalize_folder_into(src_root: &Path, dst: &Path) -> Result<(), String> {
 }
 
 /// Normalizes a single loose file (`.txt` cheat, `.ips`/`.pchtxt`, or `.bdat`/`.wismt`) into `<dst>`.
-fn normalize_single_file_into(src: &Path, dst: &Path, arh: Option<&ArhIndex>) -> Result<(), String> {
+fn normalize_single_file_into(src: &Path, dst: &Path, arh: Option<&ArhIndex>, main_bid: &str) -> Result<(), String> {
     let fname = src
         .file_name()
         .and_then(|s| s.to_str())
@@ -542,7 +559,7 @@ fn normalize_single_file_into(src: &Path, dst: &Path, arh: Option<&ArhIndex>) ->
             let target_name = if stem.len() >= 16 && is_hex(stem) {
                 fname
             } else {
-                format!("{DEFAULT_MAIN_BID_16}.txt")
+                format!("{main_bid}.txt")
             };
             fs::create_dir_all(dst.join("cheats")).map_err(|e| e.to_string())?;
             fs::copy(src, dst.join("cheats").join(target_name)).map_err(|e| e.to_string())?;
@@ -600,7 +617,6 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Runs pre-commit checks on normalized mod folder:
 /// - Hard blocks empty packages (no romfs/exefs/cheats files).
-/// - Hard blocks incompatible `common.bdat` (table count != 926, e.g. NS1 844).
 /// - Collects non-blocking warnings (unmatched Build ID, unmatched romfs paths, ExeFS rebuild reminder).
 fn validate_normalized_mod(
     dst: &Path,
@@ -627,23 +643,6 @@ fn validate_normalized_mod(
         );
     }
 
-    // Hard check: NS1 common.bdat (844 vs 926 tables)
-    for f in &romfs_files {
-        if f.file_name().and_then(|s| s.to_str()).map_or(false, |n| n.eq_ignore_ascii_case("common.bdat")) {
-            match inspect_common_bdat(f) {
-                BdatCheck::Ok { .. } => {}
-                BdatCheck::Mismatch { tables, .. } => {
-                    return Err(format!(
-                        "Incompatible common.bdat detected: found {tables} tables (NS2 3.0.1 requires {NS2_COMMON_BDAT_TABLES}; NS1 has 844). Importing an NS1 common.bdat will crash the game."
-                    ));
-                }
-                BdatCheck::Invalid(msg) => {
-                    return Err(format!("Invalid common.bdat: {msg}"));
-                }
-            }
-        }
-    }
-
     let mut warnings = Vec::new();
     let main_bid = exefs.build_ids.get("main").map(|s| s.as_str());
 
@@ -653,8 +652,9 @@ fn validate_normalized_mod(
         if let Some(bid) = main_bid {
             if !(stem.len() >= 16 && is_hex(stem) && bid.starts_with(&stem.to_ascii_lowercase())) {
                 warnings.push(format!(
-                    "Cheat file '{}' does not match 3.0.1 Build ID ({DEFAULT_MAIN_BID_16}): NS1 addresses will not work and may crash.",
-                    cf.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                    "Cheat file '{}' does not match the dump's main Build ID ({bid}): addresses from another build will not work and may crash.",
+                    cf.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                    bid = bid
                 ));
             }
         }
@@ -672,7 +672,7 @@ fn validate_normalized_mod(
         let matched = exefs.build_ids.values().any(|bid| build_id_matches(&patch_bid, bid));
         if !matched {
             warnings.push(format!(
-                "ExeFS patch '{fname}' does not match any 3.0.1 module Build ID ({DEFAULT_MAIN_BID_16})."
+                "ExeFS patch '{fname}' does not match any module Build ID of this dump."
             ));
         }
     }
@@ -718,7 +718,7 @@ fn ensure_mod_json(dst: &Path, display_name: &str, source_label: &str) {
     let obj = serde_json::json!({
         "name": display_name,
         "version": "",
-        "game": "3.0.1",
+        "game": crate::mods::SUPPORTED_GAME_VERSION,
         "source": source_label,
         "installed_at": ts,
     });
@@ -752,13 +752,14 @@ pub fn import_mod_source(
         ));
     }
 
+    let main_bid = main_bid_16(exefs);
     let stage_out = temp_stage_dir("norm")?;
     let mut extract_tmp: Option<PathBuf> = None;
 
     let res = (|| -> Result<ImportSummary, String> {
         let source_label = src.file_name().and_then(|s| s.to_str()).unwrap_or(&mod_name).to_string();
         if src.is_dir() {
-            normalize_folder_into(src, &stage_out)?;
+            normalize_folder_into(src, &stage_out, &main_bid)?;
         } else {
             let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
             match ext.as_str() {
@@ -766,16 +767,16 @@ pub fn import_mod_source(
                     let tmp = temp_stage_dir("zip")?;
                     extract_tmp = Some(tmp.clone());
                     extract_zip(src, &tmp)?;
-                    normalize_folder_into(&tmp, &stage_out)?;
+                    normalize_folder_into(&tmp, &stage_out, &main_bid)?;
                 }
                 "7z" => {
                     let tmp = temp_stage_dir("7z")?;
                     extract_tmp = Some(tmp.clone());
                     extract_7z_via_tar(src, &tmp)?;
-                    normalize_folder_into(&tmp, &stage_out)?;
+                    normalize_folder_into(&tmp, &stage_out, &main_bid)?;
                 }
                 _ => {
-                    normalize_single_file_into(src, &stage_out, arh)?;
+                    normalize_single_file_into(src, &stage_out, arh, &main_bid)?;
                 }
             }
         }
@@ -864,13 +865,13 @@ mod tests {
     }
 
     #[test]
-    fn imports_nested_atmosphere_zip_and_blocks_ns1_bdat_and_empty() {
+    fn imports_nested_atmosphere_zip_and_romfs_only_mod_and_blocks_empty() {
         let root = temp_stage_dir("imp-test").unwrap();
         let mods = root.join("mods");
         let mut exefs = ExefsTargetInfo::default();
         exefs.build_ids.insert(
             "main".into(),
-            "8bef68ed1eebc24bf7278040e63b83f6e417e2e2000000000000000000000000".into(),
+            "d93b70bcb9347c11c815f29b6f18bda0c4acbef1000000000000000000000000".into(),
         );
 
         // 1. Nested Atmosphere zip with wrapper dir + romfs + cheat
@@ -878,25 +879,25 @@ mod tests {
         make_test_zip(
             &zip_ok,
             &[
-                ("Wrapper/atmosphere/contents/0100E95004038000/romfs/ui/test.wilay", b"hello"),
-                ("Wrapper/atmosphere/contents/0100E95004038000/cheats/8BEF68ED1EEBC24B.txt", b"[Max Gold]\n04100000 00001234 0000FFFF\n"),
+                ("Wrapper/atmosphere/contents/010074F013262000/romfs/ui/test.wilay", b"hello"),
+                ("Wrapper/atmosphere/contents/010074F013262000/cheats/D93B70BCB9347C11.txt", b"[Max Gold]\n04100000 00001234 0000FFFF\n"),
             ],
         );
         let summary = import_mod_source(&mods, &zip_ok, &exefs, None, None).unwrap();
         assert_eq!(summary.folder, "CoolPack");
         assert!(mods.join("CoolPack/romfs/ui/test.wilay").is_file());
-        assert!(mods.join("CoolPack/cheats/8BEF68ED1EEBC24B.txt").is_file());
+        assert!(mods.join("CoolPack/cheats/D93B70BCB9347C11.txt").is_file());
         assert!(mods.join("CoolPack/mod.json").is_file());
 
-        // 2. NS1 common.bdat (844 tables) is hard-blocked
-        let ns1_dir = root.join("BadBdat");
-        fs::create_dir_all(ns1_dir.join("romfs/bdat")).unwrap();
-        let mut bad = vec![0u8; 16];
-        bad[0..4].copy_from_slice(&844u32.to_le_bytes());
-        fs::write(ns1_dir.join("romfs/bdat/common.bdat"), bad).unwrap();
-        let err = import_mod_source(&mods, &ns1_dir, &exefs, None, None).unwrap_err();
-        assert!(err.contains("844"), "expected 844 table error, got: {err}");
-        assert!(!mods.join("BadBdat").exists());
+        // 2. A romfs-only mod imports: XC3 has no common.bdat, so there is no table-count gate to reject it
+        let bdat_dir = root.join("BdatMod");
+        fs::create_dir_all(bdat_dir.join("romfs/bdat")).unwrap();
+        let mut bdat = vec![0u8; 16];
+        bdat[0..4].copy_from_slice(&844u32.to_le_bytes());
+        fs::write(bdat_dir.join("romfs/bdat/common.bdat"), bdat).unwrap();
+        let bdat_summary = import_mod_source(&mods, &bdat_dir, &exefs, None, None).unwrap();
+        assert_eq!(bdat_summary.folder, "BdatMod");
+        assert!(mods.join("BdatMod/romfs/bdat/common.bdat").is_file());
 
         // 3. Empty folder is hard-blocked
         let empty_dir = root.join("EmptyMod");
@@ -904,12 +905,12 @@ mod tests {
         fs::write(empty_dir.join("readme.txt"), b"just notes").unwrap();
         assert!(import_mod_source(&mods, &empty_dir, &exefs, None, None).is_err());
 
-        // 4. Single loose cheat .txt auto-placed into cheats/8BEF68ED1EEBC24B.txt
+        // 4. Single loose cheat .txt auto-placed into cheats/D93B70BCB9347C11.txt
         let loose_cheat = root.join("MyCheats.txt");
         fs::write(&loose_cheat, "[Inf HP]\n04100000 00000100 0000270F\n").unwrap();
         let s2 = import_mod_source(&mods, &loose_cheat, &exefs, None, None).unwrap();
         assert_eq!(s2.folder, "MyCheats");
-        assert!(mods.join("MyCheats/cheats/8BEF68ED1EEBC24B.txt").is_file());
+        assert!(mods.join("MyCheats/cheats/D93B70BCB9347C11.txt").is_file());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -933,7 +934,7 @@ mod tests {
         let mut exefs = ExefsTargetInfo::default();
         exefs.build_ids.insert(
             "main".into(),
-            "8bef68ed1eebc24bf7278040e63b83f6e417e2e2000000000000000000000000".into(),
+            "d93b70bcb9347c11c815f29b6f18bda0c4acbef1000000000000000000000000".into(),
         );
 
         let work = temp_stage_dir("real-samples").unwrap();
@@ -965,8 +966,8 @@ mod tests {
         println!("SNAPSHOT: {} mods, arh_loaded={}, main_bid={}", snap.mods.len(), snap.arh_loaded, snap.main_build_id);
         for m in &snap.mods {
             println!(
-                "  MOD {:26} empty={} matched_cheats={} unmatched_cheats={} bdat_err={:?}",
-                m.folder, m.empty, m.cheats.len(), m.unmatched_cheats, m.bdat_error
+                "  MOD {:26} empty={} matched_cheats={} unmatched_cheats={}",
+                m.folder, m.empty, m.cheats.len(), m.unmatched_cheats
             );
         }
 

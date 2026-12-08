@@ -31,7 +31,7 @@ def resolve_install_root(script_path):
     and the legacy flat / repo checkout layout (<install>\\tools\\report.py -> <install>).
     """
     parent = os.path.dirname(os.path.dirname(os.path.abspath(script_path)))
-    if os.path.basename(parent).lower() == "app" and not os.path.isfile(os.path.join(parent, "xc2_boot.exe")):
+    if os.path.basename(parent).lower() == "app" and not any(os.path.isfile(os.path.join(parent, n)) for n in ("xc3_boot.exe", "xc2_boot.exe")):
         outer = os.path.dirname(parent)
         if os.path.isdir(outer):
             return outer
@@ -73,8 +73,19 @@ def ini_language():
     return ""
 
 
+def game_exe(explicit=""):
+    """The game executable: the launcher's XC3 name, falling back to the XC2-era one an old install may still have."""
+    if explicit:
+        return explicit
+    for name in ("xc3_boot.exe", "xc3_boot", "xc2_boot.exe"):
+        cand = os.path.join(ROOT, name)
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(ROOT, "xc3_boot.exe")
+
+
 def run_game(args):
-    exe = args.exe or os.path.join(ROOT, "xc2_boot.exe")
+    exe = game_exe(args.exe)
     exefs = os.path.join(ROOT, "exefs")
     if not os.path.isfile(exe):
         sys.exit("no game executable at %s (run Set up first)" % exe)
@@ -104,7 +115,7 @@ def run_game(args):
     p = subprocess.Popen(argv, cwd=ROOT, env=env)
     # A frozen game never exits, and a report is worth most exactly then: stop when the log has not grown for --stall
     # seconds (a frozen render thread writes nothing), or after --seconds when one is given.
-    # Packaged xc2_boot.exe ignores --log and writes to <install>/nxrt.log, so watch both paths to avoid false 60 s kills.
+    # A packaged xc3_boot.exe ignores --log and writes to <install>/nxrt.log, so watch both paths to avoid false 60 s kills.
     stall = max(10, args.stall)
     last_size, last_change = -1, time.time()
     try:
@@ -137,7 +148,7 @@ def run_game(args):
 
 
 def newest_log(since=0.0):
-    """The newest log this run could have written. A release package's xc2_boot.exe is built from xc2_stub.cpp, which
+    """The newest log this run could have written. A release package's xc3_boot.exe is built from the boot stub, which
     forwards its arguments to the runtime and ignores --log, so the log lands where nxrt.ini says: <install>/nxrt.log.
     Looking only in work/logs made every report on a package install come out with an empty folder (issue #18)."""
     cands = []
@@ -218,7 +229,7 @@ def main():
     ap.add_argument("--seconds", type=int, default=0, help="stop the game this many seconds after it starts")
     ap.add_argument("--stall", type=int, default=60, help="stop when the log has not grown for this many seconds (a frozen game)")
     ap.add_argument("--from-log", default="", help="package this log instead of running the game")
-    ap.add_argument("--exe", default="", help="the game executable (default: <install>\\xc2_boot.exe)")
+    ap.add_argument("--exe", default="", help="the game executable (default: <install>\\xc3_boot.exe)")
     ap.add_argument("--no-validation", action="store_true", help="do not force NXRT_GFX_VALIDATION=1 (better for perf captures)")
     ap.add_argument("--no-zip", action="store_true")
     args = ap.parse_args()
@@ -238,7 +249,7 @@ def main():
         alt = newest_log(started)
         if not alt:
             sys.exit("the run wrote no log at all")
-        print("the game wrote its log to %s (a packaged xc2_boot.exe ignores --log): packaging that" % alt)
+        print("the game wrote its log to %s (a packaged xc3_boot.exe ignores --log): packaging that" % alt)
         log = alt
     with open(log, encoding="utf-8", errors="ignore") as f:
         lines = [l.rstrip("\n") for l in f]
@@ -274,7 +285,7 @@ def main():
             env_lines.append("  " + fl)
     else:
         env_lines.append("triage flags: none")
-    exe = args.exe or os.path.join(ROOT, "xc2_boot.exe")
+    exe = game_exe(args.exe)
     if os.path.isfile(exe):
         st = os.stat(exe)
         env_lines.append("exe        %s  %.1f MB  %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
@@ -304,7 +315,7 @@ def main():
     if exe_dir and exe_dir != ROOT:
         dump_dirs.append(exe_dir)
     ref_time = os.path.getmtime(log) if os.path.isfile(log) else started
-    for dname in ("xc2_boot_freeze.txt", "xc2_boot_crash.txt", "xc2_boot_devicelost.txt"):
+    for dname in ("xc3_boot_freeze.txt", "xc3_boot_crash.txt", "xc3_boot_devicelost.txt"):
         for d in dump_dirs:
             cand = os.path.join(d, dname)
             if not os.path.isfile(cand):
@@ -322,7 +333,7 @@ features.txt       the capability lines the driver reported
 device-lost.txt    anything that says the device went away (empty is good)
 environment.txt    the exe, the ini, the shader cache, the toolchain
 frame-times.csv    one line per presented frame (only with --headless)
-xc2_boot_*.txt     freeze / crash / device-lost dumps from the run (when generated)
+xc3_boot_*.txt     freeze / crash / device-lost dumps from the run (when generated)
 
 Attach the zip to the issue as-is. Nothing here is game data: it is the log, the settings and the timing.
 """ % stamp

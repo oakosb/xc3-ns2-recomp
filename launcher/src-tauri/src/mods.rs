@@ -18,10 +18,13 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 pub const APP_ID_DEFAULT: &str = "010074F013262000";
-pub const SUPPORTED_GAME_VERSION: &str = "3.0.1";
+pub const SUPPORTED_GAME_VERSION: &str = "3.0.0";
 const CHOICES_FILE: &str = ".mod_choices.json";
 const LAYERS_FILE: &str = ".mod_layers.tsv";
 const CHEATS_FILE: &str = ".cheats_enabled.tsv";
+/// First 16 hex chars of XC3 NS2 `main`'s build id (`D93B70BCB9347C11C815F29B6F18BDA0C4ACBEF1`, the NSO header
+/// at 0x40). Used only when the ExeFS cannot be read; a readable dump always supplies the real id.
+pub const XC3_MAIN_BID_16: &str = "D93B70BCB9347C11";
 const NSO_HDR_SIZE: usize = 0x100;
 
 #[derive(Serialize, Clone, Default)]
@@ -116,7 +119,6 @@ pub struct ModItem {
     pub meta_error: Option<String>,
     pub version_mismatch: bool,
     pub empty: bool,
-    pub bdat_error: Option<String>,
     pub unmatched_cheats: usize,
     pub unmatched_paths_count: usize,
     pub unmatched_paths_sample: Vec<String>,
@@ -961,42 +963,6 @@ fn count_unmatched_cheat_files(mod_dir: &Path, main_bid: Option<&str>) -> usize 
     unmatched
 }
 
-fn check_layers_common_bdat(layers: &[PathBuf]) -> Option<String> {
-    fn find_bdat(dir: &Path) -> Option<PathBuf> {
-        let Ok(rd) = fs::read_dir(dir) else { return None };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if let Some(hit) = find_bdat(&p) {
-                    return Some(hit);
-                }
-            } else if p.is_file()
-                && e.file_name().to_string_lossy().eq_ignore_ascii_case("common.bdat")
-            {
-                return Some(p);
-            }
-        }
-        None
-    }
-    for layer in layers {
-        if let Some(bdat) = find_bdat(layer) {
-            match crate::arh::inspect_common_bdat(&bdat) {
-                crate::arh::BdatCheck::Ok { .. } => {}
-                crate::arh::BdatCheck::Mismatch { tables, .. } => {
-                    return Some(format!(
-                        "common.bdat has {tables} tables (NS2 3.0.1 requires {}; NS1 has 844)",
-                        crate::arh::NS2_COMMON_BDAT_TABLES
-                    ));
-                }
-                crate::arh::BdatCheck::Invalid(msg) => {
-                    return Some(msg);
-                }
-            }
-        }
-    }
-    None
-}
-
 fn classify_mod_categories(
     romfs_paths: &HashSet<String>,
     has_archive: bool,
@@ -1207,7 +1173,6 @@ pub fn compute_snapshot(game_dir: &Path, exefs: &ExefsTargetInfo, vanilla_romfs:
         }
         let has_romfs = !my_paths.is_empty();
         let has_archive = active_layers.iter().any(|p| has_archive_content(p));
-        let bdat_error = check_layers_common_bdat(&active_layers);
 
         let mut unmatched_paths_count = 0usize;
         let mut unmatched_paths_sample = Vec::new();
@@ -1278,7 +1243,6 @@ pub fn compute_snapshot(game_dir: &Path, exefs: &ExefsTargetInfo, vanilla_romfs:
                 meta_error,
                 version_mismatch,
                 empty,
-                bdat_error,
                 unmatched_cheats,
                 unmatched_paths_count,
                 unmatched_paths_sample,
@@ -1388,7 +1352,7 @@ pub fn compute_snapshot(game_dir: &Path, exefs: &ExefsTargetInfo, vanilla_romfs:
                 ("off", "disabled")
             } else if item.empty {
                 ("red", "empty")
-            } else if item.bdat_error.is_some() || !has_effective_payload {
+            } else if !has_effective_payload {
                 ("red", "incompatible")
             } else if item.pending_rebuild || item.runtime_status.held_off {
                 ("yellow", "pending_rebuild")
@@ -1412,7 +1376,7 @@ pub fn compute_snapshot(game_dir: &Path, exefs: &ExefsTargetInfo, vanilla_romfs:
         .get("main")
         .map(|b| b.chars().take(16).collect::<String>().to_ascii_uppercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "8BEF68ED1EEBC24B".to_string());
+        .unwrap_or_else(|| XC3_MAIN_BID_16.to_string());
     let has_exefs_patched = game_dir.join("build").join("exefs-patched").join("m3_state.json").is_file();
 
     ModsSnapshot {

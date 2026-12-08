@@ -1,10 +1,11 @@
 # The recompiler patches
 
 `third_party/nxrecomp` is a **git-ignored checkout** of the upstream recompiler at the commit this build needs
-(`e7a5a54`; see [docs/BUILD.md](../../docs/BUILD.md) section 2 - do not `git clone` it, the upstream rewrote its
-history and the commit is no longer fetchable). This project changes that tree, and until these files existed those
-changes lived only in the checkout and reached other machines by **repacking the release tarball**: not reviewable,
-not diffable, not reproducible.
+(`e7a5a54`; see [docs/BUILD_AND_RUN.md](../../docs/BUILD_AND_RUN.md) section 1). `./install.sh` clones it from
+`NXRECOMP_URL` (default `https://github.com/niclasl/nxrecomp.git`), checks out that commit, and applies every patch
+below; `install.sh` is the offline-safe route because the pin lives in the script rather than in a moving branch.
+This project changes that tree, and until these files existed those changes lived only in the checkout and reached
+other machines by **repacking the release tarball**: not reviewable, not diffable, not reproducible.
 
 They are patch files now.
 
