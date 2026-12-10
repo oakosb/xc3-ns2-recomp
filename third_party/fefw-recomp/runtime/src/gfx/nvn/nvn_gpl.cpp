@@ -1042,6 +1042,30 @@ void gpl_prebuild(std::function<bool(GraphicsKey&, const ProgLayout*&)> resolve,
     g_cv.notify_one();
 }
 
+// [nvn] prewarm_gpl_parts (default TRUE): build all four library parts a key needs to link, not just the two that
+// preparation builds.
+//
+// A linked pipeline is four parts - vi_key (vertex input), pre_key (VS+GS+raster), fs_key (FS) and fo_key (colour
+// formats, blend, write mask, samples) - see gpl_link. Preparation and the prewarm worker only ever built pre and fs,
+// so vi and fo were compiled on the render thread the first time a key was drawn: that is the stutter when new
+// content streams in. Building all four here means a draw of a key that has been seen once only has to link it
+// (0.14-0.26 ms measured), which needs no driver compile at all.
+//
+// vi_key and fo_key are derived from the GraphicsKey, not from the program, so this space cannot be enumerated from
+// programs.bin - it is enumerated from the recorded keys instead, which is exactly what the prewarm queue is.
+void gpl_warm_parts(const GraphicsKey& key, const ProgLayout& layout) {
+    static const bool on = config_get_bool("nvn", "prewarm_gpl_parts", true);
+    if (!on || !gpl_active() || !link_eligible(key)) return;
+    StageModules sm;
+    if (!resolve_stage_modules(key, &sm) || !sm.m[0] || !sm.m[1]) return;
+    const RasterKey r = raster_of(key);
+    // render = false: this runs on a prewarm worker, so it neither boosts a thread nor counts as a draw.
+    get_part(vi_key(key), false, [&] { return build_vi(key); });
+    get_part(pre_key(sm, layout, r), false, [&] { return build_pre(sm.m[0], sm.m[2], layout, r); });
+    get_part(fs_key(sm, layout), false, [&] { return build_fs(sm.m[1], layout); });
+    get_part(fo_key(key), false, [&] { return build_fo(key); });
+}
+
 bool gpl_ready(const GraphicsKey& key, const ProgLayout& layout) {
     if (!g_on.load(std::memory_order_acquire) || !link_eligible(key)) return false;
     StageModules sm;

@@ -253,6 +253,10 @@ void gpl_program_bound(const ShaderInfo* const stages[6]);           // a comman
 void gpl_prebuild(std::function<bool(GraphicsKey&, const ProgLayout*&)> resolve, bool front);
 // True when the draw can link this key now: eligible, and its two shader parts are built.
 bool gpl_ready(const GraphicsKey& key, const ProgLayout& layout);
+// Build all four library parts a key needs to link (vi, pre, fs, fo), so a draw that has seen the key before only has
+// to link it. Call from a background thread. See gpl_warm_parts in nvn_gpl.cpp for why vi and fo are the ones that
+// used to be compiled at the draw.
+void gpl_warm_parts(const GraphicsKey& key, const ProgLayout& layout);
 void gpl_progress_log();                                             // one log line when something changed since the last call
 void gpl_stop();                                                     // stops the workers (before modules and layouts go)
 void gpl_shutdown();                                                 // destroys the parts (after the pipelines)

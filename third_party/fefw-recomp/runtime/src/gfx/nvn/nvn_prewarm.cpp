@@ -494,6 +494,11 @@ void worker_main() {
                 // usable response is to stop asking it to compile that key.
                 enter_build(j->digest);
                 p = build_graphics_pipeline(k, *pl);
+                // Also build the four library parts a draw needs to *link* this key. Preparation and this worker only
+                // ever built the pre and fs parts, so a draw's first use of a key compiled vi and fo itself, on the
+                // render thread - the stutter when new content streams in. Kept inside the breadcrumb so a driver
+                // fault on any of the four still names the key.
+                gpl_warm_parts(k, *pl);
                 leave_build(j->digest);
             }
         }
@@ -641,7 +646,16 @@ void prewarm_init() {
             NXLOG_W(kTag, "prewarm: %zu recorded key(s) skipped: they faulted the driver's compiler in an earlier run", skipped);
         g_stats.queued = boot ? g_recs.size() - skipped : 0;
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-        const int64_t want = config_get_int("nvn", "prewarm_threads", std::clamp<int64_t>(hw / 6, 1, 4));
+        const int64_t want_cfg = config_get_int("nvn", "prewarm_threads", std::clamp<int64_t>(hw / 6, 1, 4));
+        // At least one worker. With 0 the boot keys are still queued and draws still promote them ("moved ahead"),
+        // but nothing ever builds them, and the game ends up drawing nothing at all - measured: a run with
+        // prewarm_threads = 0 loaded 2708 keys, promoted 1388, built 0, took 0, and rendered a black screen at
+        // 59.8 fps with no draws for the whole session. A value that silently breaks rendering is worse than a slow
+        // one, so it is clamped rather than honoured.
+        const int64_t want = std::max<int64_t>(1, want_cfg);
+        if (want != want_cfg)
+            NXLOG_W(kTag, "prewarm: [nvn] prewarm_threads = %lld would queue keys with no worker to build them; using %lld",
+                    static_cast<long long>(want_cfg), static_cast<long long>(want));
         for (int64_t i = 0; i < want; ++i) g_workers.emplace_back(worker_main);
         g_saver = std::thread(saver_main);
         NXLOG_I(kTag, "prewarm: %zu recorded pipelines from %s, %zu worker threads; %s", g_recs.size(), g_path.c_str(), g_workers.size(),
