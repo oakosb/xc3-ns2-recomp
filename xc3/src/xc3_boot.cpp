@@ -267,12 +267,22 @@ int main(int argc, char **argv) {
     // Match XC3's deferred light-probe list writers by attachment format (R32G32_UINT list + R32_UINT mask)
     // rather than XC2's hardcoded 11-hash default list.
     if (!nxrt::config_has("nvn", "earlyz_fs")) nxrt::config_set("nvn", "earlyz_fs", "auto");
-    // XC3 binds a 100 MiB dynamic SSBO range in pool 0x218f5c1000 that exceeds mirror_capture's 64 MiB / 44 MiB chunk cap
-    // and escapes to live guest memory. Keep present_ahead = 0 by default so the guest CPU does not overwrite that live SSBO
-    // for frame N+1 while nvn-render is still replaying frame N (which caused black flashes, tearing, and camera jumping in cutscenes).
+    // XC3 binds a 100 MiB dynamic SSBO range in pool 0x218f5c1000 that used to exceed mirror_capture's 64 MiB / 44 MiB
+    // chunk cap and escape to live guest memory; present_ahead was then pinned to 0 so the guest CPU could not
+    // overwrite that live SSBO for frame N+1 while nvn-render was still replaying frame N (black flashes, tearing and
+    // camera jumping in cutscenes). With the 2 GiB pool mirror budget granted below, the copies need 1536 MiB and fit,
+    // so the SSBO is mirrored and the race is gone: "auto" is safe because it yields 1 only when mirror_capture is on,
+    // which is exactly the case that has the budget for it.
+    //
+    // It also costs nothing to be wrong about: present_ahead = auto gives 0 whenever mirror_capture is off. Measured on
+    // an Iris Xe (driver 32.0.101.7095, pool copies 2048 MiB, 1536 needed) at XC3 Captocorn Peak, same save:
+    //   present_ahead = 0    : 18.5-23.6 ms/frame (42-54 fps), present 8.79-11.05 ms - the game thread waits on the GPU
+    //   present_ahead = auto : 16.80 ms/frame (59.5 fps),   present 0.00-0.03 ms - the GPU overlaps the CPU replay
+    // MorpheusCode117's 0.0.2 enables the same default for game version 3.0.0 ("the game thread no longer waits on the
+    // GPU where the card has the video memory for it").
     if (!nxrt::config_has("nvn", "mirror_capture")) nxrt::config_set("nvn", "mirror_capture", "auto");
     if (!nxrt::config_has("nvn", "snapshot_instances")) nxrt::config_set("nvn", "snapshot_instances", "auto");
-    if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "0");
+    if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "auto");
     // Keep graphics-stage storage writes in the mirror copy (same as XC2 NS2): avoids ~70-115 MiB / 10 s GPU->CPU writeback.
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
     // Cap software VP9/AV1 decode threads to 2 by default: XC3 plays 4K VP9 video simultaneously with heavy 3D cutscenes,
