@@ -68,6 +68,7 @@ struct Entry {
     VkPipeline pipe = VK_NULL_HANDLE;
     void* owner = nullptr;      // the background thread building it (Windows thread handle), for the boost below
     std::atomic<bool> boosted{false};
+    uint64_t used = 0;          // g_libs_clock when a draw last took this part (eviction order)
 };
 
 std::mutex g_mu;
@@ -78,6 +79,23 @@ std::atomic<bool> g_discard{false};
 std::atomic<bool> g_prepare_cache{false};      // shader preparation keeps what it compiled in the pipeline cache file ([nvn] prepare_cache)
 std::atomic<uint64_t> g_prep_fast{0};          // shader preparation: parts that took under 2 ms (the driver found them in its cache)          // shader preparation: a part is thrown away as soon as it is made (the driver keeps what it compiled)
 std::unordered_map<std::string, Entry> g_libs;             // node based: a reference to an entry stays valid while others are added
+// [nvn] gpl_max_parts (default 20000; 0 = unbounded): how many pipeline parts are kept.
+//
+// Each entry is a live VkPipeline, and fast linking makes them cheap to build, so a session that walks
+// new ground accumulates thousands (8923 in one measured session) and nothing ever released them: the
+// footprint climbed from 12.0 GB to 14.4 GB against a 16 GB limit and the memory guard stopped the game.
+// Least-recently-used parts are dropped past the limit; a dropped part is rebuilt in ~0.2 ms if a draw
+// needs it again, which is far cheaper than the memory it holds.
+uint64_t g_libs_clock = 0;
+size_t gpl_max_parts() {
+    static const size_t n = [] {
+        const int64_t v = nxrt::config_get_int("nvn", "gpl_max_parts", 20000);
+        if (v > 0) NXLOG_I(kTag, "pipeline library parts: at most %lld kept ([nvn] gpl_max_parts; 0 = unbounded)", static_cast<long long>(v));
+        return static_cast<size_t>(v);
+    }();
+    return n;
+}
+void evict_parts_locked();   // defined below g_stats
 std::deque<std::function<void()>> g_exact_q;   // [nvn] gpl_async: parts a deferred draw needs, exactly as it needs them (first in line)
 std::unordered_set<std::string> g_exact_pending;
 // Async SPIR-V patching & vkCreateShaderModule offload: keyed by GraphicsKey::hash() with exact key comparison.
@@ -111,6 +129,30 @@ std::condition_variable g_up_cv;
 std::vector<std::thread> g_up_workers;
 int g_up_running = 0;
 GplStats g_stats;
+
+// [nvn] gpl_max_parts: drops least-recently-used parts past the limit. Caller holds g_mu. Only entries
+// that are built (state 2) are candidates: state 1 is a build in flight, and a draw may be waiting on it.
+void evict_parts_locked() {
+    const size_t cap = gpl_max_parts();
+    if (!cap || g_libs.size() <= cap) return;
+    const size_t want = g_libs.size() - cap;
+    std::vector<std::pair<uint64_t, std::string>> order;
+    order.reserve(g_libs.size());
+    for (const auto& kv : g_libs)
+        if (kv.second.state == 2) order.emplace_back(kv.second.used, kv.first);
+    if (order.empty()) return;
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    const size_t n = std::min(want, order.size());
+    for (size_t i = 0; i < n; ++i) {
+        auto it = g_libs.find(order[i].second);
+        if (it == g_libs.end()) continue;
+        // defer_destroy, not vkDestroyPipeline: a linker may be holding this part in its parts[4] array right
+        // now (gpl_link runs with g_mu released). Destroying it here would free a pipeline still in use.
+        if (VkPipeline old = it->second.pipe) defer_destroy([old] { vkDestroyPipeline(vkdev(), old, nullptr); });
+        g_libs.erase(it);
+        ++g_stats.parts_evicted;
+    }
+}
 uint64_t g_logged_sig = 0;
 int g_fail_streak = 0;
 int g_running = 0;                         // jobs being built by the workers right now
@@ -205,6 +247,11 @@ VkPipeline create_part(VkGraphicsPipelineCreateInfo& gi, const char* what) {
     const VkPipelineCache cache = g_discard.load(std::memory_order_relaxed)
                                       ? (prepare_to_disk ? pipeline_cache_handle() : VK_NULL_HANDLE)
                                       : pipeline_library_cache_handle();
+    // [nvn] gpl_log_parts: name the part before the driver sees it, so a fatal fault inside the call still says
+    // which part it was. The failure line below never runs when the driver faults, because the fault kills the
+    // thread rather than returning a VkResult.
+    static const bool log_parts = config_get_bool("nvn", "gpl_log_parts", false);
+    if (log_parts) NXLOG_I(kTag, "building part (%s), cache %s", what, cache != VK_NULL_HANDLE ? "on" : "off");
     const VkResult r = create_graphics_pipeline_tracked(vkdev(), cache, &gi, &p);
     if (r != VK_SUCCESS) {
         NXLOG_E(kTag, "pipeline part (%s) failed (%d)", what, static_cast<int>(r));
@@ -276,6 +323,11 @@ VkPipeline build_vi(const GraphicsKey& key) {
     bool seen[16] = {};
     for (uint32_t i = 0; i < key.attr_count && i < 16; ++i) {
         const KeyAttr& a = key.attr[i];
+        // a.binding indexes seen[] and binding_instance[], both 16 entries. A key built from live state masks
+        // it (& 15), but one restored from pipeline_keys.bin (nvn_prewarm.cpp stub_key) is memcpy'd straight
+        // in, so an out-of-range binding there reads past the end of a heap object: the 0xC0000374 heap
+        // corruption GPL hit within seconds whenever the key file was present. Drop the attribute instead.
+        if (a.binding >= 16) continue;
         va[nva++] = {a.location, a.binding, static_cast<VkFormat>(a.format), a.offset};
         if (!seen[a.binding]) {
             seen[a.binding] = true;
@@ -299,9 +351,17 @@ VkPipeline build_vi(const GraphicsKey& key) {
 }
 
 VkPipeline build_fo(const GraphicsKey& key) {
+    // Trim trailing VK_FORMAT_UNDEFINED attachments, exactly as build_graphics_pipeline does (nvn_pipeline.cpp).
+    // A key can report color_count greater than the number of formats it defines - 47 of 1143 recorded keys do -
+    // and passing VK_FORMAT_UNDEFINED as a colour attachment format is invalid usage that igc64 faults on. This
+    // path was missed when the whole-pipeline path was fixed, and it is the fragment-shader part of a library
+    // link, which is where the reported crash landed.
+    uint32_t cc = key.color_count > 8 ? 8 : key.color_count;
+    for (uint32_t i = 0; i < cc; ++i)
+        if (key.color_format[i] == 0) { cc = i; break; }
     VkPipelineColorBlendAttachmentState cba[8];
     VkFormat cf[8];
-    for (uint32_t i = 0; i < key.color_count && i < 8; ++i) {
+    for (uint32_t i = 0; i < cc; ++i) {
         cba[i] = {};
         cba[i].blendEnable = key.blend_enable[i] ? VK_TRUE : VK_FALSE;
         cba[i].srcColorBlendFactor = static_cast<VkBlendFactor>(key.blend_src_rgb[i]);
@@ -316,13 +376,13 @@ VkPipeline build_fo(const GraphicsKey& key) {
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.logicOpEnable = key.logic_op_enable ? VK_TRUE : VK_FALSE;
     cb.logicOp = static_cast<VkLogicOp>(key.logic_op);
-    cb.attachmentCount = key.color_count;
+    cb.attachmentCount = cc;
     cb.pAttachments = cba;
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(key.samples ? key.samples : 1);
     ms.alphaToCoverageEnable = key.alpha_to_coverage ? VK_TRUE : VK_FALSE;
     VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-    ri.colorAttachmentCount = key.color_count;
+    ri.colorAttachmentCount = cc;
     ri.pColorAttachmentFormats = cf;
     ri.depthAttachmentFormat = static_cast<VkFormat>(key.depth_format);
     ri.stencilAttachmentFormat = static_cast<VkFormat>(key.stencil_format);
@@ -364,6 +424,7 @@ VkPipeline get_part(const std::string& key, bool render, const std::function<VkP
     auto it = g_libs.find(key);
     if (it != g_libs.end()) {
         Entry& e = it->second;
+        e.used = ++g_libs_clock;             // recency for gpl_max_parts eviction
         if (e.state != 2) {
             const auto t0 = Clock::now();
             if (render && e.owner && !e.boosted.exchange(true)) boost_thread(e.owner);
@@ -382,6 +443,7 @@ VkPipeline get_part(const std::string& key, bool render, const std::function<VkP
     }
     Entry& e = g_libs[key];
     e.state = 1;
+    e.used = ++g_libs_clock;
     if (!render) e.owner = self_handle();
     lk.unlock();
     const auto t0 = Clock::now();
@@ -403,6 +465,7 @@ VkPipeline get_part(const std::string& key, bool render, const std::function<VkP
     lk.lock();
     e.pipe = p;
     e.state = 2;
+    evict_parts_locked();                        // [nvn] gpl_max_parts: keep the part set bounded
     if (render && ms > 8.0 && key[0] != 'V' && key[0] != 'O' && t_link_key) {      // g_mu is held here
         const std::array<const ShaderInfo*, 3> prog = {t_link_key->stage[0], t_link_key->stage[1], t_link_key->stage[2]};
         std::string act, pred;
@@ -744,9 +807,32 @@ bool gpl_frames_flowing() { return frames_flowing(); }
 
 VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::shared_ptr<PipeUpgrade>* up, bool* pending) {
     if (pending) *pending = false;
-    if (!gpl_active()) return VK_NULL_HANDLE;
+    // Diagnostic ([nvn] gpl_diag = 1): count why a draw's key never reaches the link. The stats line shows
+    // 0 linked with every other counter at 0, which means the rejection happens here, before the link call.
+    static const bool gpl_diag = config_get_bool("nvn", "gpl_diag", false);
+    struct Diag { std::atomic<uint64_t> inactive{0}, no_stage0{0}, no_stage1{0}, xfb{0}, patch{0}, tess{0}, eligible{0}, resolved{0}, not_resolved{0}; };
+    static Diag d;
+    if (!gpl_active()) { if (gpl_diag) d.inactive++; return VK_NULL_HANDLE; }
     // stream-out and tessellated draws, and anything without both a vertex and a fragment shader, are built whole
-    if (!key.stage[0] || !key.stage[1] || key.xfb || key.patch_control_points || key.tess[0] || key.tess[1]) return VK_NULL_HANDLE;
+    if (!key.stage[0]) { if (gpl_diag) d.no_stage0++; return VK_NULL_HANDLE; }
+    if (!key.stage[1]) { if (gpl_diag) d.no_stage1++; return VK_NULL_HANDLE; }
+    if (key.xfb) { if (gpl_diag) d.xfb++; return VK_NULL_HANDLE; }
+    if (key.patch_control_points) { if (gpl_diag) d.patch++; return VK_NULL_HANDLE; }
+    if (key.tess[0] || key.tess[1]) { if (gpl_diag) d.tess++; return VK_NULL_HANDLE; }
+    // Geometry shader: build whole, like the cases above. build_pre would compile the GS and igc64 faults on it -
+    // see link_eligible() for the measurement.
+    if (key.stage[2]) return VK_NULL_HANDLE;
+    if (gpl_diag) d.eligible++;
+    static uint64_t reported = 0;
+    const uint64_t now_total = d.eligible.load();
+    if (gpl_diag && now_total >= 200 && now_total - reported >= 200) {
+        reported = now_total;
+        NXLOG_I(kTag, "gpl_diag: eligible %llu | rejected: inactive %llu, no_stage0 %llu, no_stage1 %llu, xfb %llu, patch %llu, tess %llu",
+                static_cast<unsigned long long>(now_total),
+                static_cast<unsigned long long>(d.inactive.load()), static_cast<unsigned long long>(d.no_stage0.load()),
+                static_cast<unsigned long long>(d.no_stage1.load()), static_cast<unsigned long long>(d.xfb.load()),
+                static_cast<unsigned long long>(d.patch.load()), static_cast<unsigned long long>(d.tess.load()));
+    }
     NXFT("pipe.link");
     const auto t0 = Clock::now();
     RasterKey r;
@@ -890,7 +976,14 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
 
 namespace {
 bool link_eligible(const GraphicsKey& key) {
-    return key.stage[0] && key.stage[1] && !key.xfb && !key.patch_control_points && !key.tess[0] && !key.tess[1];
+    // A geometry shader excludes a program from fast linking. build_pre is the only part that compiles the GS
+    // (see build_pre: it adds the VS and the GS), and igc64 faults inside vkCreateGraphicsPipelines compiling one -
+    // igc64+0x14d3d10, a hash loop walking a garbage end pointer, no VkResult, nothing to check.
+    // Measured on an Iris Xe (driver 32.0.101.7095) with 1686 recorded keys and GPL on: the 1631 keys without a GS
+    // ran 91.7 s at 29 fps and exited 0; the 55 keys with a GS died in 4.7 s. GPL off, all 1686 at once (55 GS
+    // among them), plays for minutes - so the whole-pipeline path is fine and this just sends those programs there.
+    return key.stage[0] && key.stage[1] && !key.stage[2] && !key.xfb && !key.patch_control_points &&
+           !key.tess[0] && !key.tess[1];
 }
 RasterKey raster_of(const GraphicsKey& key) {
     RasterKey r;
@@ -997,11 +1090,11 @@ void gpl_progress_log() {
         g_logged_sig = sig;
     }
     NXLOG_I(kTag, "libraries so far: %llu pipelines linked (%.1f ms in all), parts built ahead %llu (%.0f ms on workers), at the draw %llu (%.1f ms), "
-                  "waited for %llu (%.1f ms), ready %llu, %llu link failures; upgrades queued %llu, built %llu (%.0f ms), taken %llu, failed %llu",
+                  "waited for %llu (%.1f ms), ready %llu, %llu link failures; upgrades queued %llu, built %llu (%.0f ms), taken %llu, failed %llu; parts kept %zu, evicted %llu",
             static_cast<unsigned long long>(s.linked), s.link_ms, static_cast<unsigned long long>(s.parts_ahead), s.worker_ms, static_cast<unsigned long long>(s.parts_at_draw),
             s.draw_part_ms, static_cast<unsigned long long>(s.parts_waited), s.wait_ms, static_cast<unsigned long long>(s.parts_hit), static_cast<unsigned long long>(s.link_failed),
             static_cast<unsigned long long>(s.upgrades_queued), static_cast<unsigned long long>(s.upgrades_done), s.upgrade_ms, static_cast<unsigned long long>(s.upgrades_taken),
-            static_cast<unsigned long long>(s.upgrades_failed));
+            static_cast<unsigned long long>(s.upgrades_failed), g_libs.size(), static_cast<unsigned long long>(s.parts_evicted));
     NXLOG_I(kTag, "libraries ahead: programs set %llu (covered by the key file %llu, new %llu), bound %llu (new %llu); jobs queued %llu, run %llu, "
                   "no layout %llu, no modules %llu; draws deferred %llu for %llu parts; single-stage programs %llu; key-file keys queued %llu, run %llu",
             static_cast<unsigned long long>(s.prog_set), static_cast<unsigned long long>(s.prog_covered), static_cast<unsigned long long>(s.prog_new),
@@ -1097,12 +1190,12 @@ bool prepare_state_ready(const std::string& path, const std::string& key) {
     return key_ok && done;
 }
 
-void write_prepare_state(const std::string& path, const std::string& key, const PrepareResult& r) {
+void write_prepare_state(const std::string& path, const std::string& key, const PrepareResult& r, bool complete) {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return;
     const char nl = 10;
     f << "key: " << key << nl << "programs: " << r.programs << nl << "prepared: " << r.prepared << nl << "missing: " << r.missing_shaders << nl
-      << "failed: " << r.failed << nl << "seconds: " << r.seconds << nl << "complete: " << (r.cancelled ? 0 : 1) << nl;
+      << "failed: " << r.failed << nl << "seconds: " << r.seconds << nl << "complete: " << (complete ? 1 : 0) << nl;
 }
 
 bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
@@ -1119,8 +1212,22 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
     const std::string state_path = (std::filesystem::path(file).parent_path() / "prepare.state").string();
     const std::string key = prepare_key(r.programs);
     if (o.only_if_needed && !o.force && prepare_state_ready(state_path, key)) {
-        r.already_ready = true;
-        return true;
+        // "complete" only means the preparation finished; it is worth nothing if the compiled pipelines were not kept.
+        // The state file cannot know that on its own (an older version, or a cache save that silently did nothing),
+        // so re-preparing is the safe reading whenever the cache file the preparation would have written is absent.
+        const std::string cache_file = config_get_str("nvn", "pipeline_cache", "pipeline_cache.bin");
+        // pipeline_cache is relative to the working directory, not to the programs file (they normally differ: the
+        // programs file lives in shader_cache/, the pipeline cache in the install root), so test it as the loader sees it.
+        const std::string prepare_cache_file = cache_file;
+        std::error_code ec;
+        const bool persisted = prepare_cache_file.empty() ||
+            std::filesystem::exists(prepare_cache_file, ec) && std::filesystem::file_size(prepare_cache_file, ec) > 0;
+        if (persisted) {
+            r.already_ready = true;
+            return true;
+        }
+        NXLOG_W(kTag, "shader prepare: prepare.state says complete but %s is missing or empty: preparing again "
+                      "(the previous preparation's pipelines were not persisted)", prepare_cache_file.c_str());
     }
     // fragment shader first: programs that share one are made together, so the part of a shared fragment shader is made once per batch
     std::sort(progs.begin(), progs.end(), [](const ProgHashes& a, const ProgHashes& b) {
@@ -1175,10 +1282,36 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
                     predict_int_attributes(k);
                     StageModules sm;
                     bool ok = pl && resolve_stage_modules(k, &sm) && sm.m[0] && sm.m[1];
-                    if (ok) {
+                    // Only prepare parts for programs that will actually be fast-linked. A program with a geometry
+                    // shader is built whole on demand instead, and building its pre-raster part here would compile
+                    // the GS and fault igc64 (see link_eligible for the measurement). `ok` stays true so it counts
+                    // as handled rather than failed - skipping it is the correct outcome, not an error.
+                    const bool linkable = link_eligible(k);
+                    if (ok && linkable) {
                         const auto tp = Clock::now();
                         std::vector<RasterKey> rs;
-                        { std::lock_guard<std::mutex> lk(g_mu); rs = g_rasters; }
+                        // [nvn] prepare_all_rasters (default TRUE): prepare every raster variant, not just the ones
+                        // already seen. g_rasters starts as a single RasterKey{} and only grows as draws ask for new
+                        // variants, so preparing from it covers one variant out of up to twelve - and every other
+                        // variant is compiled inline on the render thread the first time a draw uses it, which is the
+                        // first-sight shader stutter. There are three polygon modes and two booleans, so enumerate
+                        // all twelve: preparation exists to fill pipeline_cache.bin, and a cache hit costs a few ms
+                        // where a cold compile costs hundreds to thousands. Disk and one long preparation are cheap;
+                        // the stall is not.
+                        if (config_get_bool("nvn", "prepare_all_rasters", true)) {
+                            for (uint8_t poly = 0; poly <= 2; ++poly)
+                                for (uint8_t clamp = 0; clamp <= 1; ++clamp)
+                                    for (uint8_t neg = 0; neg <= 1; ++neg) {
+                                        RasterKey k;
+                                        k.poly = poly;
+                                        k.clamp = clamp;
+                                        k.neg = neg;
+                                        rs.push_back(k);
+                                    }
+                        } else {
+                            std::lock_guard<std::mutex> lk(g_mu);
+                            rs = g_rasters;
+                        }
                         for (const RasterKey& rk : rs) {
                             get_part(pre_key(sm, *pl, rk), false, [&] { return build_pre(sm.m[0], sm.m[2], *pl, rk); });
                             parts.fetch_add(1);
@@ -1208,14 +1341,25 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
         for (const ShaderInfo* si : used) shader_cache().release_stub_spirv(si);
     }
     g_discard.store(false);
-    if (g_prepare_cache.load() && !cancel.load()) pipeline_cache_save();
+    // The whole point of "on demand" preparation is that the work is persisted: with no pipeline cache file the next
+    // launch redoes all of it. Persist, and record whether it happened, so prepare_state_ready() does not claim the work
+    // is done when it was thrown away (the Intel #49 workaround made save_cache() a silent no-op, so every launch was
+    // recompiling the whole preparation from zero while this file said complete: 1).
+    bool cache_saved = false;
+    if (g_prepare_cache.load() && !cancel.load()) {
+        cache_saved = pipeline_cache_save_ok();
+        if (!cache_saved)
+            NXLOG_W(kTag, "shader prepare: the pipeline cache was not written; the next launch will prepare again");
+    }
     if (o.progress) o.progress(done.load(), r.programs);
     r.fast_parts = g_prep_fast.load();
     r.prepared = prepared.load(); r.missing_shaders = missing.load(); r.failed = failed.load(); r.parts = parts.load();
     r.cancelled = cancel.load();
     r.seconds = ms_since(t0) / 1000.0;
-    if (!r.cancelled && r.failed == 0) write_prepare_state(state_path, key, r);
-    else if (r.cancelled) write_prepare_state(state_path, key, r);
+    // `complete` promises that a re-run is not needed, which is only true when the compiled pipelines survive.
+    const bool complete = !r.cancelled && r.failed == 0 && (!g_prepare_cache.load() || cache_saved);
+    if (!r.cancelled && r.failed == 0) write_prepare_state(state_path, key, r, complete);
+    else if (r.cancelled) write_prepare_state(state_path, key, r, false);
     return true;
 }
 
