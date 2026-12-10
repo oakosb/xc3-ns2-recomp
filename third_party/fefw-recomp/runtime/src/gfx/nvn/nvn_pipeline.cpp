@@ -51,6 +51,11 @@ struct LayoutKey {
 std::mutex g_layout_mu;
 std::recursive_mutex g_module_mu;   // every module cache below; the variant makers call shader_module
 std::map<LayoutKey, ProgLayout> g_layouts;
+// Mirror of the two sizes above, updated inside the locked sections that change them. Read without any lock, so a
+// diagnostic (the prewarm tick) can report them without taking g_layout_mu - which is exactly what deadlocked when
+// this went through the gauge registry: gauge_read_all() holds its own lock while the callback takes g_layout_mu.
+std::atomic<int64_t> g_layouts_live{0};
+std::atomic<int64_t> g_shared_layouts_live{0};
 // Descriptor set layouts and the pipeline layout built from them, shared by every program whose descriptors are the same (S24): two programs with
 // the same signature get the same VkPipelineLayout handle, so the shader parts compiled for one are found again for the other.
 struct SharedLayout { VkDescriptorSetLayout sets[5] = {}; VkDescriptorUpdateTemplate templates[4] = {}; VkPipelineLayout layout = VK_NULL_HANDLE; };
@@ -133,7 +138,23 @@ std::mutex g_cache_mu;
 std::atomic<bool> g_cache_ready{false};
 std::atomic<bool> g_gpl_cache_ready{false};
 std::atomic<bool> g_cache_save_on{true};
+// [nvn] compile_serial: one thread inside the driver's SPIR-V compiler at a time (see create_module).
+std::mutex& driver_compile_mutex() { static std::mutex m; return m; }
+bool compile_serial() {
+    static const bool on = config_get_bool("nvn", "compile_serial", false);
+    return on;
+}
 std::shared_mutex g_cache_rw_mu;   // shared by pipeline compiles, exclusive for vkGetPipelineCacheData & shutdown
+// Guards the lifetime of the cached VkShaderModules against a build that is using them. Every pipeline create holds
+// it shared; module_cache_clear() holds it exclusively, because it destroys EVERY module at once.
+//
+// Without this, gpl_prepare() could free the modules while a prewarm worker was still inside vkCreateGraphicsPipelines
+// with those handles: the worker never looks at g_discard and gpl_prebuild only reads it to choose a cache, so nothing
+// coordinated them. The driver then received freed VkShaderModule handles, which is the shape of the igc64 faults
+// (a hash loop walking a garbage end pointer, a different bad address every run) and cannot be caught by ASAN because
+// the corruption is inside the driver's own memory. module_cache_clear()'s contract said "nothing may be creating
+// pipelines" - it is now enforced rather than assumed.
+std::shared_mutex g_module_life_mu;
 std::mutex g_save_mu;              // serialises writing pipeline_cache.bin.tmp -> pipeline_cache.bin
 
 std::string trim_lower(std::string s) {
@@ -212,8 +233,8 @@ void ensure_gpl_cache() {
 
 // wait_ms: how long to try for the cache (pipelines being built hold it shared, some for a minute on a cold driver cache). A writer that
 // waited on the lock would hold up every build behind it, so the save is skipped instead when the cache stays busy.
-void save_cache(int wait_ms = 300) {
-    if (!g_cache_save_on.load(std::memory_order_relaxed) || g_cache_path.empty()) return;
+bool save_cache(int wait_ms = 300) {
+    if (!g_cache_save_on.load(std::memory_order_relaxed) || g_cache_path.empty()) return false;
     NXFT("pipe.cache.save");
     std::vector<char> data;
     size_t n = 0;
@@ -222,15 +243,15 @@ void save_cache(int wait_ms = 300) {
         std::unique_lock<std::shared_mutex> lk(g_cache_rw_mu, std::defer_lock);
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
         while (!lk.try_lock()) {
-            if (std::chrono::steady_clock::now() >= until) return;     // still dirty: the next save takes it
+            if (std::chrono::steady_clock::now() >= until) return false;   // still dirty: the next save takes it
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        if (!g_cache || g_cache_path.empty() || !g_cache_save_on.load(std::memory_order_relaxed)) return;
+        if (!g_cache || g_cache_path.empty() || !g_cache_save_on.load(std::memory_order_relaxed)) return false;
         g_cache_dirty.store(false);
         g_new_since_save.store(0);
-        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, nullptr) != VK_SUCCESS || !n) return;
+        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, nullptr) != VK_SUCCESS || !n) return false;
         data.resize(n);
-        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, data.data()) != VK_SUCCESS || !n) return;
+        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, data.data()) != VK_SUCCESS || !n) return false;
         path = g_cache_path;
     }
     std::lock_guard<std::mutex> save_lk(g_save_mu);
@@ -238,9 +259,9 @@ void save_cache(int wait_ms = 300) {
         const std::string tmp = path + ".tmp";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) return;
+        if (!f) return false;
         f.write(data.data(), static_cast<std::streamsize>(n));
-        if (!f) return;
+        if (!f) return false;
     }
     if (n >= (64u << 20)) g_cache_big.store(true, std::memory_order_relaxed);
     std::error_code ec;
@@ -249,15 +270,22 @@ void save_cache(int wait_ms = 300) {
         std::filesystem::remove(path, ec);
         std::filesystem::rename(tmp, path, ec);
     }
+    return !ec;
 }
 
 }  // namespace
 
 bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id) {
+    (void)vendor_id;
     const std::string m = trim_lower(mode);
     if (is_explicit_save_on(m)) return true;
     if (is_explicit_save_off(m)) return false;
-    return vendor_id != 0x8086u;
+    // Intel used to be excluded here (#49: a crash in igvk64.dll during vkGetPipelineCacheData). That made the whole
+    // shader preparation disposable - it recompiled 18k pipelines on every launch while prepare.state still claimed
+    // it was done, which is ~14 minutes of compile per start. Saving is now on for every vendor; the crash is
+    // reproducible only during a preparation (a big cache), so `pipeline_cache_save = false` or `prepare_cache = false`
+    // remain the escape hatch for a machine that still hits #49.
+    return true;
 }
 
 // A cache of hundreds of MB (the shader preparation's) is rewritten only after thousands of new pipelines: the new ones are few next to it and
@@ -268,6 +296,183 @@ bool pipeline_cache_dirty() {
     return !g_cache_big.load(std::memory_order_relaxed) || g_new_since_save.load(std::memory_order_relaxed) >= 3000;
 }
 void pipeline_cache_save() { save_cache(20); }
+// Live counts of the program layouts. Diagnostics only: the prewarm tick reports them so a fault inside the
+// driver's compiler can be tied to how many layouts existed at that moment. Atomically mirrored from the locked
+// maps in prog_layout, so a caller takes no lock.
+int64_t pipeline_layouts_live() { return g_layouts_live.load(std::memory_order_relaxed); }
+int64_t shared_layouts_live() { return g_shared_layouts_live.load(std::memory_order_relaxed); }
+int64_t pipelines_created_total() { return g_pipes_created.get(); }
+
+// The hash a shader module was made from, or empty. Used only by the crash breadcrumb (nvn_prewarm.cpp): every
+// pipeline the runtime builds - whole or a graphics-pipeline-library part - passes through
+// create_graphics_pipeline_tracked, and when the driver faults there the only useful identification is which
+// shaders it was given.
+std::string shader_hash_of(VkShaderModule m) {
+    if (m == VK_NULL_HANDLE) return {};
+    std::lock_guard<std::recursive_mutex> lk(g_module_mu);
+    for (const auto& kv : g_modules)
+        if (kv.second == m && kv.first) return kv.first->hash;
+    return {};
+}
+
+// The ShaderInfo a module was made from, or null. Used by the crash-capture ring below.
+const ShaderInfo* shader_info_of(VkShaderModule m) {
+    if (m == VK_NULL_HANDLE) return nullptr;
+    std::lock_guard<std::recursive_mutex> lk(g_module_mu);
+    for (const auto& kv : g_modules)
+        if (kv.second == m) return kv.first;
+    return nullptr;
+}
+
+// ---- [nvn] capture_dir: keep the inputs of recent pipeline builds so a driver fault can be replayed -------
+//
+// The driver faults inside vkCreateGraphicsPipelines (igc64) on some builds and returns nothing, so the only way to
+// find out what it choked on is to keep what it was given and rebuild it outside the game. A stack-only minidump
+// cannot help: the faulting instruction hashes a buffer that the dump does not carry.
+//
+// So every build copies its inputs here - the SPIR-V of each stage, and the state that decides whether the build
+// crashes - before the driver is called. The ring keeps the most recent few, written to <capture_dir> so they
+// survive the crash. Off unless [nvn] capture_dir is set, because it rewrites several MB per build.
+namespace cap {
+std::mutex g_mu;
+std::vector<std::string> g_recent;     // digests of the most recent builds, oldest first
+unsigned g_keep = 12;
+
+std::string dir() { return config_get_str("nvn", "capture_dir", ""); }
+
+void write_blob(const std::string& path, const void* data, size_t n) {
+    os::File f;
+    if (!f.open(path, 'w')) return;
+    f.write_at(0, data, n);
+    f.flush();
+}
+// Serializes a complete VkGraphicsPipelineCreateInfo plus its dependencies into one file the replay harness can
+// read back: the SPIR-V of each stage and every state struct the create info points at. The pointers in the create
+// info are deliberately not written - the harness rebuilds them - so this is a flat, self-describing record.
+void capture_create(const VkGraphicsPipelineCreateInfo* gi) {
+    const std::string d = cap::dir();
+    if (d.empty() || !gi) return;
+    std::vector<uint32_t> blob;
+    auto put = [&blob](const void* p, size_t bytes) {
+        const size_t at = blob.size();
+        blob.resize(at + (bytes + 3) / 4, 0);
+        std::memcpy(reinterpret_cast<uint8_t*>(blob.data()) + at * 4, p, bytes);
+    };
+    auto put_u32 = [&blob](uint32_t v) { blob.push_back(v); };
+
+    // Which stages, and their SPIR-V.
+    std::vector<const ShaderInfo*> infos;
+    std::string id = "full";
+    uint32_t stage_count = gi->stageCount;
+    if (stage_count > 5) stage_count = 5;
+    for (uint32_t i = 0; i < stage_count; ++i) {
+        const ShaderInfo* si = shader_info_of(gi->pStages[i].module);
+        infos.push_back(si);
+        id += si ? "_" + si->hash : "_?";
+    }
+    {
+        std::lock_guard<std::mutex> lk(cap::g_mu);
+        for (const std::string& r : cap::g_recent) if (r == id) return;
+    }
+    // Header: magic, then the scalar state the harness must reproduce.
+    put_u32(0x43415031);                       // "CAP1"
+    put_u32(stage_count);
+    put_u32(gi->flags);
+    put_u32(gi->renderPass != VK_NULL_HANDLE ? 1 : 0);
+    put_u32(gi->subpass);
+    put_u32(gi->basePipelineIndex);
+    // Vertex input.
+    const VkPipelineVertexInputStateCreateInfo* vi = gi->pVertexInputState;
+    put_u32(vi ? vi->vertexBindingDescriptionCount : 0);
+    if (vi) for (uint32_t i = 0; i < vi->vertexBindingDescriptionCount; ++i) put(&vi->pVertexBindingDescriptions[i], sizeof(VkVertexInputBindingDescription));
+    put_u32(vi ? vi->vertexAttributeDescriptionCount : 0);
+    if (vi) for (uint32_t i = 0; i < vi->vertexAttributeDescriptionCount; ++i) put(&vi->pVertexAttributeDescriptions[i], sizeof(VkVertexInputAttributeDescription));
+    // Input assembly.
+    if (gi->pInputAssemblyState) { put_u32(1); put(gi->pInputAssemblyState, sizeof(VkPipelineInputAssemblyStateCreateInfo)); }
+    else put_u32(0);
+    // Tessellation.
+    if (gi->pTessellationState) { put_u32(1); put(gi->pTessellationState, sizeof(VkPipelineTessellationStateCreateInfo)); }
+    else put_u32(0);
+    // Rasterisation.
+    if (gi->pRasterizationState) { put_u32(1); put(gi->pRasterizationState, sizeof(VkPipelineRasterizationStateCreateInfo)); }
+    else put_u32(0);
+    // Multisample.
+    if (gi->pMultisampleState) { put_u32(1); put(gi->pMultisampleState, sizeof(VkPipelineMultisampleStateCreateInfo)); }
+    else put_u32(0);
+    // Depth/stencil.
+    if (gi->pDepthStencilState) { put_u32(1); put(gi->pDepthStencilState, sizeof(VkPipelineDepthStencilStateCreateInfo)); }
+    else put_u32(0);
+    // Colour blend, plus its attachment array.
+    const VkPipelineColorBlendStateCreateInfo* cb = gi->pColorBlendState;
+    if (cb) { put_u32(1); put(cb, sizeof(VkPipelineColorBlendStateCreateInfo)); put_u32(cb->attachmentCount);
+              for (uint32_t i = 0; i < cb->attachmentCount && i < 8; ++i) put(&cb->pAttachments[i], sizeof(VkPipelineColorBlendAttachmentState)); }
+    else put_u32(0);
+    // Dynamic state.
+    const VkPipelineDynamicStateCreateInfo* ds = gi->pDynamicState;
+    if (ds) { put_u32(1); put(ds, sizeof(VkPipelineDynamicStateCreateInfo)); put_u32(ds->dynamicStateCount);
+              for (uint32_t i = 0; i < ds->dynamicStateCount && i < 64; ++i) put(&ds->pDynamicStates[i], sizeof(VkDynamicState)); }
+    else put_u32(0);
+    // The pNext chain: rendering info (the one that matters here) and the library info.
+    const VkPipelineRenderingCreateInfo* ri = nullptr;
+    const VkGraphicsPipelineLibraryCreateInfoEXT* li = nullptr;
+    for (const VkBaseInStructure* p = static_cast<const VkBaseInStructure*>(gi->pNext); p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) ri = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(p);
+        if (p->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) li = reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(p);
+    }
+    put_u32(ri ? 1 : 0);
+    if (ri) { put_u32(ri->colorAttachmentCount);
+              for (uint32_t i = 0; i < ri->colorAttachmentCount && i < 8; ++i) put_u32(ri->pColorAttachmentFormats[i]);
+              put_u32(ri->depthAttachmentFormat); put_u32(ri->stencilAttachmentFormat); }
+    put_u32(li ? li->flags : 0);
+    // Stages: flags, the SPIR-V words.
+    for (uint32_t i = 0; i < stage_count; ++i) {
+        put_u32(i < gi->stageCount ? gi->pStages[i].flags : 0);
+        put_u32(i < gi->stageCount ? gi->pStages[i].stage : 0);
+        const uint32_t words = infos[i] ? static_cast<uint32_t>(infos[i]->spirv.size()) : 0;
+        put_u32(words);
+        if (words) put(infos[i]->spirv.data(), words * sizeof(uint32_t));
+    }
+
+    const std::string base = d + "\\" + id;
+    cap::write_blob(base + ".cap", blob.data(), blob.size() * sizeof(uint32_t));
+    std::string info = "flags=0x" + std::to_string(gi->flags) + " stages=" + std::to_string(stage_count) +
+                       " rendering=" + (ri ? "yes" : "no") + " libflags=0x" + std::to_string(li ? li->flags : 0) + "\n";
+    for (uint32_t i = 0; i < stage_count; ++i)
+        info += "  stage " + std::to_string(i) + " spirv=" + (infos[i] ? infos[i]->hash : std::string("?")) + "\n";
+    cap::write_blob(base + ".txt", info.data(), info.size());
+    {
+        std::lock_guard<std::mutex> lk(cap::g_mu);
+        cap::g_recent.push_back(id);
+        while (cap::g_recent.size() > cap::g_keep) {
+            const std::string old = d + "\\" + cap::g_recent.front();
+            std::error_code ec;
+            std::filesystem::remove(old + ".cap", ec);
+            std::filesystem::remove(old + ".txt", ec);
+            cap::g_recent.erase(cap::g_recent.begin());
+        }
+    }
+}
+
+}  // namespace cap
+
+// Public entry point (declared in nvn_pipeline.h): records a create the driver is about to be given.
+void capture_pipeline_create(const VkGraphicsPipelineCreateInfo* gi) { cap::capture_create(gi); }
+
+// The write at the end of a session: skipped when the cache is the big one of a preparation and little was added.
+bool pipeline_cache_save_ok() {
+    ensure_cache();   // a headless preparation (--prepare-shaders) never touched the cache before this call
+    if (!g_cache_save_on.load(std::memory_order_relaxed) || g_cache_path.empty()) {
+        NXLOG_W(kTag, "pipeline cache save skipped: save_on=%d path='%s'", g_cache_save_on.load(std::memory_order_relaxed) ? 1 : 0,
+                g_cache_path.c_str());
+        return false;
+    }
+    const bool ok = save_cache(2000);   // a preparation's cache can be tens of MB, and nothing is being built at this point
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(g_cache_path, ec);
+    NXLOG_I(kTag, "pipeline cache save: ok=%d file=%s (%lld bytes)", ok ? 1 : 0, g_cache_path.c_str(),
+            static_cast<long long>(ec ? 0 : sz));
+    return ok;
+}
 // The write at the end of a session: skipped when the cache is the big one of a preparation and little was added.
 void pipeline_cache_flush() {
     if (!g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache();
@@ -407,6 +612,12 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
     ci.codeSize = code->size() * 4;
     ci.pCode = code->data();
     VkShaderModule m = VK_NULL_HANDLE;
+    // [nvn] compile_serial (default FALSE): serialise the driver's shader compiler. igc64 (Intel) faults with
+    // several threads inside vkCreateShaderModule / vkCreateGraphicsPipelines at once - six compiles in flight was
+    // enough to kill it in under 20 s, and one thread survived - so this lock is the escape hatch for a driver
+    // whose compiler is not thread-safe. Every driver call that invokes the SPIR-V compiler takes it.
+    std::unique_lock<std::mutex> serial_lk(driver_compile_mutex(), std::defer_lock);
+    if (compile_serial()) serial_lk.lock();
     const VkResult r = vkCreateShaderModule(vkdev(), &ci, nullptr, &m);
     if (r != VK_SUCCESS) {
         NXLOG_E(kTag, "vkCreateShaderModule failed (%d) for %s", static_cast<int>(r), what);
@@ -951,7 +1162,10 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
     pl.layout = sh->second.layout;
     pl.push_stages = pcr.stageFlags;
     pl.push_bytes = pcr.size;
-    return &g_layouts.emplace(key, std::move(pl)).first->second;
+    ProgLayout* out = &g_layouts.emplace(key, std::move(pl)).first->second;
+    g_layouts_live.store(static_cast<int64_t>(g_layouts.size()), std::memory_order_relaxed);
+    g_shared_layouts_live.store(static_cast<int64_t>(g_shared_layouts.size()), std::memory_order_relaxed);
+    return out;
 }
 
 std::vector<SpvIntSlot> key_int_slots(const GraphicsKey& key) {
@@ -1153,8 +1367,36 @@ void note_pipeline_created(double ms, const char* what, bool persisted) {
     NXLOG_D(kTag, "%s created in %.1f ms", what, ms);
 }
 
+// [nvn] skip_shaders (comma or space separated shader hashes): inputs the driver's compiler cannot handle. Checked for
+// every pipeline, because a fault inside vkCreateGraphicsPipelines cannot be caught - it ends the process. Empty by
+// default; see the call site for how the list was measured.
+bool shader_refused(const std::string& hash) {
+    if (hash.empty()) return false;
+    static const std::unordered_set<std::string> bad = [] {
+        std::unordered_set<std::string> s;
+        const std::string list = config_get_str("nvn", "skip_shaders", "");
+        std::string cur;
+        for (char ch : list) {
+            if (ch == ',' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+                if (!cur.empty()) s.insert(cur);
+                cur.clear();
+            } else {
+                cur += ch;
+            }
+        }
+        if (!cur.empty()) s.insert(cur);
+        if (!s.empty()) NXLOG_I(kTag, "[nvn] skip_shaders: %zu shader(s) will not be given to the driver", s.size());
+        return s;
+    }();
+    return bad.count(hash) != 0;
+}
+
 VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* gi, VkPipeline* out) {
     compiles_in_flight().fetch_add(1, std::memory_order_relaxed);
+    // Hold the module-lifetime lock for the whole create: the modules named in gi->pStages must stay alive until
+    // vkCreateGraphicsPipelines has returned. module_cache_clear() takes the same lock exclusively before it destroys
+    // them, so the two can no longer overlap (see g_module_life_mu).
+    std::shared_lock<std::shared_mutex> module_lk(g_module_life_mu);
     const uint64_t t0 = nxrt::hitch_ticks();
     // Centralised here so whole pipelines, GPL parts and prewarm workers agree.
     auto info = *gi;
@@ -1164,7 +1406,55 @@ VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, c
     for (size_t i = 0; i < stages.size(); ++i) configure_guest_subgroup(stages[i], sizes[i]);
     info.pStages = stages.data();
     std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
+    // [nvn] compile_serial (default FALSE): hold the compile lock exclusively, so only one thread is inside
+    // the driver's pipeline compiler at a time. The lock exists to keep vkGetPipelineCacheData out of a compile,
+    // which a shared lock already does; but the driver's own compiler is not always thread-safe (Intel's igc64
+    // faults in 5-20 s with two or more threads inside vkCreateGraphicsPipelines, and survives with one).
+    std::unique_lock<std::mutex> drv_lk(driver_compile_mutex(), std::defer_lock);
+    if (compile_serial()) drv_lk.lock();
     if (cache != VK_NULL_HANDLE) cache_lk.lock();
+    // [nvn] capture_dir: keep what the driver is about to be given, so a fault inside the create can be replayed
+    // outside the game. Before the skip check, because a skipped build is exactly one worth having on disk.
+    capture_pipeline_create(&info);
+    // Crash breadcrumb (nvn_prewarm.cpp): name the shaders this create was given, before the driver sees them.
+    // A fault inside igc64 is fatal and leaves no VkResult, and the whole-pipeline path alone did not cover it -
+    // the reported crash came through worker_main -> gpl_link -> get_part -> build_pre -> create_part, a library
+    // part built from shader modules rather than from a GraphicsKey. Recording here covers both paths, and a set
+    // already known to fault is refused instead of being handed over again.
+    {
+        std::array<const char*, 5> hashes{};
+        std::array<std::string, 5> owner;
+        for (size_t i = 0; i < stages.size() && i < 5; ++i) owner[i] = shader_hash_of(stages[i].module);
+        // [nvn] skip_shaders: shader hashes igc64 cannot compile. A pipeline built from one of these kills the process
+        // inside vkCreateGraphicsPipelines with no VkResult to inspect, so the only way to survive is not to hand it
+        // over. Measured on driver 32.0.101.7095 by compiling every geometry shader in the cache in isolation (a
+        // standalone harness, one pipeline per shader): 331 of 335 compiled; 4 faulted - 0075edd22bc6f359,
+        // 5fdda8138f04e2e5, c0b753c47f5805b1 and dbac3eb4279a71c0, the last three being variants of one shader. The
+        // fault is the driver's, not the input's: the SPIR-V passes spirv-val, and each of them crashes with every
+        // vertex shader tried, so it is not a producer/consumer mismatch either. Refusing them costs only the objects
+        // they draw.
+        bool refused = false;
+        for (const std::string& h : owner) {
+            if (shader_refused(h)) {
+                static std::mutex log_mu;
+                std::lock_guard<std::mutex> lk(log_mu);
+                NXLOG_W(kTag, "pipeline not built: shader %s is on [nvn] skip_shaders (igc64 faults compiling it)",
+                        h.c_str());
+                refused = true;
+                break;
+            }
+        }
+        if (refused) {
+            compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for (size_t i = 0; i < hashes.size(); ++i) hashes[i] = owner[i].empty() ? nullptr : owner[i].c_str();
+        if (prewarm_skip_stages(hashes.data(), hashes.size())) {
+            compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
+            return VK_ERROR_INITIALIZATION_FAILED;      // known to fault igc64: never hand it over again
+        }
+        prewarm_note_stages(hashes.data(), hashes.size());
+    }
     const VkResult r = vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out);
     if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
@@ -1174,6 +1464,8 @@ VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, c
 VkResult create_compute_pipeline_tracked(VkDevice dev, VkPipelineCache cache, const VkComputePipelineCreateInfo* ci, VkPipeline* out) {
     compiles_in_flight().fetch_add(1, std::memory_order_relaxed);
     const uint64_t t0 = nxrt::hitch_ticks();
+    std::unique_lock<std::mutex> drv_lk(driver_compile_mutex(), std::defer_lock);
+    if (compile_serial()) drv_lk.lock();
     std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
     if (cache != VK_NULL_HANDLE) cache_lk.lock();
     const VkResult r = vkCreateComputePipelines(dev, cache, 1, ci, nullptr, out);
@@ -1262,8 +1554,23 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds.maxDepthBounds = 1.0f;
 
+    // Trim trailing VK_FORMAT_UNDEFINED attachments. A key restored from pipeline_keys.bin can carry
+    // color_count > the number of formats it actually defines (47 of 1143 recorded keys do), and passing
+    // VK_FORMAT_UNDEFINED as a colour attachment format to vkCreateGraphicsPipelines is invalid usage: in
+    // practice igvk64 hands the create to an internal worker thread that then faults ('thread unregistered',
+    // igc64.dll+0x14d3d10). Only trailing slots are trimmed; a defined format after an undefined one is a gap
+    // in the middle and is left exactly as it was. The blend state below uses the same count, because Vulkan
+    // requires its attachmentCount to match the rendering info's.
+    VkFormat cf[8];
+    for (uint32_t i = 0; i < key.color_count && i < 8; ++i) cf[i] = static_cast<VkFormat>(key.color_format[i]);
+    uint32_t cc_adj = key.color_count > 8 ? 8 : key.color_count;
+    while (cc_adj > 0 && cf[cc_adj - 1] == VK_FORMAT_UNDEFINED) --cc_adj;
+    if (cc_adj != (key.color_count > 8 ? 8 : key.color_count))
+        NXLOG_W(kTag, "pipeline asks for %u colour attachments but defines %u formats: created with %u", key.color_count,
+                cc_adj, cc_adj);
+
     VkPipelineColorBlendAttachmentState cba[8];
-    for (uint32_t i = 0; i < key.color_count && i < 8; ++i) {
+    for (uint32_t i = 0; i < cc_adj; ++i) {
         cba[i] = {};
         cba[i].blendEnable = key.blend_enable[i] ? VK_TRUE : VK_FALSE;
         cba[i].srcColorBlendFactor = static_cast<VkBlendFactor>(key.blend_src_rgb[i]);
@@ -1277,13 +1584,11 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.logicOpEnable = key.logic_op_enable ? VK_TRUE : VK_FALSE;
     cb.logicOp = static_cast<VkLogicOp>(key.logic_op);
-    cb.attachmentCount = key.color_count;
+    cb.attachmentCount = cc_adj;
     cb.pAttachments = cba;
 
-    VkFormat cf[8];
-    for (uint32_t i = 0; i < key.color_count && i < 8; ++i) cf[i] = static_cast<VkFormat>(key.color_format[i]);
     VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-    ri.colorAttachmentCount = key.color_count;
+    ri.colorAttachmentCount = cc_adj;
     ri.pColorAttachmentFormats = cf;
     ri.depthAttachmentFormat = static_cast<VkFormat>(key.depth_format);
     ri.stencilAttachmentFormat = static_cast<VkFormat>(key.stencil_format);
@@ -2332,6 +2637,23 @@ static void clear_all_shader_modules_locked(VkDevice d) {
 }
 
 void module_cache_clear() {
+    // Exclusive: no create may be inside vkCreateGraphicsPipelines with these handles while they are destroyed. The
+    // contract used to say "nothing may be creating pipelines" and nothing enforced it; a prewarm worker building a
+    // GPL part at the same moment got freed handles, which is what faulted igc64. Waits for in-flight builds, so a
+    // long prepare batch cannot free a module that a worker is still using.
+    //
+    // The in-flight count is read BEFORE taking the lock: a non-zero value means the two really did overlap, which is
+    // worth a log line - it is the evidence that this path is the one that faulted, and it disappears once the lock
+    // is in place on a run that would previously have crashed.
+    const int raced = compiles_in_flight().load(std::memory_order_relaxed);
+    static const bool trace_clear = config_get_bool("nvn", "module_clear_trace", true);
+    if (trace_clear)
+        NXLOG_I(kTag, "module cache clear: %d pipeline build(s) in flight%s", raced,
+                raced > 0 ? " - waiting for them (the race the module-lifetime lock closes)" : "");
+    if (raced > 0)
+        NXLOG_W(kTag, "module cache clear: %d pipeline build(s) still in flight, waiting for them before freeing "
+                      "shader modules (this is the race the module-lifetime lock exists to close)", raced);
+    std::unique_lock<std::shared_mutex> life_lk(g_module_life_mu);
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
     clear_all_shader_modules_locked(vkdev());
 }
@@ -2485,6 +2807,10 @@ void pipeline_shutdown() {
     g_shared_layouts.clear();
     pool_sets_shutdown();
     {
+        // Same rule as module_cache_clear(): nothing may be inside a create while the modules are destroyed. At
+        // shutdown prewarm has already been stopped (prewarm_shutdown() runs earlier in this function), so this only
+        // has to cover a draw that raced the teardown.
+        std::unique_lock<std::shared_mutex> life_lk(g_module_life_mu);
         std::lock_guard<std::recursive_mutex> lk(g_module_mu);
         clear_all_shader_modules_locked(d);
     }

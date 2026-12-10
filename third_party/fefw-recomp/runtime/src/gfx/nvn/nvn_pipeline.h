@@ -144,6 +144,25 @@ bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id);
 // Pipeline cache on disk ([nvn] pipeline_cache): written by a background thread while new pipelines appear and at shutdown.
 bool pipeline_cache_dirty();
 void pipeline_cache_save();
+// Writes the cache and says whether the file was actually written: the shader preparation may only record itself as
+// complete when the compiled pipelines survive the process, or every launch redoes all of it.
+bool pipeline_cache_save_ok();
+// Live counts of the program layouts, readable without g_layout_mu (diagnostics only).
+int64_t pipeline_layouts_live();
+int64_t shared_layouts_live();
+int64_t pipelines_created_total();     // pipelines the runtime has created, for staggering the prewarm behind the game's own burst
+std::string shader_hash_of(VkShaderModule m);   // the shader a module was made from, for the crash breadcrumb
+// Records the shaders of the create the calling thread is about to hand the driver (nvn_prewarm.cpp). Null
+// entries mean "no shader in that slot". Called by create_graphics_pipeline_tracked on every build.
+void prewarm_note_stages(const char* const* hashes, size_t n);
+// True when these shaders are known to fault the driver's compiler and must not be handed to it.
+bool prewarm_skip_stages(const char* const* hashes, size_t n);
+// Registered as the crash fault hook (nxrt/diag.h): commits the builds in flight to the skip file. Runs on a
+// faulting thread, before the report is written.
+void prewarm_commit_fault();
+// Records the inputs of this build under [nvn] capture_dir, so a driver fault inside the create can be replayed
+// outside the game. No-op unless capture_dir is set.
+void capture_pipeline_create(const VkGraphicsPipelineCreateInfo* gi);
 void pipeline_cache_flush();
 
 // ---- prewarm (nvn_prewarm.cpp) ----------------------------------------------------------------------------------------------
@@ -241,6 +260,7 @@ struct GplStats {
     uint64_t upgrades_queued = 0, upgrades_done = 0, upgrades_failed = 0, upgrades_taken = 0;
     double upgrade_ms = 0;
     uint64_t linked = 0, link_failed = 0, parts_ahead = 0, parts_at_draw = 0, parts_waited = 0, parts_hit = 0, jobs = 0, jobs_skipped = 0;
+    uint64_t parts_evicted = 0;                      // [nvn] gpl_max_parts: parts dropped (least recently used) to bound memory
     uint64_t jobs_pending = 0;                       // shader-part jobs queued or running at this moment (0 once every job queued so far has finished)
     uint64_t prog_set = 0, prog_covered = 0, prog_new = 0, prog_bound = 0, prog_bound_new = 0, jobs_run = 0, jobs_no_layout = 0, jobs_no_modules = 0;
     uint64_t draws_deferred = 0, parts_async = 0;    // [nvn] gpl_async: draws skipped while their parts compiled, parts compiled for them
