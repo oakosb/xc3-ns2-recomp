@@ -14,6 +14,11 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <dbghelp.h>
+#endif
+
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
@@ -37,6 +42,9 @@ constexpr size_t kOverflowThreadStack = 1024 * 1024;   // the helper thread's ow
 std::mutex g_install_mu;
 bool g_installed = false;
 os::CrashHandler g_prev_handler = nullptr;
+// Called once, from the fault handler, before the report is written. Used by the NVN pipeline layer to record which
+// builds were in flight when the driver faulted - the only reliable way to tell a crash from a normal exit.
+std::atomic<void (*)()> g_fault_hook{nullptr};
 void* g_veh = nullptr;
 
 // Options copied at install time and read by the handler.
@@ -105,6 +113,50 @@ std::string default_report_path() {
     size_t dot = p.find_last_of('.');
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) p.erase(dot);
     return p + "_crash.txt";
+}
+
+// Next to the report, a minidump of the same fault: <exe>_crash.dmp. Written from inside the handler because Windows
+// Error Reporting does not produce one here - LocalDumps is configured and the service is running, but no dump
+// appears even for a deliberate null write in a test program, so WER cannot be relied on. A dump is what makes a
+// fault inside a closed-source driver analysable at all: dbghelp gives registers and raw stacks for every thread,
+// which is more than the text report carries.
+bool write_minidump(const std::string& base) {
+#if !defined(_WIN32)
+    (void)base;
+    return false;
+#else
+    const HMODULE dbg = LoadLibraryW(L"dbghelp.dll");
+    if (!dbg) { NXLOG_E("crash", "minidump: dbghelp load failed (%lu)", GetLastError()); return false; }
+    using MiniDumpWriteDumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE,
+                                              PMINIDUMP_EXCEPTION_INFORMATION,
+                                              PMINIDUMP_USER_STREAM_INFORMATION,
+                                              PMINIDUMP_CALLBACK_INFORMATION);
+    auto fn = reinterpret_cast<MiniDumpWriteDumpFn>(
+        reinterpret_cast<void*>(GetProcAddress(dbg, "MiniDumpWriteDump")));
+    if (!fn) { NXLOG_E("crash", "minidump: no MiniDumpWriteDump"); return false; }
+    const HANDLE file = CreateFileW(std::wstring(base.begin(), base.end()).c_str(), GENERIC_WRITE, 0, nullptr,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) { NXLOG_E("crash", "minidump: create failed (%lu) path %s", GetLastError(), base.c_str()); return false; }
+    // A small dump, not a full-memory one: the process holds a ~12 GB heap, so MiniDumpWithFullMemory takes minutes
+    // and the process can be torn down by a second fault before it finishes (measured: the report was written and
+    // no dump ever appeared). Stacks are what is needed here - the faulting thread's registers plus every thread's
+    // call stack - and those are in a normal dump. Full memory can be asked for with NXRT_CRASH_FULL_DUMP=1.
+    MINIDUMP_TYPE type = static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules |
+                                                    MiniDumpWithProcessThreadData);
+    if (const char* full = std::getenv("NXRT_CRASH_FULL_DUMP"); full && full[0] == '1')
+        type = static_cast<MINIDUMP_TYPE>(type | MiniDumpWithFullMemory | MiniDumpWithHandleData);
+    MINIDUMP_EXCEPTION_INFORMATION mei{};
+    mei.ThreadId = GetCurrentThreadId();
+    mei.ExceptionPointers = static_cast<PEXCEPTION_POINTERS>(crash_last_exception_pointers());
+    mei.ClientPointers = FALSE;
+    const BOOL ok = fn(GetCurrentProcess(), GetCurrentProcessId(), file, type,
+                       mei.ExceptionPointers ? &mei : nullptr, nullptr, nullptr);
+    const DWORD err = GetLastError();
+    CloseHandle(file);
+    NXLOG_E("crash", "minidump: ok=%d err=%lu ep=%d -> %s", static_cast<int>(ok), err,
+            mei.ExceptionPointers ? 1 : 0, base.c_str());
+    return ok != FALSE;
+#endif
 }
 
 bool write_file(const std::string& path, const std::string& text) {
@@ -301,7 +353,23 @@ void emit(const std::string& text) {
     }
     log_flush();
     const std::string path = g_path_given ? g_path : default_report_path();
+    // This runs only on a real fault, which is the one signal that distinguishes a crash from a normal exit: the
+    // prewarm breadcrumb cannot tell them apart on its own, because a clean exit also leaves whatever was mid-build
+    // behind (the shutdown path does not run on that exit) and the same keys are rebuilt every run. So the set of
+    // builds in flight at the moment of the fault is committed to the skip list here, exactly once, and the next
+    // launch refuses those shader sets instead of handing them to the driver again.
+    if (void (*hook)() = g_fault_hook.load(std::memory_order_relaxed)) hook();
     if (!path.empty()) write_file(path, text);
+    // A dump of the same fault, for analysis after the fact. Written here rather than by WER because WER produces
+    // nothing in this environment (LocalDumps set, WerSvc running, and still no dump even for a deliberate null
+    // write in a test program).
+    if (!path.empty()) {
+        // "<exe>_crash.txt" -> "<exe>_crash.dmp": replace the extension, do not append a second filename to it.
+        std::string dmp = path;
+        const size_t dot = dmp.find_last_of('.');
+        if (dot != std::string::npos && dot > dmp.find_last_of("\\/")) dmp.erase(dot);
+        write_minidump(dmp + ".dmp");
+    }
     std::fwrite(text.data(), 1, text.size(), stderr);
     std::fflush(stderr);
     if (g_on_report) g_on_report(text.c_str(), g_user);
@@ -352,6 +420,8 @@ os::FaultResult crash_vectored(const os::FaultInfo& fault) {
 }
 
 }  // namespace
+
+void crash_set_fault_hook(void (*fn)()) { g_fault_hook.store(fn, std::memory_order_relaxed); }
 
 void crash_install(const CrashOptions& opt) {
     std::lock_guard<std::mutex> lk(g_install_mu);

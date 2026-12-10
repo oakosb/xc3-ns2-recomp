@@ -72,7 +72,15 @@ bool init(const InitOptions& opt) {
             NXLOG_I("runtime", "guest names: %zu", g);
         }
     }
-    if (opt.crash_handler) crash_install();
+    if (opt.crash_handler) {
+        // NXRT_CRASH_NO_TERMINATE=1: report the fault but let the process die the normal way instead of calling
+        // TerminateProcess. Needed to get a Windows Error Reporting dump for a fault inside a driver, where the
+        // terminating call runs before WER ever sees the exception and no dump is written. Debugging aid only.
+        nxrt::CrashOptions co;
+        const char* nt = std::getenv("NXRT_CRASH_NO_TERMINATE");
+        if (nt && nt[0] == '1') co.terminate = false;
+        crash_install(co);
+    }
     bool ok = true;
     if (opt.memory_init && !mem::init()) {
         NXLOG_E("runtime", "address-space layout could not be reserved");

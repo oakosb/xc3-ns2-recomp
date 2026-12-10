@@ -18,6 +18,8 @@ std::mutex g_fault_mu;
 static std::vector<PVOID> g_veh_tokens;          // the AddVectoredExceptionHandler tokens, in call order
 static std::vector<FaultHandler> g_handlers;      // the handlers, in call order
 static std::atomic<CrashHandler> g_crash_handler{nullptr};
+// The exception pointers of the fault being reported, valid only for the duration of the crash handler call.
+static std::atomic<PEXCEPTION_POINTERS> g_last_ep{nullptr};
 
 // The fault in Win32 terms.
 static void fault_info_from_record(const EXCEPTION_RECORD* rec, FaultInfo* out) {
@@ -90,7 +92,13 @@ LONG WINAPI unhandled_filter(PEXCEPTION_POINTERS ep) {
     fi.pc = ep && ep->ContextRecord ? ep->ContextRecord->Rip : 0;
     context_from_win(ep ? ep->ContextRecord : nullptr, &t_fault_context);
     t_fault_context_valid = true;
+    // Hand the exception pointers to the crash handler so it can write a minidump carrying the real exception record
+    // and context. Windows Error Reporting does not produce one in this environment (LocalDumps is configured,
+    // WerSvc runs, and even a deliberate null write in a test program leaves no dump), so the report path makes its
+    // own. Read back with crash_last_exception_pointers().
+    g_last_ep.store(ep, std::memory_order_relaxed);
     const bool quiet = ch(fi);
+    g_last_ep.store(nullptr, std::memory_order_relaxed);
     t_fault_context_valid = false;
     if (quiet) TerminateProcess(GetCurrentProcess(), 3);
     return EXCEPTION_CONTINUE_SEARCH;
@@ -171,3 +179,9 @@ bool guarded_run(bool (*fn)(void*), void* arg) {
 }
 
 }  // namespace nxrt::os
+
+namespace nxrt {
+// The exception pointers of the fault currently being reported, or nullptr. Valid only inside the crash handler: it
+// is what MiniDumpWriteDump needs to record the faulting thread's context.
+void* crash_last_exception_pointers() { return os::win_detail::g_last_ep.load(std::memory_order_relaxed); }
+}  // namespace nxrt

@@ -46,7 +46,11 @@ namespace nxrt::nvn::be::gpu {
 namespace {
 
 constexpr const char* kTag = "nvn.prewarm";
-constexpr char kMagic[8] = {'N', 'X', 'P', 'K', 'E', 'Y', 'S', '2'};
+// NXPKEYS3: bumped from 2 because a key restored from the file is memcpy'd straight into a GraphicsKey
+// and was never validated, so a record written under a slightly different layout (or a corrupted byte)
+// could index its fixed arrays out of range - the 0xC0000374 heap corruption GPL hit whenever the key
+// file was present. stub_key() now rejects such records; the bump makes every old file start afresh.
+constexpr char kMagic[8] = {'N', 'X', 'P', 'K', 'E', 'Y', 'S', '3'};
 constexpr size_t kStageBytes = sizeof(const ShaderInfo*) * 3;
 constexpr size_t kRestBytes = offsetof(GraphicsKey, tess) - kStageBytes;   // the tessellation stages are not recorded (tessellated keys never are)
 static_assert(offsetof(GraphicsKey, stage) == 0, "the shader pointers come first in GraphicsKey");
@@ -113,6 +117,217 @@ uint64_t digest_of(const Rec& r) {
     return d;
 }
 
+// FNV-1a over a shader hash's hex digits, with a tag byte so a shader identity can never collide with a key
+// digest in the same skip list.
+uint64_t digest_of_shader(const char* hash) {
+    uint64_t d = 1469598103934665603ull;
+    d = (d ^ 0x5C) * 1099511628211ull;                // domain tag: "this is one shader"
+    if (hash)
+        for (const char* p = hash; *p; ++p) d = (d ^ static_cast<uint8_t>(*p)) * 1099511628211ull;
+    return d;
+}
+uint64_t digest_of_shaders(const char* const* hashes, size_t n) {
+    uint64_t d = 1469598103934665603ull;
+    auto mix = [&d](uint8_t b) { d = (d ^ b) * 1099511628211ull; };
+    mix(0xA5);                                        // domain tag: "this is a shader set, not a key"
+    for (size_t i = 0; i < n; ++i) {
+        mix(static_cast<uint8_t>(i));
+        if (!hashes[i]) { mix(0); continue; }
+        mix(1);
+        for (const char* p = hashes[i]; *p; ++p) mix(static_cast<uint8_t>(*p));
+    }
+    return d;
+}
+
+// ---- [nvn] prewarm_breadcrumb: what faulted the driver's compiler -------------------------------------
+//
+// OFF BY DEFAULT ([nvn] prewarm_skip_faults = false). Set it to true only when a driver is actually faulting
+// inside vkCreateGraphicsPipelines on this machine and the run cannot get past it.
+//
+// What it does: a fault inside igc64 is fatal and returns no VkResult, so there is nothing to check. Instead the
+// shaders of every build are recorded before the driver is called, and the crash handler commits what was in flight
+// to a list. On the next launch those shader sets are refused instead of being handed to the driver again, so the
+// game gets past the fault at the cost of the pipelines those shaders feed.
+//
+// Why it is off by default: shipping it enabled turned one recurring crash into a silent loss of working pipelines,
+// because the fault was never proven to be about the shaders at all. Measured since: the same shaders compile
+// cleanly in a fresh process every time (250 real compiles), 36,222 distinct pipelines in one prepare-only process
+// run clean, and ASAN over 42 s of gameplay reports nothing. What is left is a fault that needs the full game's
+// state, and skipping shaders is a guess rather than a fix. Kept because it is the only tool that turns "it crashes
+// in the driver" into "it crashes on THIS shader", which is what you need to characterise a new fault.
+//
+// Both kinds of build are recorded: a whole pipeline from a GraphicsKey (the prewarm queue) and a
+// graphics-pipeline-library part built from shader modules (nvn_gpl.cpp get_part -> build_pre -> create_part, which
+// is where the reported fault landed). Either way the identification is a 64-bit digest, so one file and one list.
+std::string breadcrumb_path() {
+    std::string p = config_get_str("nvn", "prewarm_breadcrumb", "pipeline_keys.bad");
+    return p;
+}
+// The builds in flight right now. Kept apart from breadcrumb_path(): that file accumulates every key that ever
+// faulted and must never be cleared, while this one is rewritten per build.
+std::string inflight_path() {
+    const std::string p = breadcrumb_path();
+    return p.empty() ? p : p + ".now";
+}
+// What the previous run left in its in-flight file, before it was replaced. A digest has to be seen here TWICE in
+// a row to be blacklisted.
+//
+// The reason is that a leftover in-flight file is not by itself proof of a fault: a normal exit (--max-seconds, or
+// the window being closed) also leaves whatever was mid-build behind, and the shutdown path does not run on that
+// exit, so it cannot clean up. Measured: a plain clean exit left three innocent keys. But a key that really
+// faults the compiler is built again on every run, so it appears in the file every time, while a key that merely
+// happened to be mid-build appears once. Requiring two consecutive sightings makes the list self-correcting: a
+// false positive is dropped, a real fault always confirms.
+std::string previous_path() {
+    const std::string p = breadcrumb_path();
+    return p.empty() ? p : p + ".prev";
+}
+std::unordered_set<uint64_t> g_skip;          // digests that faulted the driver; guarded by g_mu
+bool g_skip_loaded = false;
+std::mutex g_crumb_mu;                        // guards the in-flight set below (not g_mu: workers hold neither)
+std::unordered_set<uint64_t> g_inflight;      // what the workers are inside the driver with right now
+
+// Records one build in flight. The file is rewritten only when the set changes identity, not on every build:
+// 1142 open/write/flush cycles per run in the build path was itself a source of trouble. A digest that is
+// already in the file needs no work at all.
+// The whole feature is gated on one switch ([nvn] prewarm_skip_faults, default FALSE). Read once: it decides whether
+// the breadcrumb file is loaded, whether builds are recorded, and whether the crash hook commits anything.
+bool skip_faults_enabled() {
+    static const bool on = config_get_bool("nvn", "prewarm_skip_faults", false);
+    return on;
+}
+
+void enter_build(uint64_t digest) {
+    if (!skip_faults_enabled()) return;
+    std::lock_guard<std::mutex> lk(g_crumb_mu);
+    if (!g_inflight.insert(digest).second) return;
+    const std::string path = inflight_path();
+    if (path.empty()) return;
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return;
+    for (uint64_t d : g_inflight) f.write(reinterpret_cast<const char*>(&d), sizeof d);
+    f.flush();                                // the point of this is that it survives a fatal fault
+}
+void leave_build(uint64_t digest) {
+    if (!skip_faults_enabled()) return;
+    std::lock_guard<std::mutex> lk(g_crumb_mu);
+    if (!g_inflight.erase(digest)) return;
+    const std::string path = inflight_path();
+    if (path.empty()) return;
+    std::error_code ec;
+    if (g_inflight.empty()) std::filesystem::remove(path, ec);
+}
+// A shader set recorded by create_graphics_pipeline_tracked (nvn_pipeline.cpp). This is the identification a
+// library-part build has: it never sees a GraphicsKey, only shader modules.
+//
+// Which set faulted cannot be pinned to a thread: igc64 faults on one of igvk64's OWN pool threads, never on the
+// thread that called vkCreateGraphicsPipelines. But only a handful of builds are ever in flight at once, so the
+// fault handler simply commits all of them - a tiny superset that still converges in one crash. That avoids the
+// earlier bug outright: this used to be a plain global that every prewarm worker wrote at once with no lock, which
+// corrupted the heap (0xC0000374) and hid the real fault behind a stream of unrelated crashes.
+thread_local uint64_t t_stage_digest = 0;          // last set THIS thread recorded (for leave_build)
+struct Inflight { uint64_t digest; std::array<char, 5 * 17> hashes; };
+std::vector<Inflight> g_inflight_stages;           // guarded by g_crumb_mu
+void note_stages(const char* const* hashes, size_t n) {
+    if (!skip_faults_enabled()) return;
+    if (n > 5) n = 5;
+    const uint64_t d = digest_of_shaders(hashes, n);
+    if (d == t_stage_digest) return;               // already recorded by this thread
+    Inflight e{};
+    e.digest = d;
+    for (size_t i = 0; i < n; ++i) {
+        if (!hashes[i]) continue;
+        for (size_t c = 0; c < 16 && hashes[i][c]; ++c) e.hashes[i * 17 + c] = hashes[i][c];
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_crumb_mu);
+        bool replaced = false;
+        for (Inflight& x : g_inflight_stages)
+            if (x.digest == t_stage_digest) { x = e; replaced = true; break; }
+        if (!replaced) g_inflight_stages.push_back(e);
+    }
+    if (t_stage_digest) leave_build(t_stage_digest);
+    t_stage_digest = d;
+    if (d) enter_build(d);
+}
+bool skip_stages(const char* const* hashes, size_t n) {
+    if (!skip_faults_enabled()) return false;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_skip.empty()) return false;
+    for (size_t i = 0; i < n; ++i)
+        if (hashes[i] && g_skip.count(digest_of_shader(hashes[i]))) return true;
+    return g_skip.count(digest_of_shaders(hashes, n)) != 0;
+}
+
+// Commits the builds in flight right now to the skip list. Called from the fault handler (nxrt/diag.h,
+// crash_set_fault_hook) - that is what makes this reliable: a normal exit never runs it, so a clean run cannot
+// blacklist anything, and the same keys being rebuilt every run cannot accumulate false entries either.
+//
+// Deliberately lock-free where it can be: it runs on a thread that has already faulted, possibly while holding one of
+// our own locks. Only the digest set is read, and the file is opened fresh.
+void commit_fault() {
+    if (!skip_faults_enabled()) return;
+    const std::string path = breadcrumb_path();
+    if (path.empty()) return;
+    std::ofstream f(path, std::ios::binary | std::ios::app);
+    if (!f) return;
+    // Everything in flight, and each of its shaders individually: a faulty shader appears in many pipeline
+    // combinations, so naming the shader converges in one crash where naming combinations converges one crash at a
+    // time. Taking the whole in-flight set rather than the faulting thread's set is safe here - at most a few
+    // builds are ever in flight - and needs no thread attribution, which is what went wrong before.
+    std::vector<Inflight> copy;
+    {
+        std::lock_guard<std::mutex> lk(g_crumb_mu);
+        copy = g_inflight_stages;
+    }
+    // A readable sidecar next to the digest file: the digests are opaque, and "which shader is this" is the question
+    // that actually matters. One line per set, one hash per stage slot ('-' = empty).
+    {
+        std::ofstream txt(path + ".txt", std::ios::app);
+        for (const Inflight& e : copy) {
+            if (!txt) break;
+            std::string line = "set";
+            for (size_t i = 0; i < 5; ++i) {
+                line += ' ';
+                line += e.hashes[i * 17] ? &e.hashes[i * 17] : "-";
+            }
+            txt << line << '\n';
+        }
+        if (txt) txt.flush();
+    }
+    for (const Inflight& e : copy) {
+        for (size_t i = 0; i < 5; ++i) {
+            if (!e.hashes[i * 17]) continue;
+            const uint64_t d = digest_of_shader(&e.hashes[i * 17]);
+            f.write(reinterpret_cast<const char*>(&d), sizeof d);
+        }
+        if (e.digest) f.write(reinterpret_cast<const char*>(&e.digest), sizeof e.digest);
+    }
+    f.flush();
+}
+// Reads the breadcrumb left by a previous run and merges it into the skip list. The file is NOT deleted here:
+// it is the accumulated record of keys that faulted the driver, and appending to it is how the list grows over
+// several runs. (The first version deleted it on load, so every successful run wiped what earlier crashes had
+// learned - the list oscillated between 0 and 3 entries and never converged.)
+void load_breadcrumb_locked() {
+    if (!skip_faults_enabled()) return;
+    if (g_skip_loaded) return;
+    g_skip_loaded = true;
+    const std::string path = breadcrumb_path();
+    if (path.empty()) return;
+    // Only the fault hook (commit_fault) writes this file, so anything in it really was in flight when the driver
+    // faulted. No cross-run inference is needed - which is just as well, because inferring it from a surviving
+    // in-flight file does not work: a normal exit leaves one too, and the prewarm rebuilds the same keys every run,
+    // so "seen twice" matched innocent keys (measured: 172 of them).
+    {
+        std::ifstream f(path, std::ios::binary);
+        uint64_t d = 0;
+        while (f.read(reinterpret_cast<char*>(&d), sizeof d))
+            if (d) g_skip.insert(d);
+    }
+    if (!g_skip.empty()) NXLOG_W(kTag, "%s: %zu shader set(s) faulted the driver's compiler and are skipped", path.c_str(), g_skip.size());
+}
+
 // The record of a key; false when it cannot be recorded (tessellation or no shader hash).
 bool rec_of(const GraphicsKey& key, Rec* r) {
     if (key.tess[0] || key.tess[1]) return false;
@@ -133,9 +348,27 @@ bool stub_key(const Rec& r, GraphicsKey& k, const ProgLayout*& pl) {
         if (!r.h[i]) continue;
         k.stage[i] = shader_cache().load_stub(hex16(r.h[i]));
         if (!k.stage[i]) return false;
+        // The stub must be the stage this slot of the key means. load_stub reads whatever the hash names, so a
+        // record whose hashes were written the wrong way round would put a fragment shader in the geometry slot,
+        // and the driver is then asked to build a pipeline whose stages contradict each other.
+        const ShaderStage want = i == 0 ? ShaderStage::Vertex : i == 1 ? ShaderStage::Fragment : ShaderStage::Geometry;
+        if (k.stage[i]->stage != ShaderStage::Unknown && k.stage[i]->stage != want) {
+            NXLOG_W(kTag, "key file record names %s in the %s slot: skipped", k.stage[i]->hash.c_str(),
+                    i == 0 ? "vertex" : i == 1 ? "fragment" : "geometry");
+            return false;
+        }
     }
     std::memcpy(reinterpret_cast<uint8_t*>(&k) + kStageBytes, r.rest, kRestBytes);
     k.uint_samplers = r.uint_samplers;
+    // A record is bytes from disk: unlike build_key (nvn_replay.cpp), nothing here has been clamped. The
+    // counts index fixed arrays in build_vi / build_pre / build_fo and in the GraphicsKey itself, so a record
+    // written by another build (or corrupted) would index past the end of a heap object. Reject it. The key
+    // file's own size check cannot catch this: the record size only pins the layout, not the field values.
+    if (k.color_count > 8 || k.attr_count > 16) return false;
+    for (uint32_t i = 0; i < k.attr_count; ++i) {
+        if (k.attr[i].binding >= 16) return false;      // indexes binding_instance[16]
+    }
+    if (k.topology > VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) return false;   // cast to VkPrimitiveTopology
     const ShaderInfo* st6[6] = {k.stage[0], k.stage[1], k.stage[2], nullptr, nullptr, nullptr};
     pl = prog_layout(st6);
     return pl != nullptr;
@@ -199,6 +432,35 @@ void append_record(const Rec& r) {
 void worker_main() {
     log_set_thread_name("nvn-prewarm");
     set_compile_thread_priority();
+    // [nvn] prewarm_stagger (ms, default 0 = off): hold a background build back while the game is creating its
+    // own pipelines, so the two are not inside the driver's compiler at the same time.
+    //
+    // Measured on an Intel Iris Xe (driver 32.0.101.7095): the process faults in igc64.dll+0x14d3d10 on a prewarm
+    // thread only when a populated pipeline_keys.bin is replayed while the game is creating hundreds of its own
+    // pipelines at boot. Clean runs show "pipelines_created +15" in the first hitch line, the runs that die show
+    // hundreds. The trigger is not the count of keys, the record layout, the pipeline layouts, or the memory
+    // footprint - each was ruled out by a controlled run - so the stagger targets the overlap itself.
+    //
+    // The wait happens BEFORE a job is taken off the queue. Sleeping while holding a job (state 1) would leave a
+    // draw that needs it waiting on a build no thread is running: that deadlocked the render thread for 3.6-8 s
+    // and froze the process. Waiting first leaves every job in the queue at state 0, where a draw can still claim it.
+    const int64_t stagger_ms = config_get_int("nvn", "prewarm_stagger", 0);
+    // Hold the whole boot queue until the game's first pipeline burst is over, then release it at once.
+    //
+    // The queue is released as a whole rather than one job at a time, and the wait happens before any job leaves
+    // the queue, because a draw that finds a key still queued at state 0 claims and builds it itself
+    // (prewarm_replay). Sleeping with a job in hand would leave such a draw waiting on a build nobody runs: that
+    // froze the render thread for 3.6-8 s in the first version of this. Here every key stays at state 0, so a
+    // draw's own path is untouched and only the background work is deferred.
+    if (stagger_ms > 0) {
+        for (int guard = 0; guard < 600 && !g_stop; ++guard) {
+            const int64_t a = pipelines_created_total();
+            std::this_thread::sleep_for(std::chrono::milliseconds(stagger_ms));
+            if (pipelines_created_total() == a) break;      // the game has stopped creating: release the queue
+        }
+        if (g_stop) return;
+        NXLOG_I(kTag, "prewarm: released the boot queue after the game's first pipeline burst (%lld ms stagger)", static_cast<long long>(stagger_ms));
+    }
     for (;;) {
         std::shared_ptr<Job> j;
         {
@@ -215,7 +477,25 @@ void worker_main() {
             NXFT("prewarm.build");
             GraphicsKey k;
             const ProgLayout* pl = nullptr;
-            if (stub_key(j->rec, k, pl)) p = build_graphics_pipeline(k, *pl);
+            // [nvn] prewarm_log (debug): the record about to be built. Written before the build, so when the
+            // driver faults inside it the last line in the log names the key that caused it.
+            static const bool plog = config_get_bool("nvn", "prewarm_log", false);
+            if (stub_key(j->rec, k, pl)) {
+                if (plog)
+                    NXLOG_I(kTag, "building vs %016llx fs %016llx gs %016llx: cc %u ac %u topo %u xfb %u samples %u",
+                            static_cast<unsigned long long>(j->rec.h[0]), static_cast<unsigned long long>(j->rec.h[1]),
+                            static_cast<unsigned long long>(j->rec.h[2]), k.color_count, k.attr_count,
+                            static_cast<unsigned>(k.topology), static_cast<unsigned>(k.xfb), k.samples);
+                // Breadcrumb: record the key about to be handed to the driver, so a fault inside the driver leaves
+                // it behind and the next launch skips it. Measured on an Intel Iris Xe (driver 32.0.101.7095): one
+                // geometry shader (dbac3eb4279a71c0) makes igc64 fault inside vkCreateGraphicsPipelines on
+                // igvk64's own worker thread. The SPIR-V is valid - it passes spirv-val, and its execution modes
+                // and interface match geometry shaders that work - so this is a driver defect, and the only
+                // usable response is to stop asking it to compile that key.
+                enter_build(j->digest);
+                p = build_graphics_pipeline(k, *pl);
+                leave_build(j->digest);
+            }
         }
         {
             std::lock_guard<std::mutex> lk(g_mu);
@@ -280,6 +560,15 @@ void saver_main() {
                     static_cast<unsigned long long>(g_stats.taken), static_cast<unsigned long long>(g_stats.waited), g_stats.wait_ms,
                     static_cast<unsigned long long>(g_stats.linked_meanwhile), static_cast<unsigned long long>(g_stats.claimed));
         }
+        // Live layout counts, every tick. A fault inside the driver's compiler just after the prewarm queue drains is
+        // very often a count that grew past what the driver can hold, and the last line before the fault is the only
+        // record of it. These are atomics updated under g_layout_mu in prog_layout (nvn_pipeline.cpp), so reading
+        // them takes no lock at all - going through the gauge registry here deadlocked, because gauge_read_all()
+        // holds the registry lock while the layout callback asks for g_layout_mu.
+        if (g_stats.recorded || g_stats.queued)
+            NXLOG_I(kTag, "live layouts: %lld program, %lld shared (prewarm built %llu of %llu)",
+                    static_cast<long long>(pipeline_layouts_live()), static_cast<long long>(shared_layouts_live()),
+                    static_cast<unsigned long long>(g_stats.built), static_cast<unsigned long long>(g_recs.size()));
         gpl_progress_log();
         if (now_tp >= next_summary) {
             next_summary += std::chrono::seconds(30);
@@ -299,7 +588,16 @@ void saver_main() {
 
 }  // namespace
 
+// Public entry points for nvn_pipeline.cpp. The bodies live in the anonymous namespace above; these are the
+// externally-linked names create_graphics_pipeline_tracked calls.
+void prewarm_note_stages(const char* const* hashes, size_t n) { note_stages(hashes, n); }
+bool prewarm_skip_stages(const char* const* hashes, size_t n) { return skip_stages(hashes, n); }
+// Registered as the crash fault hook: writes what was in flight to the skip file, so the next launch refuses it.
+void prewarm_commit_fault() { commit_fault(); }
+
 void prewarm_init() {
+    // Read a build in flight at fault time into the skip list: the one reliable signal that a run actually crashed.
+    nxrt::crash_set_fault_hook(&prewarm_commit_fault);
     // Read [nvn] gpl before anything is queued. It used to be consulted lazily by the first draw, which is after the prewarm has
     // already queued every recorded key: on a machine that dies during the first-frame pipeline batch, the "pipeline libraries off"
     // line never appeared and the switch looked ignored (#154). One call here, and the choice is in the log at boot.
@@ -317,8 +615,10 @@ void prewarm_init() {
             return;
         }
         load_file();
+        load_breadcrumb_locked();          // a key the previous run crashed on (g_mu is held here)
         // [nvn] prewarm_boot = false: a key waits until the game sets one of its shaders (the old behaviour)
         const bool boot = config_get_bool("nvn", "prewarm_boot", true);
+        size_t skipped = 0;
         g_rec_jobs.resize(g_recs.size());
         for (size_t i = 0; i < g_recs.size(); ++i) {
             auto j = std::make_shared<Job>();
@@ -326,13 +626,20 @@ void prewarm_init() {
             j->digest = digest_of(j->rec);
             g_rec_jobs[i] = j;
             g_jobs[j->digest].push_back(j);
+            if (!g_skip.empty() && g_skip.count(j->digest)) {
+                j->state = 3;              // never built: this key faulted the driver's compiler in an earlier run
+                ++skipped;
+                continue;
+            }
             if (boot) {
                 j->in_queue = true;
                 g_queue.push_back(j);
                 parts.push_back(j->rec);
             }
         }
-        g_stats.queued = boot ? g_recs.size() : 0;
+        if (skipped)
+            NXLOG_W(kTag, "prewarm: %zu recorded key(s) skipped: they faulted the driver's compiler in an earlier run", skipped);
+        g_stats.queued = boot ? g_recs.size() - skipped : 0;
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
         const int64_t want = config_get_int("nvn", "prewarm_threads", std::clamp<int64_t>(hw / 6, 1, 4));
         for (int64_t i = 0; i < want; ++i) g_workers.emplace_back(worker_main);
@@ -464,6 +771,19 @@ void prewarm_shutdown() {
     g_cv.notify_all();
     for (auto& t : workers) t.join();
     if (saver.joinable()) saver.join();
+    // Reached only on a clean shutdown: no build was inside the driver when we stopped, so the in-flight file
+    // names nothing that faulted. Remove it, or the next launch would blacklist keys that merely happened to be
+    // mid-build when the process exited normally (measured: three innocent keys on a plain --max-seconds exit).
+    // A fatal fault never reaches this code, which is exactly what makes a surviving file meaningful.
+    {
+        std::lock_guard<std::mutex> lk(g_crumb_mu);
+        g_inflight.clear();
+        const std::string path = inflight_path();
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    }
     std::lock_guard<std::mutex> lk(g_mu);
     for (auto& [h, vec] : g_jobs)
         for (auto& j : vec)

@@ -53,6 +53,13 @@ struct CrashOptions {
 // Installs the last-chance crash handler (os::set_crash_handler) and a fault handler for stack overflow and guest traps
 // 0xE0000001/2 (os::fault_handler_add). Idempotent.
 void crash_install(const CrashOptions& opt = {});
+// Called once inside the fault handler, before the report is written, on the faulting thread. For recording what
+// was in flight when the fault happened (the NVN pipeline layer uses it to skip a driver-faulting pipeline on the
+// next launch). Keep it short and free of locks that a faulting thread could already hold.
+void crash_set_fault_hook(void (*fn)());
+// The EXCEPTION_POINTERS of the fault being reported, or nullptr. Valid only inside the crash handler; used to give
+// MiniDumpWriteDump the faulting thread's context.
+void* crash_last_exception_pointers();
 void crash_uninstall();
 // Builds the report text for an exception without terminating (also used by the self-test).
 // Layout (every section is always present, with "(none)" when it has nothing):
