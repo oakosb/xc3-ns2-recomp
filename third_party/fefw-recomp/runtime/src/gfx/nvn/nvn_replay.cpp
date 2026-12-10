@@ -687,6 +687,10 @@ struct RStats {
     // [nvn] replay_stats: what the ops themselves cost, by op code. Only collected while sampling is on, so the pair
     // of TSC reads per op is not paid in normal play; 15k ops a frame would otherwise cost more than it measures.
     uint64_t op_cyc[kRsOpMax] = {}, op_n[kRsOpMax] = {};
+    // [nvn] replay_stats: build_set's cost split into the binding loop (resolving every binding and mixing the key) and
+    // everything after it (the cache lookup and, on a miss, the write). Resolving dominating means the cost is
+    // structural to per-draw binding; a miss path dominating means the cache key or the write is worth attacking.
+    uint64_t sc_all_cyc = 0, sc_loop_cyc = 0, sc_n = 0;
     uint64_t draws = 0, draws_desc = 0, draws_pipe = 0, draws_ubo = 0, sets = 0, set_hits = 0, set_writes = 0, res_tex = 0, res_img = 0, res_memo = 0;
     uint64_t binds = 0, binds_same = 0, layouts = 0, keys = 0, dispatches = 0;
     uint64_t miss_first = 0, miss_uboofs = 0, miss_ubo = 0, miss_tex = 0, miss_other = 0;   // set cache misses by what differs from the last set of that layout
@@ -836,6 +840,13 @@ void rs_report() {
         }
         NXLOG_I("nvn.rstats", "op cost: %s | all ops %.2f ms/frame", olen ? obuf : "none",
                 op_total * us_per_cyc / 1000.0 / frames);
+        // [nvn] replay_stats: build_set, split into resolving the bindings and the cache lookup + write.
+        const double sc_all = static_cast<double>(s.sc_all_cyc) * us_per_cyc / 1000.0 / frames;
+        const double sc_loop = static_cast<double>(s.sc_loop_cyc) * us_per_cyc / 1000.0 / frames;
+        NXLOG_I("nvn.rstats", "set cost: %.2f ms/frame over %.0f builds = %.2f us each | resolve %.2f (%.0f%%), "
+                              "lookup+write %.2f",
+                sc_all, static_cast<double>(s.sc_n) / frames, s.sc_n ? sc_all * 1000.0 / (static_cast<double>(s.sc_n) / frames) : 0.0,
+                sc_loop, sc_all > 0.0 ? 100.0 * sc_loop / sc_all : 0.0, sc_all - sc_loop);
     }
     // [nvn] fb_memo: how often the feedback scan was answered from the memo, and whether the self-check ever disagreed.
     static uint64_t fb_hits_last = 0;
@@ -3105,6 +3116,16 @@ struct PushSet0 {
 };
 
 VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push0 = nullptr) {
+    // [nvn] replay_stats: the whole call, and the binding loop inside it (sc_loop_cyc, accumulated below).
+    struct SetAll {
+        uint64_t t0;
+        SetAll() : t0(rs_on() ? rs_cycles() : 0) {}
+        ~SetAll() {
+            if (!t0) return;
+            g_rs.sc_all_cyc += rs_cycles() - t0;
+            ++g_rs.sc_n;
+        }
+    } set_all;
     const std::vector<uint32_t>& sidx = pl.set_binding_idx[set];
     const size_t nb = sidx.size();
     const bool use_push0 = (set == 0 && pl.push_set0 && out_push0 != nullptr && nb <= 32);
@@ -3659,6 +3680,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
         if (!use_tpl && !use_push0) p_writes->push_back(w);
     }
     ++g_rs.sets;
+    if (set_all.t0) g_rs.sc_loop_cyc += rs_cycles() - set_all.t0;   // everything up to here is the binding loop
     if (use_push0) {
         out_push0->ready = true;
         g_rs.set_writes += out_push0->count;
