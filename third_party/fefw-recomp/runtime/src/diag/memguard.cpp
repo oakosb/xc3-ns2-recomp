@@ -201,8 +201,19 @@ void memguard_start(const MemGuardOptions& opt) {
     std::lock_guard<std::mutex> ctl(g_ctl);
     if (g_thread.joinable()) return;  // already running: ignored
 
+    // [memory] limit_gb: the footprint ceiling. Defaults are deliberately loose now.
+    //
+    // The guard compares committed private bytes (PROCESS_MEMORY_COUNTERS.PagefileUsage), which counts the emulated
+    // heap as it is touched *plus* every Vulkan allocation. On an integrated GPU those are the same physical RAM, so
+    // the two add up: a well-explored save commits ~12 GB of guest heap and ~4 GB of Vulkan, and the old default of
+    // 16 tripped on a machine with 63 GB free while the process's working set was a flat 12 GB. Play reached 7,078
+    // frames and died on the counter, not on any fault.
+    //
+    // 48 leaves room for the guest heap plus Vulkan on this generation of hardware. Lower it ([memory] limit_gb) on
+    // a small-RAM machine if the host starts paging - the point of the guard is to stop a runaway, not to ration a
+    // machine that has memory to spare.
     Settings s{};
-    s.limit = opt.limit_bytes ? opt.limit_bytes : gb_to_bytes(memguard_limit_gb(config_get_str("memory", "limit_gb", game::info().platform == game::Platform::Switch2 ? "16" : "8").c_str()));
+    s.limit = opt.limit_bytes ? opt.limit_bytes : gb_to_bytes(memguard_limit_gb(config_get_str("memory", "limit_gb", game::info().platform == game::Platform::Switch2 ? "48" : "16").c_str()));
     const int64_t poll = config_get_int("memory", "poll_ms", 250);
     s.poll_ms = opt.poll_ms ? opt.poll_ms : (poll > 0 ? static_cast<uint32_t>(poll) : 250u);
     s.on_exceed = opt.on_exceed;
