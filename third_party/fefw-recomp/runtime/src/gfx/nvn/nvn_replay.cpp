@@ -678,9 +678,15 @@ enum RsZone : int { kRsHead, kRsPrep, kRsFb, kRsPass, kRsPipe, kRsDyn, kRsSets, 
                    kRsKey, kRsLookup, kRsBind,   // the three parts of the pipe zone (nested timers, they do not disturb the marks)
                    kRsPrepAttach, kRsPrepTex, kRsPrepUpscale,   // the three parts of the prep zone: attachments, textures, upscale
                    kRsN };
+// One entry per op code, for the per-op cost counters in RStats. Sized from the enum itself so adding an op cannot
+// silently overflow the array.
+constexpr int kRsOpMax = static_cast<int>(Op::Count);
 enum EpWhy : int { kEpTarget, kEpLayout, kEpTexPrep, kEpBarFb, kEpBar, kEpQuery, kEpClear, kEpCopy, kEpOther, kEpN };
 struct RStats {
     uint64_t cyc[kRsN] = {};
+    // [nvn] replay_stats: what the ops themselves cost, by op code. Only collected while sampling is on, so the pair
+    // of TSC reads per op is not paid in normal play; 15k ops a frame would otherwise cost more than it measures.
+    uint64_t op_cyc[kRsOpMax] = {}, op_n[kRsOpMax] = {};
     uint64_t draws = 0, draws_desc = 0, draws_pipe = 0, draws_ubo = 0, sets = 0, set_hits = 0, set_writes = 0, res_tex = 0, res_img = 0, res_memo = 0;
     uint64_t binds = 0, binds_same = 0, layouts = 0, keys = 0, dispatches = 0;
     uint64_t miss_first = 0, miss_uboofs = 0, miss_ubo = 0, miss_tex = 0, miss_other = 0;   // set cache misses by what differs from the last set of that layout
@@ -733,6 +739,24 @@ struct RsScope {
     explicit RsScope(int z) : zone(z), t0(rs_on() ? rs_cycles() : 0) {}
     ~RsScope() { if (t0) g_rs.cyc[zone] += rs_cycles() - t0; }
 };
+// The same idea per op code, for [nvn] replay_stats: it answers "is the replay 1,700 heavy draws or 15,000 cheap state
+// ops", which decides whether a targeted fix is worth anything or the loop itself has to be split across threads. The
+// destructor runs at the end of every loop iteration, including the cases that continue or break out of the switch, so
+// no op is counted twice or missed.
+struct RsOpScope {
+    int i; uint64_t t0;
+    explicit RsOpScope(Op op) : i(static_cast<int>(op)), t0(rs_on() ? rs_cycles() : 0) {}
+    ~RsOpScope() {
+        if (!t0) return;
+        const uint64_t t = rs_cycles();
+        // CallCommands recurses into run_list, so its timer contains every nested draw: counting it would add the
+        // whole frame to the total a second time. Its own dispatch cost is the only thing lost by skipping it.
+        if (i >= 0 && i < kRsOpMax && static_cast<Op>(i) != Op::CallCommands) {
+            g_rs.op_cyc[i] += t - t0;
+            ++g_rs.op_n[i];
+        }
+    }
+};
 void rs_report() {
     using clk = std::chrono::steady_clock;
     static uint64_t last_p = 0, last_tsc = 0;
@@ -780,6 +804,39 @@ void rs_report() {
     // [nvn] replay_stats (round 45): what the pipe zone is made of - the key build, the pipeline lookup and the bind.
     NXLOG_I("nvn.rstats", "pipe split: key %.2f lookup %.2f bind %.2f us/draw (pipe zone %.2f; %.0f keys/frame)",
             dus(kRsKey), dus(kRsLookup), dus(kRsBind), dus(kRsPipe), s.keys * pf);
+    // [nvn] replay_stats: where the ops themselves go. Six most expensive op codes per frame, with the average cost of
+    // one. A single dominant entry means that case is worth optimising; time spread evenly over many op codes means the
+    // replay loop has to be split across threads instead.
+    {
+        struct OpTop { int i; uint64_t c; } top[6] = {};
+        double op_total = 0.0;
+        for (int i = 0; i < kRsOpMax; i++) {
+            const uint64_t c = s.op_cyc[i];
+            op_total += static_cast<double>(c);
+            if (!c) continue;
+            int j = 0;
+            while (j < 6 && top[j].c >= c) ++j;
+            if (j < 6) {
+                for (int k = 5; k > j; --k) top[k] = top[k - 1];
+                top[j] = {i, c};
+            }
+        }
+        char obuf[420];
+        size_t olen = 0;
+        obuf[0] = 0;
+        for (int k = 0; k < 6 && top[k].c; k++) {
+            const double n = static_cast<double>(s.op_n[top[k].i]);
+            const int w = std::snprintf(obuf + olen, sizeof obuf - olen, "%s%s %.2f ms (%.0f/frame, %.2f us each)",
+                                        k ? ", " : "", op_name(static_cast<Op>(top[k].i)),
+                                        static_cast<double>(top[k].c) * us_per_cyc / 1000.0 / frames,
+                                        n / frames,   // counts are collected on sampled frames only, not on presents
+                                        n > 0.0 ? static_cast<double>(top[k].c) * us_per_cyc / n : 0.0);
+            if (w <= 0 || static_cast<size_t>(w) >= sizeof obuf - olen) break;
+            olen += static_cast<size_t>(w);
+        }
+        NXLOG_I("nvn.rstats", "op cost: %s | all ops %.2f ms/frame", olen ? obuf : "none",
+                op_total * us_per_cyc / 1000.0 / frames);
+    }
     // [nvn] fb_memo: how often the feedback scan was answered from the memo, and whether the self-check ever disagreed.
     static uint64_t fb_hits_last = 0;
     NXLOG_I("nvn.rstats", "fb memo: %.0f hits/frame of %.0f draws, mode %d, %llu mismatches since start",
@@ -7404,6 +7461,7 @@ void run_list(const CmdList& list, int depth) {
     const bool check_same = sb_on || rs_on();
     for (RecordReader r(list); r.next();) {
         const Op op = r.op();
+        RsOpScope rs_op(op);   // [nvn] replay_stats: this op's cost, from here to the end of the iteration
         if (op >= Op::DrawArrays) {
             if (!g_pending_reports.empty()) pending_reports_before_op(r);
             if (out_any()) {
