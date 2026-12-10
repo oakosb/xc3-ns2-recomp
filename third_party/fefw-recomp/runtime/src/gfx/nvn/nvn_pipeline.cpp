@@ -140,8 +140,29 @@ std::atomic<bool> g_gpl_cache_ready{false};
 std::atomic<bool> g_cache_save_on{true};
 // [nvn] compile_serial: one thread inside the driver's SPIR-V compiler at a time (see create_module).
 std::mutex& driver_compile_mutex() { static std::mutex m; return m; }
+// Default: parallel. One thread in the compiler is much safer - two threads inside igvk64's compiler have faulted on
+// Intel parts, which is why Longshot gates exactly this on Intel Windows (its IntelDriverGate) - but it is nowhere
+// near usable as a default here, and that was measured rather than assumed:
+//
+//   compile_serial = 0 : 595 frames in 60 s, 59.4 fps, 145 ms of stalls, rendered normally
+//   compile_serial = 1 : no frames at all in 60 s, black screen, still compiling
+//
+// (Iris Xe, driver 32.0.101.7095, prepared 235k-part cache.) Longshot reports the same shape of cost from the other
+// side - a first visit at one thread in the compiler froze 248 s in one field and 409 s in a town on an Arc B580, and
+// preparing 32,623 pipelines one at a time reached 77% after 7 h 35 min on an Arc iGPU. It keeps its gate because it
+// faults without it; we do not have that report for this part, and we cannot pay this price to avoid a fault nobody
+// has seen here.
+//
+// So: parallel unless asked otherwise. If two threads in the compiler do start faulting on some Intel part, that part
+// wants this set to 1 - which costs a first visit minutes, so preparation has to be complete first (see
+// [nvn] prepare_all_rasters and the prewarm queue).
 bool compile_serial() {
-    static const bool on = config_get_bool("nvn", "compile_serial", false);
+    static const bool on = [] {
+        const bool r = config_get_bool("nvn", "compile_serial", false);
+        NXLOG_I(kTag, "driver compiler %s; [nvn] compile_serial = 1 serialises it (first visits then take minutes), "
+                      "0 or unset keeps it parallel", r ? "one thread at a time" : "parallel");
+        return r;
+    }();
     return on;
 }
 std::shared_mutex g_cache_rw_mu;   // shared by pipeline compiles, exclusive for vkGetPipelineCacheData & shutdown
