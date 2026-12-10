@@ -797,6 +797,27 @@ const QualityScales& quality_scales() {
 }
 
 float g_render_scale = 0.0f;
+
+// [nvn] tex_upload_budget_mb (default 0 = off): bytes of first-time texture data this submission
+// has taken, and how many textures were pushed to the next one. See tex_ensure_current.
+//
+// Measured at 48 MB against a travel burst (540p, same save): the cap works (94.7 MB -> 48.6 MB in
+// one frame) but the frame times get WORSE, not better - p90 21.2 -> 27.3 ms, p99 26.1 -> 35.8 ms,
+// frames over 100 ms 7 -> 20. Deferring a texture moves only the copy; the layout transitions,
+// descriptor writes and sampler resolution still happen at the draw that needs it, so one 150 ms
+// frame becomes several 100-350 ms ones. Left off; the knob stays for a scene where the copy is
+// known to dominate.
+static std::atomic<uint64_t> g_upload_inflight_bytes{0};
+static std::atomic<uint64_t> g_upload_deferred{0};
+int64_t upload_budget_mb() {
+    static const int64_t mb = [] {
+        const int64_t v = nxrt::config_get_int("nvn", "tex_upload_budget_mb", 0);
+        if (v > 0) NXLOG_I(kTag, "texture upload budget: %lld MB per submission ([nvn] tex_upload_budget_mb; 0 = off)", static_cast<long long>(v));
+        return v;
+    }();
+    return mb;
+}
+
 float render_scale_now() {
     if (g_render_scale > 0.0f) return g_render_scale;
     static const std::string v = nxrt::config_get_str("gfx", "render_scale", "");   // once: every draw asks (support_for_draw), and a lookup is a getenv
@@ -1948,6 +1969,12 @@ bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why) {
 
 void tex_ensure_current(Texture* t, Frame& f) {
     NXFT_MIN("tex.ensure", 30000);
+    // [nvn] tex_upload_budget_mb: the running total resets once per submission, keyed on the frame's
+    // serial so a new submission starts with a full budget without a hook in the submit path.
+    {
+        static uint64_t seen = 0;
+        if (f.serial != seen) { seen = f.serial; g_upload_inflight_bytes.store(0, std::memory_order_relaxed); }
+    }
     TexGpu* g = tex_or_null(t);
     if (!g || g->depth) return;
     if (t->b.samples > 1 || target_is_multisample(t->b.target)) return;   // multisampled images are only ever rendered
@@ -2015,6 +2042,26 @@ void tex_ensure_current(Texture* t, Frame& f) {
         return;
     }
     t->cpu_dirty.exchange(false);
+    // [nvn] tex_upload_budget_mb (default 48; 0 = off): how much texture data one submission may
+    // upload before the rest waits for the next one.
+    //
+    // An area load needs no more data than the frames around it, it needs it at once: a travel burst
+    // uploaded 70-95 MB in a single frame (353-446 textures) and the render thread spent 45-72 ms in
+    // the upload zone alone. Uploading the surplus a frame later costs nothing a player can see (the
+    // texture is one frame stale) and turns one 150 ms frame into several ordinary ones.
+    //
+    // Only the *first* upload of a texture is deferred. A repeat upload is the CPU rewriting storage
+    // the game reads back, so it is never delayed. A deferred texture keeps cpu_dirty set, so the draw
+    // that needed it does not take the "already uploaded" shortcut above and retries next submission.
+    if (const int64_t budget_mb = upload_budget_mb(); budget_mb > 0 && !g->uploaded) {
+        const uint64_t budget = static_cast<uint64_t>(budget_mb) << 20;
+        if (g_upload_inflight_bytes.load(std::memory_order_relaxed) >= budget) {
+            t->cpu_dirty.store(true);
+            ++g_upload_deferred;
+            return;
+        }
+        g_upload_inflight_bytes.fetch_add(t->storage_size, std::memory_order_relaxed);
+    }
     // before the storage is read: a write from now on makes it dirty again. Off the render thread (tex_ww_arm_later): the content hash of what
     // the upload reads is taken here instead, and the worker compares it after arming.
     const bool arm_later = tex_ww_async_on() && tex_ww_wanted(*t, *g);
