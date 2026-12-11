@@ -337,10 +337,13 @@ void sched_apply(KThread& t) {
     if (si.active && si.soft) {
         // The pool as affinity, the console core's processor as the ideal one: Windows runs the thread there when it is free and on any idle
         // processor of the pool otherwise, instead of leaving it ready behind whatever holds that one processor.
+        // The ideal processor goes FIRST, the pool last: POSIX applies an ideal processor as an affinity of that one processor
+        // (os/posix/os_thread.cpp, set_thread_ideal_processor), so asking for it after the pool left every guest thread pinned to one
+        // processor - soft was strict on Linux, and console core 5's threads, all on processor 0, starved there (debug note 422 again).
         const int c = t.ideal_core >= 0 && (t.core_mask >> t.ideal_core & 1) ? t.ideal_core : (t.core_mask ? lowest_bit(t.core_mask) : 0);
         const uint64_t m = si.pool;
-        os::set_thread_affinity_handle(h, m);
         os::set_thread_ideal_processor_handle(h, lowest_bit(si.host_masks[c % si.cores]));
+        os::set_thread_affinity_handle(h, m);
         os::set_thread_priority_boost_handle(h, true);   // the host's dynamic boost off
         t.host_affinity.store(m, std::memory_order_relaxed);
     } else if (si.active) {

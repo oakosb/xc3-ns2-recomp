@@ -5,9 +5,11 @@
 // registration of the lifted module tables (NxModule) in nxmodule.cpp.
 // Pattern from smo-recomp runtime/core/hostrt.c (host_import with in_import bookkeeping, stx_diag, guest_trap / guest_unimpl).
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <set>
 
+#include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
@@ -38,6 +40,21 @@ void host_import(Ctx* c, uint32_t import_id) {
         nxrt::trap(what, import_id);
     }
     nxrt::detail::count_import();
+    // [diag] import_sample (env NXRT_DIAG_IMPORT_SAMPLE, one log line every N import calls): which import, on which
+    // thread, and the guest address it was called from. A guest that spins without touching a service - XC3's Event
+    // Theater load does exactly that - can only be read through the imports its threads make.
+    static const int64_t s_sample = [] {
+        const char* e = std::getenv("NXRT_DIAG_IMPORT_SAMPLE");   // read here, not through [diag]: the first import
+        return e ? std::atoll(e) : int64_t{0};                    // happens before the config file is loaded
+    }();
+    if (s_sample > 0) {
+        static std::atomic<uint64_t> s_n{0};
+        if (s_n.fetch_add(1, std::memory_order_relaxed) % static_cast<uint64_t>(s_sample) == 0) {
+            const nxrt::kernel::KThread* t = nxrt::kernel::current_thread();
+            NXLOG_I("imports", "%s: %s from %llx", t ? t->name.c_str() : "host", nxrt::import_name(import_id),
+                    static_cast<unsigned long long>(c->x[30] - 4));
+        }
+    }
     const char* saved_name = c->in_import;
     const uint64_t saved_from = c->import_from;
     c->in_import = nxrt::import_name(import_id);

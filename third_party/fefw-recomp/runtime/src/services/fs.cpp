@@ -241,6 +241,20 @@ struct OpenCount {
 
 std::atomic<fsapi::SaveIoHook> g_save_io_hook{nullptr};
 
+// [fs] trace_files (NXRT_FS_TRACE_FILES): names every file the game opens and every read it makes through the file handle,
+// with the result code. The IStorage trace above only sees the archive reads the asset loader does; a file-level open that
+// fails (a scene whose data is missing) was invisible before this, and the game's own error path for it is silent.
+bool file_trace_on() {
+    static const bool on = config_get_bool("fs", "trace_files", false);
+    return on;
+}
+bool file_trace_budget() {
+    static const uint64_t limit = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("fs", "trace_limit", 6000)));
+    static std::atomic<uint64_t> n{0};
+    return n.fetch_add(1, std::memory_order_relaxed) < limit;
+}
+
+
 std::shared_ptr<Service> make_file(std::shared_ptr<fs::VFile> f, const std::string& path, bool save) {
     auto open = std::make_shared<OpenCount>(g_open_files);
     return make_iface("nn::fssrv::sf::IFile", [f, path, save, open](Service& s) {
@@ -252,6 +266,9 @@ std::shared_ptr<Service> make_file(std::shared_ptr<fs::VFile> f, const std::stri
             uint64_t got = 0;
             auto* dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(out.addr));
             const uint32_t r = f->read(off, dst, std::min(size, out.size), &got);
+            if (file_trace_on() && file_trace_budget())
+                NXLOG_I("fs", "file read %s off=%lld size=%llu got=%llu -> 0x%x", path.c_str(), (long long)off,
+                        (unsigned long long)size, (unsigned long long)got, r);
             if (r) return r;
             if (save && got) {
                 if (const fsapi::SaveIoHook hook = g_save_io_hook.load(std::memory_order_acquire)) hook(path.c_str(), off, dst, got, false);
@@ -379,6 +396,8 @@ std::shared_ptr<Service> make_filesystem(std::shared_ptr<Volume> v, std::string 
             std::shared_ptr<fs::VFile> f;
             const uint32_t r = v->open_file(p, req.arg<uint32_t>(0), &f);
             diag_note_file("open", (label + p).c_str());
+            if (file_trace_on() && file_trace_budget())
+                NXLOG_I("fs", "file open %s%s mode %u -> 0x%x", label.c_str(), p.c_str(), req.arg<uint32_t>(0), r);
             // Name every movie file the game opens. Which cutscene is playing was the one fact the film logs could not supply, and
             // the file name carries the family (`mv` feature film, `bf`, `of` short insert, `qst`) that decides how the player is
             // driven (2026-11-22).
@@ -539,8 +558,11 @@ void trace_read(const fs::RomfsImage* img, int64_t off, int64_t size) {
         if (tag_logs.fetch_add(1) < 15) NXLOG_I("fs", "tag: %s", name);
     }
     if (!on) return;
+    // [fs] trace_limit (NXRT_FS_TRACE_LIMIT): lines this trace may spend. The boot and the loading screen spend the old fixed
+    // 6000 long before a cutscene plays, so a bring-up run that asks "did the theatre read anything at all" needs more.
+    static const uint64_t limit = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("fs", "trace_limit", 6000)));
     static uint64_t n = 0;
-    if (n++ >= 6000) return;
+    if (n++ >= limit) return;
     NXLOG_I("fs", "read off=%lld size=%lld %s%s%s", static_cast<long long>(off), static_cast<long long>(size),
             name[0] ? "file=" : "", name, name[0] ? "" : "");
 }

@@ -79,14 +79,17 @@ void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
         NXLOG_W("sched", "render_place = %s: nothing to apply", how.c_str());
         return;
     }
-    os::set_thread_affinity_handle(h, aff);
+    // Ideal processor first, affinity last: POSIX applies an ideal processor as an affinity of that one processor, so the other order
+    // dropped the pool - render_place = apart asked for 0x3ff and left the render thread on processor 0, with console core 5's threads.
     os::set_thread_ideal_processor_handle(h, ideal);
+    os::set_thread_affinity_handle(h, aff);
     if (how == "apart") {
         os::set_thread_priority_handle(h, os::kPriorityAboveNormal);
         os::set_thread_priority_boost_handle(h, true);
     }
+    const uint64_t real = os::thread_affinity_of(h);     // what the host has, which on POSIX is not always what was asked for above
     NXLOG_I("sched", "render_place = %s: %s (tid %u) ideal processor %d -> %d, affinity %llx%s", how.c_str(), r.name.c_str(), r.host_tid, before, os::get_thread_ideal_processor(h),
-            (unsigned long long)aff, dedicated ? " (dedicated core, above_normal)" : "");
+            (unsigned long long)(real ? real : aff), dedicated ? " (dedicated core, above_normal)" : "");
 }
 
 void placer(std::string how, bool log) {

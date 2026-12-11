@@ -195,9 +195,11 @@ void* thread_trampoline(void* p) {
     while (!h->released) pthread_cond_wait(&h->gate_cv, &h->gate_mu);
     pthread_mutex_unlock(&h->gate_mu);
     if (h->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) handle_free(h);
-    // The placement asked for before the resume is applied here, on the thread itself.
-    if (r->ideal >= 0) set_affinity_of(r, 1ull << r->ideal);
-    else if (r->affinity) set_affinity_of(r, r->affinity);
+    // The placement asked for before the resume is applied here, on the thread itself. The affinity wins over the ideal processor: an
+    // ideal is only a preference the host puts into effect as an affinity of that one processor here, so letting it win pinned every
+    // thread placed before it started - which is every guest thread - to the ideal and dropped the pool (soft was strict on Linux).
+    if (r->affinity) set_affinity_of(r, r->affinity);
+    else if (r->ideal >= 0) set_affinity_of(r, 1ull << r->ideal);
     if (r->has_priority) set_priority_of(r, r->priority);
     r->started.store(true, std::memory_order_release);
     // The exit bookkeeping runs whether the function returns or the thread exits from inside it.

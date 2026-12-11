@@ -19,6 +19,8 @@ fefw	tw_probe_off
 fefw	tw_probe_vt	
 fefw	tw_probe_watch	
 fs	tag_textures	
+fs	trace_files	
+fs	trace_limit	
 fs	trace_reads	
 fs	trace_stack_file	
 gfx	render_scale	
@@ -35,6 +37,8 @@ media	video_decoder_log
 memory	heap_commit_mb	
 nvn	async_submit	
 nvn	barrier_keeps_pass	
+nvn	capture_dir	
+nvn	compile_serial	
 nvn	compute_direct	
 nvn	compute_shadows	
 nvn	cull_off_all	
@@ -62,6 +66,10 @@ nvn	fs_debug
 nvn	gfx_ssbo_readonly	
 nvn	gob_switch1	
 nvn	gpl_async	
+nvn	gpl_diag	
+nvn	gpl_log_parts	
+nvn	gpl_max_parts	
+nvn	gpl_warm_parts	
 nvn	gpu_untile	
 nvn	hid_dbg	
 nvn	hot_state_file	
@@ -70,12 +78,19 @@ nvn	lean_draws
 nvn	log_textures	
 nvn	mirror_arm_ms	
 nvn	mirror_hot_used	
+nvn	module_clear_trace	
 nvn	out_memo	
 nvn	pad_dbg	
 nvn	pool_cache	
 nvn	pool_import_granule_mb	
+nvn	prepare_all_rasters	
 nvn	present_ahead	
 nvn	prewarm_boot	
+nvn	prewarm_breadcrumb	
+nvn	prewarm_gpl_parts	
+nvn	prewarm_log	
+nvn	prewarm_skip_faults	
+nvn	prewarm_stagger	
 nvn	push_uniforms	
 nvn	quad_split	
 nvn	replay_stats	
@@ -91,6 +106,7 @@ nvn	shader_preload_threads
 nvn	shadow_always	
 nvn	skip_fs_file	
 nvn	skip_light0	
+nvn	skip_shaders	
 nvn	sparse_bc7_quality	
 nvn	sparse_filler_min	
 nvn	sparse_image_max_mb	
@@ -105,6 +121,7 @@ nvn	stencil_under_ro
 nvn	submit_batch	
 nvn	tex_prep_stage_kb	
 nvn	tex_stream	
+nvn	tex_upload_budget_mb	
 nvn	tex_ww_async	
 nvn	trace_compact	
 nvn	trace_snap_fmt	

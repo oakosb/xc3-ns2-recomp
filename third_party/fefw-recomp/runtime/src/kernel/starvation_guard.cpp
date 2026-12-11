@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Aging for guest threads that the host scheduler leaves ready but never runs (S20, debug note 422).
 //
-// The console core model pins every guest thread to one host processor and maps the HOS priorities onto six Windows bands with the wake-up
-// boost off (kernel/sched.cpp, debug notes 180 and 221). That keeps the console's strict priority order, and it has a price on a shared PC:
-// the lowest bands rank at or below ordinary programs, so while a build or another program keeps the pinned processor busy, a thread in
-// those bands stays ready and gets no time. The resource loader sits in the lowest band: with a normal-priority load on its processor the
-// game's load never finishes (the frames keep coming, the loader sits in its decompress loop) and a scripted run reports a "hang".
-// Windows' own remedy, a boost to 15 for two time slices once a thread has waited four seconds, is too slow for that.
+// The console core model gives every guest thread one host processor as its ideal one, and under [sched] affinity = strict pins it there,
+// while mapping the HOS priorities onto six Windows bands with the wake-up boost off (kernel/sched.cpp, debug notes 180 and 221). That keeps
+// the console's strict priority order, and it has a price on a shared PC: the lowest bands rank at or below ordinary programs, so while a
+// build or another program keeps that processor busy, a thread in those bands stays ready and gets no time. The resource loader sits in the
+// lowest band: with a normal-priority load on its processor the game's load never finishes (the frames keep coming, the loader sits in its
+// decompress loop) and a scripted run reports a "hang". Windows' own remedy, a boost to 15 for two time slices once a thread has waited four
+// seconds, is too slow for that.
 //
-// This guard asks the host which of our threads are runnable but not running (os::thread_is_ready: scheduler state and context-switch count).
+// This guard asks the host which of our threads are runnable but not running (os::thread_is_ready: scheduler state and context-switch count),
+// twice per poll so that "runnable" spans the interval instead of one instant (see the second read in loop()).
 // A guest thread that was ready at several polls in a row without a single context switch in between gets
 // 450 ms (and its yields stop handing the processor over, which cost it most of a boost: a yield gives a time slice to any ready thread, a lower
 // priority one included), then goes back to its band. Healthy runs never starve for that long, so nothing changes for them: it is an escape from
@@ -93,9 +95,13 @@ const char* band_name(int host_prio) {
 std::string placement(const KThread& t) {
     char ideal[24] = "?";
     std::snprintf(ideal, sizeof ideal, "%d", os::get_thread_ideal_processor(t.host_handle));
+    // The kernel's mask, not KThread::host_affinity: under soft that field holds the pool the runtime asked for, and where an ideal
+    // processor is applied as an affinity (POSIX) the two differ - the line said 0xfff about a thread that could only run on one processor,
+    // which reads as a thread free to go anywhere and being denied. The field answers only when the host cannot say.
+    const uint64_t aff = os::thread_affinity_of(t.host_handle);
     char buf[128];
     std::snprintf(buf, sizeof buf, "host affinity 0x%llx, ideal processor %s, last ran on processor %d (at its last SVC)",
-                  static_cast<unsigned long long>(t.host_affinity.load(std::memory_order_relaxed)), ideal, t.last_proc.load(std::memory_order_relaxed));
+                  static_cast<unsigned long long>(aff ? aff : t.host_affinity.load(std::memory_order_relaxed)), ideal, t.last_proc.load(std::memory_order_relaxed));
     return buf;
 }
 
@@ -135,14 +141,17 @@ void loop(Guard* g, int poll_ms, int need_polls, int starve_share_percent) {
     os::set_thread_priority(os::kPriorityHighest);        // it must run when everything else is starved
     std::unordered_map<uint32_t, Seen> seen;       // by host thread id
     const int boost_polls = std::max(1, (kBoostMs + poll_ms - 1) / poll_ms);
+    const int half_ms = std::max(1, poll_ms / 2);
+    // Waits half a poll interval (the poll is split by the second state read below); true when the guard was asked to stop.
+    auto wait_half = [g, half_ms] {
+        std::unique_lock<std::mutex> lk(g->m);
+        return g->cv.wait_for(lk, std::chrono::milliseconds(half_ms), [g] { return g->stop; });
+    };
     std::deque<CpuSnap> hist;                      // the last need_polls snapshots, oldest first
     uint64_t last_line = 0;
     uint64_t quiet = 0;                            // boosts not logged since the last line (at most one line per second)
     for (;;) {
-        {
-            std::unique_lock<std::mutex> lk(g->m);
-            if (g->cv.wait_for(lk, std::chrono::milliseconds(poll_ms), [g] { return g->stop; })) return;
-        }
+        if (wait_half()) return;
         // One snapshot: every guest thread's CPU time, its scheduler state, and whether it is parked in a kernel wait.
         struct ThreadSnap {
             std::shared_ptr<KThread> t;
@@ -171,6 +180,16 @@ void loop(Guard* g, int poll_ms, int need_polls, int starve_share_percent) {
         }
         int64_t pk = 0, pu = 0;
         if (os::process_cpu_times_100ns(&pu, &pk)) snap.process_100ns = static_cast<uint64_t>(pk + pu);
+        // The scheduler state is read twice per poll, half an interval apart, and a thread only counts as runnable when both reads see
+        // it so. One read measures an instant, and the poll is three frames long (50 ms against 16.7 ms): a thread that sleeps most of
+        // every frame - guest-83, the submission thread, is 2 ms of work in 16.7 ms - sits at the same point of its frame at each poll,
+        // reads 'R' every time, and the share rule then reports a thread that was ready for 100 ms off 10% of a processor. A thread that
+        // really waits for a processor is 'R' at both reads.
+        if (!snaps.empty() && wait_half()) return;
+        for (ThreadSnap& ts : snaps) {
+            if (!ts.ready) continue;
+            ts.ready = os::thread_is_ready(ts.t->host_handle, nullptr);
+        }
         hist.push_back(std::move(snap));
         while (hist.size() > static_cast<size_t>(need_polls)) hist.pop_front();
         for (const ThreadSnap& ts : snaps) {

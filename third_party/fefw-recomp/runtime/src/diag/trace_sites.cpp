@@ -81,7 +81,10 @@ void trace_sites_install() {
         if (j == std::string::npos) j = list.size();
         if (j > i) {
             const uint64_t a = std::strtoull(list.substr(i, j - i).c_str(), nullptr, 0);
-            if (a) { hook_add_mid(a, trace_site, new unsigned(0)); ++n; }
+            // Both kinds: a `midhook` site is logged before its instruction, an `entryhook` site on entry to the
+            // function. A function reached only through a table (the loading screen, the event-theatre callback) is
+            // lifted as an entryhook, and arming only mid hooks left those silently uninstrumented.
+            if (a) { hook_add_mid(a, trace_site, new unsigned(0)); hook_add_entry(a, trace_site, new unsigned(0)); ++n; }
         }
         i = j + 1;
     }

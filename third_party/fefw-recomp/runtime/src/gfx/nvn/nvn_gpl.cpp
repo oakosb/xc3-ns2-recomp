@@ -1061,7 +1061,12 @@ void gpl_prebuild(std::function<bool(GraphicsKey&, const ProgLayout*&)> resolve,
 // vi_key and fo_key are derived from the GraphicsKey, not from the program, so this space cannot be enumerated from
 // programs.bin - it is enumerated from the recorded keys instead, which is exactly what the prewarm queue is.
 void gpl_warm_parts(const GraphicsKey& key, const ProgLayout& layout) {
-    static const bool on = config_get_bool("nvn", "prewarm_gpl_parts", true);
+    // [nvn] gpl_warm_parts (default true): build all four parts. It used to be read as "prewarm_gpl_parts", which
+    // CONFIG.md never named, so the documented key did nothing - an ini that turned the four-part warm off (XC3's
+    // notes do, because the queue starves the guest while content streams in) still got the full warm. The old
+    // spelling stays accepted for an ini that has it.
+    static const bool on = config_has("nvn", "gpl_warm_parts") ? config_get_bool("nvn", "gpl_warm_parts", true)
+                                                               : config_get_bool("nvn", "prewarm_gpl_parts", true);
     if (!on || !gpl_active() || !link_eligible(key)) return;
     StageModules sm;
     if (!resolve_stage_modules(key, &sm) || !sm.m[0] || !sm.m[1]) return;
