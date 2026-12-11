@@ -2671,7 +2671,10 @@ void module_cache_clear() {
     // worth a log line - it is the evidence that this path is the one that faulted, and it disappears once the lock
     // is in place on a run that would previously have crashed.
     const int raced = compiles_in_flight().load(std::memory_order_relaxed);
-    static const bool trace_clear = config_get_bool("nvn", "module_clear_trace", true);
+    // [nvn] module_clear_trace (default FALSE): one line per module-cache clear. It is debug output - the cache is
+    // cleared between preparation batches, so a default-on version filled the log with a line per batch - and the case
+    // worth seeing (builds actually in flight) is logged below regardless of this flag.
+    static const bool trace_clear = config_get_bool("nvn", "module_clear_trace", false);
     if (trace_clear)
         NXLOG_I(kTag, "module cache clear: %d pipeline build(s) in flight%s", raced,
                 raced > 0 ? " - waiting for them (the race the module-lifetime lock closes)" : "");

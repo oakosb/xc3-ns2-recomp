@@ -565,15 +565,23 @@ void saver_main() {
                     static_cast<unsigned long long>(g_stats.taken), static_cast<unsigned long long>(g_stats.waited), g_stats.wait_ms,
                     static_cast<unsigned long long>(g_stats.linked_meanwhile), static_cast<unsigned long long>(g_stats.claimed));
         }
-        // Live layout counts, every tick. A fault inside the driver's compiler just after the prewarm queue drains is
-        // very often a count that grew past what the driver can hold, and the last line before the fault is the only
-        // record of it. These are atomics updated under g_layout_mu in prog_layout (nvn_pipeline.cpp), so reading
-        // them takes no lock at all - going through the gauge registry here deadlocked, because gauge_read_all()
-        // holds the registry lock while the layout callback asks for g_layout_mu.
-        if (g_stats.recorded || g_stats.queued)
-            NXLOG_I(kTag, "live layouts: %lld program, %lld shared (prewarm built %llu of %llu)",
-                    static_cast<long long>(pipeline_layouts_live()), static_cast<long long>(shared_layouts_live()),
-                    static_cast<unsigned long long>(g_stats.built), static_cast<unsigned long long>(g_recs.size()));
+        // Live layout counts, printed when they change rather than every tick. The line exists so that the last record
+        // before a fault inside the driver's compiler says how many layouts were live - the fault is often a count that
+        // grew past what the driver can hold. The gate below reads cumulative counters, so it stays true for the whole
+        // session; printing unconditionally filled the log with identical lines and buried everything else.
+        // These are atomics updated under g_layout_mu in prog_layout (nvn_pipeline.cpp), so reading them takes no lock
+        // at all - going through the gauge registry here deadlocked, because gauge_read_all() holds the registry lock
+        // while the layout callback asks for g_layout_mu.
+        static long long layouts_shown_p = -1, layouts_shown_s = -1;
+        const long long layouts_now_p = static_cast<long long>(pipeline_layouts_live());
+        const long long layouts_now_s = static_cast<long long>(shared_layouts_live());
+        if ((g_stats.recorded || g_stats.queued) &&
+            (layouts_now_p != layouts_shown_p || layouts_now_s != layouts_shown_s)) {
+            layouts_shown_p = layouts_now_p, layouts_shown_s = layouts_now_s;
+            NXLOG_I(kTag, "live layouts: %lld program, %lld shared (prewarm built %llu of %llu)", layouts_now_p,
+                    layouts_now_s, static_cast<unsigned long long>(g_stats.built),
+                    static_cast<unsigned long long>(g_recs.size()));
+        }
         gpl_progress_log();
         if (now_tp >= next_summary) {
             next_summary += std::chrono::seconds(30);

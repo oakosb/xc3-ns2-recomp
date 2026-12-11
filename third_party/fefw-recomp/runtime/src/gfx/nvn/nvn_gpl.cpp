@@ -356,14 +356,16 @@ VkPipeline build_vi(const GraphicsKey& key) {
 }
 
 VkPipeline build_fo(const GraphicsKey& key) {
-    // Trim trailing VK_FORMAT_UNDEFINED attachments, exactly as build_graphics_pipeline does (nvn_pipeline.cpp).
-    // A key can report color_count greater than the number of formats it defines - 47 of 1143 recorded keys do -
-    // and passing VK_FORMAT_UNDEFINED as a colour attachment format is invalid usage that igc64 faults on. This
-    // path was missed when the whole-pipeline path was fixed, and it is the fragment-shader part of a library
-    // link, which is where the reported crash landed.
+    // Trim trailing VK_FORMAT_UNDEFINED attachments, the same rule build_graphics_pipeline applies (nvn_pipeline.cpp).
+    // A key can report color_count greater than the number of formats it defines - 47 of 1143 recorded keys do - and
+    // passing VK_FORMAT_UNDEFINED as a colour attachment format is invalid usage that igc64 faults on.
+    //
+    // Only TRAILING slots are trimmed. This used to stop at the first undefined format, which is not the same rule: on a
+    // key with a gap in the middle (a defined format after an undefined one) the library part and the whole pipeline
+    // then got different attachment counts for the same draw, and Vulkan requires the blend state's attachmentCount to
+    // match the rendering info's.
     uint32_t cc = key.color_count > 8 ? 8 : key.color_count;
-    for (uint32_t i = 0; i < cc; ++i)
-        if (key.color_format[i] == 0) { cc = i; break; }
+    while (cc > 0 && key.color_format[cc - 1] == 0) --cc;
     VkPipelineColorBlendAttachmentState cba[8];
     VkFormat cf[8];
     for (uint32_t i = 0; i < cc; ++i) {
