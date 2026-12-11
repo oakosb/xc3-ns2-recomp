@@ -133,6 +133,11 @@ GplStats g_stats;
 // [nvn] gpl_max_parts: drops least-recently-used parts past the limit. Caller holds g_mu. Only entries
 // that are built (state 2) are candidates: state 1 is a build in flight, and a draw may be waiting on it.
 void evict_parts_locked() {
+    // A queued link-time-optimisation upgrade keeps the parts' VkPipeline handles in its job until the job runs, which
+    // can be many frames after it was queued, while defer_destroy below only waits for the next submission. Rather than
+    // track that lifetime here, eviction is off while LTO upgrades are on: an unbounded part cache is a memory
+    // question, but handing the driver destroyed library handles is invalid usage and a crash.
+    if (g_up_mode == UpMode::Lto) return;
     const size_t cap = gpl_max_parts();
     if (!cap || g_libs.size() <= cap) return;
     const size_t want = g_libs.size() - cap;

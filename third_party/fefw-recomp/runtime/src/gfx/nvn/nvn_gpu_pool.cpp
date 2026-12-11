@@ -681,11 +681,13 @@ namespace {
 
 enum class MirrorMode { Off, On };
 constexpr uint64_t kPageBytes = 4096;
-// [nvn] mirror_bind_max_mb (default 64): a binding larger than this stays in the pool instead of being served from the copy.
-// XC3's prologue cutscene binds two 100 MiB vertex storage buffers on every character draw. They used to exceed the cap and
-// escape to live guest memory, which is what forces [nvn] present_ahead = 0 for the whole title (the comment in xc3_boot.cpp
-// says so): a guest a frame ahead would overwrite the bytes the GPU is still reading. With the cap raised past 100 MiB those
-// binds come from the copy like every other buffer, so a frame of lead is safe again.
+// [nvn] mirror_bind_max_mb (default 64; xc3_boot.cpp raises it to 256 for this title): a binding larger than this stays
+// in the pool instead of being served from the copy.
+// XC3's prologue cutscene binds two 100 MiB vertex storage buffers on every character draw. At the 64 MiB default they
+// exceed the cap and stay in live guest memory, which is why [nvn] present_ahead had to be 0 for the whole title: a guest
+// a frame ahead would overwrite the bytes the GPU is still reading. Raised past 100 MiB (xc3_boot.cpp sets 256) those
+// binds come from the copy like every other buffer, so a frame of lead is safe - and the copy budget has to cover them,
+// which the 2 GiB pool_mirror_mb granted for this class of iGPU does.
 uint64_t max_bind_pages() {
     static const uint64_t s = [] {
         const int64_t mb = std::clamp<int64_t>(config_get_int("nvn", "mirror_bind_max_mb", 64), 64, 1024);

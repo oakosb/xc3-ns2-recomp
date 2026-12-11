@@ -282,6 +282,13 @@ int main(int argc, char **argv) {
     // GPU where the card has the video memory for it").
     if (!nxrt::config_has("nvn", "mirror_capture")) nxrt::config_set("nvn", "mirror_capture", "auto");
     if (!nxrt::config_has("nvn", "snapshot_instances")) nxrt::config_set("nvn", "snapshot_instances", "auto");
+    // The per-binding cap, and the reason it has to move together with present_ahead. XC3's prologue cutscene binds two
+    // 100 MiB vertex storage buffers on every character draw; at the 64 MiB default they stay in the pool and are read
+    // from live guest memory instead of the copy, so a guest a frame ahead overwrites bytes the GPU is still reading
+    // (black flashes, tearing, camera jumps). Raising the cap past 100 MiB puts those binds in the copy like every other
+    // buffer, which is what makes a frame of lead safe. The copy budget below (pool_mirror_mb) pays for it: the copies
+    // need 1536 MiB and the 2 GiB granted on this class of iGPU covers them.
+    if (!nxrt::config_has("nvn", "mirror_bind_max_mb")) nxrt::config_set("nvn", "mirror_bind_max_mb", "256");
     if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "auto");
     // Keep graphics-stage storage writes in the mirror copy (same as XC2 NS2): avoids ~70-115 MiB / 10 s GPU->CPU writeback.
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");

@@ -1426,14 +1426,10 @@ VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, c
     if (gi->stageCount) stages.assign(gi->pStages, gi->pStages + gi->stageCount);
     for (size_t i = 0; i < stages.size(); ++i) configure_guest_subgroup(stages[i], sizes[i]);
     info.pStages = stages.data();
-    std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
-    // [nvn] compile_serial (default FALSE): hold the compile lock exclusively, so only one thread is inside
-    // the driver's pipeline compiler at a time. The lock exists to keep vkGetPipelineCacheData out of a compile,
-    // which a shared lock already does; but the driver's own compiler is not always thread-safe (Intel's igc64
-    // faults in 5-20 s with two or more threads inside vkCreateGraphicsPipelines, and survives with one).
-    std::unique_lock<std::mutex> drv_lk(driver_compile_mutex(), std::defer_lock);
-    if (compile_serial()) drv_lk.lock();
-    if (cache != VK_NULL_HANDLE) cache_lk.lock();
+    // The cache and driver-compile locks are taken just before the create, below. They must NOT be held while the
+    // breadcrumb runs: shader_hash_of() takes g_module_mu, and shader_module() holds g_module_mu while it calls
+    // create_module(), which takes driver_compile_mutex. Taking drv first and then g_module_mu here would invert that
+    // order and can deadlock two threads that each hold one - which is what happened with [nvn] compile_serial = 1.
     // [nvn] capture_dir: keep what the driver is about to be given, so a fault inside the create can be replayed
     // outside the game. Before the skip check, because a skipped build is exactly one worth having on disk.
     capture_pipeline_create(&info);
@@ -1476,6 +1472,14 @@ VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, c
         }
         prewarm_note_stages(hashes.data(), hashes.size());
     }
+    std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
+    // [nvn] compile_serial (default FALSE): hold the compile lock exclusively, so only one thread is inside
+    // the driver's pipeline compiler at a time. The lock exists to keep vkGetPipelineCacheData out of a compile,
+    // which a shared lock already does; but the driver's own compiler is not always thread-safe (Intel's igc64
+    // faults in 5-20 s with two or more threads inside vkCreateGraphicsPipelines, and survives with one).
+    std::unique_lock<std::mutex> drv_lk(driver_compile_mutex(), std::defer_lock);
+    if (compile_serial()) drv_lk.lock();
+    if (cache != VK_NULL_HANDLE) cache_lk.lock();
     const VkResult r = vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out);
     if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
