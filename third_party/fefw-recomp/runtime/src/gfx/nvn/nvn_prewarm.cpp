@@ -50,7 +50,7 @@ constexpr const char* kTag = "nvn.prewarm";
 // and was never validated, so a record written under a slightly different layout (or a corrupted byte)
 // could index its fixed arrays out of range - the 0xC0000374 heap corruption GPL hit whenever the key
 // file was present. stub_key() now rejects such records; the bump makes every old file start afresh.
-constexpr char kMagic[8] = {'N', 'X', 'P', 'K', 'E', 'Y', 'S', '4'};
+constexpr char kMagic[8] = {'N', 'X', 'P', 'K', 'E', 'Y', 'S', '3'};
 constexpr size_t kStageBytes = sizeof(const ShaderInfo*) * 3;
 constexpr size_t kRestBytes = offsetof(GraphicsKey, tess) - kStageBytes;   // the tessellation stages are not recorded (tessellated keys never are)
 static_assert(offsetof(GraphicsKey, stage) == 0, "the shader pointers come first in GraphicsKey");

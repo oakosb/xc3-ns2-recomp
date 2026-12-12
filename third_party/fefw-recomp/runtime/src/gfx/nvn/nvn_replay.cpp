@@ -56,11 +56,6 @@ namespace nxrt::media { bool media_film_active(); }
 
 namespace nxrt::nvn::be::gpu {
 namespace {
-bool rgbx_blend_enabled() {
-    static const bool on = config_get_str("nvn", "rgbx_blend", "on") != "off";
-    return on;
-}
-
 
 constexpr const char* kTag = "nvn.replay";
 constexpr int kMaxDepth = 8;
@@ -4101,26 +4096,6 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.blend_dst_rgb[i] = b.dst_rgb ? vk_blend_factor(b.dst_rgb) : VK_BLEND_FACTOR_ZERO;
         key.blend_src_a[i] = b.src_a ? vk_blend_factor(b.src_a) : VK_BLEND_FACTOR_ONE;
         key.blend_dst_a[i] = b.dst_a ? vk_blend_factor(b.dst_a) : VK_BLEND_FACTOR_ZERO;
-        // A 3-channel console target (RGBX8/16F/32F...) has no alpha, so NVN reads DST_ALPHA as 1.0 (opaque). The host
-        // backs it with a 4-channel format whose spare alpha holds whatever the last pass left there, and blending with
-        // it makes effects on such a target vanish or blow out. Map the two destination-alpha factors to their 3-channel
-        // meaning. [nvn] rgbx_blend = off for A/B runs; the RGBX table entries are the only ones with 3 channels.
-        const uint32_t ch = S.color_tex[i] && S.color_tex[i]->fmt ? S.color_tex[i]->fmt->channels : 4;
-        key.color_channels[i] = static_cast<uint8_t>(ch);
-        if (ch == 3 && rgbx_blend_enabled()) {
-            auto subst = [](uint8_t& f) {
-                if (f == VK_BLEND_FACTOR_DST_ALPHA) f = VK_BLEND_FACTOR_ONE;
-                else if (f == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA) f = VK_BLEND_FACTOR_ZERO;
-            };
-            const uint8_t before[4] = {key.blend_src_rgb[i], key.blend_dst_rgb[i], key.blend_src_a[i], key.blend_dst_a[i]};
-            subst(key.blend_src_rgb[i]);
-            subst(key.blend_dst_rgb[i]);
-            subst(key.blend_src_a[i]);
-            subst(key.blend_dst_a[i]);
-            if (before[0] != key.blend_src_rgb[i] || before[1] != key.blend_dst_rgb[i] || before[2] != key.blend_src_a[i] ||
-                before[3] != key.blend_dst_a[i])
-                log_once("rgbx-blend", "a 3-channel (RGBX) target has no alpha: DST_ALPHA/ONE_MINUS_DST_ALPHA read as ONE/ZERO for its blends");
-        }
         key.blend_op_rgb[i] = b.eq_rgb ? vk_blend_op(b.eq_rgb) : VK_BLEND_OP_ADD;
         key.blend_op_a[i] = b.eq_a ? vk_blend_op(b.eq_a) : VK_BLEND_OP_ADD;
         key.write_mask[i] = S.chmask.mask[i] & 0xf;
