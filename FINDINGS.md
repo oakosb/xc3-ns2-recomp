@@ -190,10 +190,13 @@ programs. This is also why an effect can vanish while the shaders that *draw* it
 program is one stage of the effect, and the early-cutscene appearance of the same effect proves its shaders
 exist.
 
-22 further extracted blocks (`build/xc3-shaders/work-full/blocks`) cannot be translated at all: the
-decoder rejects their code with unknown opcodes (`.UNKNOWN_*`, `BMSK`, `DMUL.RP`, 64-bit
-`F2I.FTZ.U32.F64.NTZ`), a newer/foreign ISA rather than the Maxwell/Ampere set the other 28,785 use. None of
-them is ever requested in a run (checked against the boot, menu and cutscene logs), so they are left alone.
+The "22 untranslatable blocks" turned out not to be shaders at all. Every real block in the archives starts
+with a four-byte header whose first byte is 0x81/0x82, third byte 0x0c and fourth 0x00/0x02 (sampled over 5000
+of them); the 22 start with `00 00 00 00`, `1b b0 df b3` or `00 04 00 00`, and the decoder's "unknown opcodes"
+was it disassembling that data. They are delimiter false positives of the full-archive scan
+(`build/xc3-shaders/work-full`), 446 in total, never requested in any run, so the game (and the console) does
+nothing with them. `is_shader_code` in the verifier now separates them from real blocks, and a complete cache
+reports 0 missing.
 
 `tools/shader/cache/verify_cache.py` compares the two halves in one command: it prints extracted vs
 installed and the gap by extraction work dir, `--stage DIR` writes the missing pairs in the

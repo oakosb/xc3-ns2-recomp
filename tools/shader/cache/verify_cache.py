@@ -35,6 +35,24 @@ from collections import defaultdict
 HASH_RE = re.compile(r"code_([0-9a-f]{16})\.bin$")
 
 
+def is_shader_code(path: str) -> bool:
+    """True when the block starts like NVN shader code.
+
+    Every translated block in the archives begins with a four-byte header whose first byte is 0x81
+    or 0x82, whose third byte is 0x0c and whose fourth is 0x00 or 0x02 (sampled over 5000 of them).
+    A block that does not is not shader code: the full-archive scan (work-full) also produces
+    delimiter false positives such as zero-filled or compressed chunks, which no translation can
+    help and which the game never requests. Counting those as "missing" makes a complete cache look
+    broken.
+    """
+    try:
+        with open(path, "rb") as f:
+            h = f.read(4)
+    except OSError:
+        return False
+    return len(h) == 4 and h[0] in (0x81, 0x82) and h[2] == 0x0C and h[3] in (0x00, 0x02)
+
+
 def scan_extracted(root: str) -> dict[str, tuple[str, str]]:
     """hash -> (code path, ctrl path) for every extracted shader block under root."""
     code: dict[str, str] = {}
@@ -48,7 +66,18 @@ def scan_extracted(root: str) -> dict[str, tuple[str, str]]:
                 h = name[5:-4]
                 if re.fullmatch(r"[0-9a-f]{16}", h):
                     ctrl.setdefault(h, os.path.join(dirpath, name))
-    return {h: (code[h], ctrl[h]) for h in code if h in ctrl}
+    out = {}
+    for h in code:
+        if h not in ctrl:
+            continue
+        if is_shader_code(code[h]):
+            out[h] = (code[h], ctrl[h])
+        else:
+            NOT_SHADER.add(h)
+    return out
+
+
+NOT_SHADER: set[str] = set()
 
 
 def main() -> int:
@@ -79,6 +108,8 @@ def main() -> int:
         print(f"extracted shader blocks: {len(blocks)}")
         print(f"installed in the cache:  {cached}")
         print(f"missing from the cache:  {len(missing)}")
+        if NOT_SHADER:
+            print(f"not shader code (ignored): {len(NOT_SHADER)} blocks (e.g. the work-full scan's delimiter false positives)")
         for d in sorted(by_dir):
             print(f"  {d}: {len(by_dir[d])}")
         for h in missing[:50]:
