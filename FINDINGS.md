@@ -151,6 +151,18 @@ commit bisect between the trees cannot see that difference. `xc3_boot` now warns
 Diagnostic added: the freeze / `dump_threads` report lists every guest fiber (entry, LR/SP, state). `fiber_dump()` existed
 with no caller, so a load job that was queued but never dispatched was invisible.
 
+### Colour: the SDR swapchain was missing the console's sRGB encode (2026-12-12)
+
+The game's window texture is NVN `RGBA8`, which the runtime maps to `VK_FORMAT_R8G8B8A8_UNORM`, and the present copied
+those bytes to a `VK_FORMAT_B8G8R8A8_UNORM` swapchain ("the SDR path copies the bytes unchanged, as the console does").
+That is only right when the window holds display-referred bytes. NVN's window surface holds **scene-linear** values and its
+`SRGB_NONLINEAR` colour space makes the display engine encode them at scanout; a host compositor instead treats a UNORM
+swapchain as display-referred, so the picture was shown linear: darker and oversaturated, the UI included (the Event
+Theater menu measured mean RGB 39/38/56). An `_SRGB` swapchain makes the GPU do the console's encode (Vulkan encodes
+writes to an sRGB attachment): `[nvn] present_srgb = srgb` gives the same menu 93/94/123, with the panels, header and
+thumbnails reading as the game intends. The key defaults to `off` until the encode is confirmed against a Switch capture;
+once it is, an `auto` rule can pick the sRGB swapchain when the window texture is a non-sRGB (linear) format.
+
 ### Shader cache: install gaps, and how they are verified (2026-12-12)
 
 The cache is built in two halves: the archives are mined into `build/xc3-shaders` (`code_<hash>.bin` +

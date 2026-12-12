@@ -405,7 +405,7 @@ struct Renderer::Impl {
         if (headless) {
             destroy_targets();
             extent = {want_w, want_h};
-            VkFormat want_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+            VkFormat want_fmt = config_get_str("nvn", "present_srgb", "off") == "srgb" ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
             extras::OutputKind got = extras::OutputKind::Sdr8;
             if (wanted != extras::OutputKind::Sdr8) {       // HDR output into an offscreen image (tests, scripted runs, screenshots of the HDR path)
                 ImageDesc probe;
@@ -467,11 +467,19 @@ struct Renderer::Impl {
                 NXLOG_W(kTag, "HDR output was chosen but the surface does not offer it any more (Windows HDR off?): the picture is shown as SDR");
         }
         if (got == extras::OutputKind::Sdr8) {
-            for (VkFormat want : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}) {
+            // NVN's window surface holds scene-linear values and its SRGB_NONLINEAR colour space makes the display engine encode
+            // them at scanout. A host compositor instead takes a UNORM swapchain as display-referred, so copying the linear picture
+            // there shows it darker and oversaturated (everything, UI included). An _SRGB swapchain makes the GPU do the encode:
+            // Vulkan encodes writes to an sRGB attachment. [nvn] present_srgb = srgb turns it on (off keeps the old behaviour).
+            const bool want_srgb = nxrt::config_get_str("nvn", "present_srgb", "off") == "srgb";
+            for (VkFormat want : want_srgb ? std::initializer_list<VkFormat>{VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB}
+                                          : std::initializer_list<VkFormat>{VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}) {
                 bool found = false;
                 for (auto& f : fmts) if (f.format == want && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { chosen = f; found = true; break; }
                 if (found) break;
             }
+            if (want_srgb && chosen.format != VK_FORMAT_B8G8R8A8_SRGB && chosen.format != VK_FORMAT_R8G8B8A8_SRGB)
+                NXLOG_W(kTag, "present_srgb is on but the surface offers no sRGB swapchain format");
         }
         VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         capture_supported = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;

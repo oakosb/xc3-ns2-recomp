@@ -180,6 +180,14 @@ void present_on_render_thread(Window* w, int index, bool again) {
         // its sRGB view there (one decode, no second gamma). The SDR path copies the bytes unchanged, as the console does.
         src = hs.scene_hdr ? tex_present_view_linear(t, &decoded) : tex_present_view(t);
         encoded = hs.scene_hdr && extras::hdr_highlights_kept() && tex_vk_format(t) == VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (!hs.scene_hdr) {
+            static bool told_sdr = false;
+            if (!told_sdr && t && t->fmt) {
+                told_sdr = true;
+                NXLOG_I("nvn", "present: SDR window texture '%s' (vk format %d), colour path = bytes unchanged", t->fmt->name,
+                        static_cast<int>(tex_vk_format(t)));
+            }
+        }
         static bool told = false, told_encoded = false;
         if (hs.scene_hdr && (!told || (encoded && !told_encoded))) {
             told = true;
