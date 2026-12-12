@@ -610,6 +610,17 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
     std::vector<uint32_t> initialised;
     // Geometry stream-out must preserve the guest's output registers across emits even when diagnostic initialization is disabled.
     if ((init_outputs || geometry_xfb) && spirv_init_outputs(*code, initialised)) code = &initialised;
+    // [nvn] fix_switch_fallthrough (default on): the Maxwell-to-SPIR-V structurizer's predicated switch case 0 falls
+    // through into the default merge block, which wipes the case's outputs; XC3's 82 particle simulator vertex shaders
+    // have it, and the particles collapse to the emitter origin (or vanish) because of it. No-op on other modules.
+    static const bool fix_switch_ft = config_get_bool("nvn", "fix_switch_fallthrough", true);
+    std::vector<uint32_t> with_switch_fix;
+    if (fix_switch_ft && spirv_fix_switch_fallthrough(*code, with_switch_fix)) {
+        code = &with_switch_fix;
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 20)
+            NXLOG_I(kTag, "switch_fallthrough: patched %s", what ? what : "?");
+    }
     // [nvn] spirv_salt (measurement only): an OpSourceExtension with the salt in every module gives the driver a new shader hash, so a run
     // compiles every shader from scratch without touching the driver's own cache on disk.
     static const std::string salt = config_get_str("nvn", "spirv_salt", "");

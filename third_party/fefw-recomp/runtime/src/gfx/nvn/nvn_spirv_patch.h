@@ -127,4 +127,12 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
 bool spirv_can_scale_frag_image_atomic(const std::vector<uint32_t>& in);
 bool spirv_scale_frag_image_atomic(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 
+// spirv_fix_switch_fallthrough: fixes a Maxwell-to-SPIR-V CFG structurizer bug in switch loops where the last
+// predicated case (typically case 0: `if (!flag) { pred = (sel != 0); if (!pred) { ... } }`) unconditionally
+// falls through into the `default:` merge block (`flag = false; out0 = 0; out1 = 0; ...`), wiping the outputs
+// computed by case 0 (collapsing ~1/3 of box-emitted particles to the emitter origin in XC3's particle simulators).
+// Propagates `flag = pred` at the end of the case body and guards the default block on `if (flag)`.
+// Ported from the sibling project MorpheusCode117/xc3-ns2-recomp (df19901, PR #27, KazimeirzOdnowiciel).
+bool spirv_fix_switch_fallthrough(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
 }  // namespace nxrt::nvn::be::gpu
