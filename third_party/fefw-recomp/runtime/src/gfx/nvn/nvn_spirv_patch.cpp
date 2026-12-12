@@ -550,8 +550,9 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
             res.insert(res.end(), zero_stores.begin(), zero_stores.end());
         }
         res.insert(res.end(), copy.begin(), copy.end());
-        if (n.op == OpEmitVertex || n.op == OpEmitStreamVertex)
-            res.insert(res.end(), zero_stores.begin(), zero_stores.end());   // every emit starts a fresh output slot
+        // No reset after EmitVertex: on the NVIDIA hardware NVN shaders were written for, output values persist across emits
+        // (a spawner that writes a lifetime/size once and emits its vertices reuses them). Only the start of the invocation is
+        // initialised, which is what a component the shader never writes would have been (0.0 on the console).
         if (n.at + n.len == first_cap_end) res.insert(res.end(), {(2u << 16) | OpCapability, CapTransformFeedback});
         if (n.at + n.len == after_entry) res.insert(res.end(), {(3u << 16) | OpExecutionMode, entry_id, ExecXfb});
     }
