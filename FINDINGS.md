@@ -151,6 +151,15 @@ commit bisect between the trees cannot see that difference. `xc3_boot` now warns
 Diagnostic added: the freeze / `dump_threads` report lists every guest fiber (entry, LR/SP, state). `fiber_dump()` existed
 with no caller, so a load job that was queued but never dispatched was invisible.
 
+### The RGBX DST_ALPHA substitution was wrong for the console (2026-12-12)
+
+Mapping `DST_ALPHA` to `ONE` and `ONE_MINUS_DST_ALPHA` to `ZERO` on 3-channel colour targets (commit `6c36d39`) made
+**most particles disappear** in play, so the console does not read a constant 1.0 there: it reads the target's stored
+spare alpha, which is what the runtime did before. The fix was reverted in `5d9cdd0`; the measurements that seemed to
+support it (XC3's 3-channel targets are `R11G11B10F`, no substitution observed in the cutscene) were incomplete - the
+particle passes do use those factors, and the substitute broke them. Do not re-apply it without a frame-matched test of a
+particle-heavy scene.
+
 ### Colour: the SDR swapchain was missing the console's sRGB encode (2026-12-12)
 
 The game's window texture is NVN `RGBA8`, which the runtime maps to `VK_FORMAT_R8G8B8A8_UNORM`, and the present copied
