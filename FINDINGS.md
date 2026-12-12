@@ -151,6 +151,16 @@ commit bisect between the trees cannot see that difference. `xc3_boot` now warns
 Diagnostic added: the freeze / `dump_threads` report lists every guest fiber (entry, LR/SP, state). `fiber_dump()` existed
 with no caller, so a load job that was queued but never dispatched was invisible.
 
+### Smoke/particle flicker: the mirror is not the cause (2026-12-12)
+
+A cutscene's volumetric smoke (and other effects) alternate between drawn and not drawn on consecutive frames. The
+mirror settings only move the symptom: `mirror_gfx_storage_writeback = 1` fixes the smoke but makes other effects flicker
+(write-back clobbers pages the CPU updated for the next frame); with `present_ahead = 0` the extra flicker goes but the
+smoke returns; and with `mirror_capture = 0` (no mirror at all, so nothing can be stale) **both flicker**. The effects
+therefore run at a half-rate cadence and nothing temporally accumulates them for us; the console's DLSS (or the game's
+own accumulation) covers it. `[dlss] history_weight` does not change it and flipping the jitter/motion-vector signs makes
+it worse. This belongs to the parked particle/effects work, not to the mirror, and the runtime defaults stand.
+
 ### The RGBX DST_ALPHA substitution was wrong for the console (2026-12-12)
 
 Mapping `DST_ALPHA` to `ONE` and `ONE_MINUS_DST_ALPHA` to `ZERO` on 3-channel colour targets (commit `6c36d39`) made
