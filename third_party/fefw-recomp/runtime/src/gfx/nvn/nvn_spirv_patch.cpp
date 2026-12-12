@@ -13,7 +13,8 @@ namespace {
 
 enum : uint32_t {
     OpEntryPoint = 15, OpTypeVoid = 19, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypePointer = 32, OpTypeForwardPointer = 39,
-    OpFunction = 54, OpVariable = 59, OpDecorate = 71,
+    OpFunction = 54, OpVariable = 59, OpDecorate = 71, OpConstantNull = 46, OpLabel = 248,
+    OpEmitVertex = 218, OpEmitStreamVertex = 220,
     DecorationLocation = 30, StorageOutput = 3,
 };
 
@@ -408,6 +409,8 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
     std::map<uint32_t, uint32_t> location;                            // variable id -> Location
     std::map<uint32_t, uint32_t> output_ptr_type;                     // output variable id -> pointer type id
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> vecs, ptrs;     // (component, count) / (storage, pointee) -> id
+    std::map<uint32_t, uint32_t> ptr_pointee;                         // pointer type id -> pointee type id
+    std::map<uint32_t, uint32_t> var_val_type;                        // captured output variable -> its value type
     std::map<uint32_t, uint32_t> constants;                           // OpConstant id -> low word
     std::map<uint32_t, uint32_t> max_component;                       // variable -> highest constant component index stored (+1)
     std::map<uint32_t, bool> whole;                                   // variable used as a whole (store, load, copy)
@@ -419,7 +422,7 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
         if (n.op == OpEntryPoint || n.op == OpExecutionMode) after_entry = n.at + n.len;
         if (n.op == OpTypeFloat && n.len >= 3 && w[2] == 32) f32 = w[1];
         else if (n.op == OpTypeVector && n.len == 4) vecs[{w[2], w[3]}] = w[1];
-        else if (n.op == OpTypePointer && n.len == 4) ptrs[{w[2], w[3]}] = w[1];
+        else if (n.op == OpTypePointer && n.len == 4) { ptrs[{w[2], w[3]}] = w[1]; ptr_pointee[w[1]] = w[3]; }
         else if (n.op == OpConstant && n.len >= 4) constants[w[2]] = w[3];
         else if (n.op == OpDecorate && n.len >= 4 && w[2] == DecorationLocation) location[w[1]] = w[3];
         else if (n.op == OpVariable && n.len >= 4 && w[3] == StorageOutput) output_ptr_type[w[2]] = w[1];
@@ -476,11 +479,37 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
                 ptrs[pk] = pid;
             }
             new_ptr[var] = pid;
+            var_val_type[var] = vid;
+        } else {
+            auto pit = ptr_pointee.find(output_ptr_type[var]);
+            if (pit != ptr_pointee.end()) var_val_type[var] = pit->second;
         }
         decorate.push_back({var, offset});
         lay.push_back({kv.first, ncomp, offset});
         offset += 4 * ncomp;
     }
+    // Zero-initialise every XFB output variable at entry and immediately after every OpEmitVertex. Maxwell/Ampere output
+    // slots default to 0.0 on each EMIT, so shaders that write only some components of a vec4 (XC3's particle spawner
+    // geometry shader 8030a80d45327f71 writes Location 0's xyz and never w) leave the rest 0.0; in Vulkan an unwritten
+    // component of a captured output is undefined, and a driver that leaves 1.0 in .w (observed on RDNA4) makes spawned
+    // particles leave the emitter at tens of m/s - they appear from nowhere and fly erratically.
+    std::vector<uint32_t> null_decls, zero_stores;
+    std::map<uint32_t, uint32_t> null_of_type;              // value type -> OpConstantNull id
+    for (const auto& kv : by_location) {
+        auto vt = var_val_type.find(kv.second);
+        if (vt == var_val_type.end()) continue;
+        uint32_t nid = 0;
+        auto nit = null_of_type.find(vt->second);
+        if (nit != null_of_type.end()) {
+            nid = nit->second;
+        } else {
+            nid = bound++;
+            null_decls.insert(null_decls.end(), {(3u << 16) | OpConstantNull, vt->second, nid});
+            null_of_type[vt->second] = nid;
+        }
+        zero_stores.insert(zero_stores.end(), {(3u << 16) | OpStore, kv.second, nid});
+    }
+    if (zero_stores.empty()) return false;
     for (const auto& d : decorate) {
         decos.insert(decos.end(), {(4u << 16) | OpDecorate, d.first, DecXfbBuffer, 0u});
         decos.insert(decos.end(), {(4u << 16) | OpDecorate, d.first, DecXfbStride, offset});
@@ -490,7 +519,7 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
     res.reserve(in.size() + decos.size() + decls.size() + 8);
     res.insert(res.end(), in.begin(), in.begin() + 5);
     res[3] = bound;
-    bool decls_done = false;
+    bool decls_done = false, entry_zeroed = false, in_entry_fn = false, entry_label_seen = false;
     std::vector<uint32_t> deferred_vars;
     for (const Inst& n : insts) {
         if (n.at == first_type) res.insert(res.end(), decos.begin(), decos.end());
@@ -499,6 +528,7 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
         // precedes `decls`, and every new or reused pointer type precedes the rewritten OpVariables that use it.
         if (!decls_done && n.op == OpFunction) {
             res.insert(res.end(), decls.begin(), decls.end());
+            res.insert(res.end(), null_decls.begin(), null_decls.end());   // constants after their types, before the body
             res.insert(res.end(), deferred_vars.begin(), deferred_vars.end());
             decls_done = true;
         }
@@ -511,7 +541,17 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
                 continue;
             }
         }
+        if (n.op == OpFunction && n.len >= 5 && in[n.at + 2] == entry_id) in_entry_fn = true;
+        if (n.op == OpLabel && in_entry_fn) entry_label_seen = true;
+        // The entry block's OpVariable instructions must stay first in the block, so the start-of-invocation stores go
+        // in front of its first instruction that is not one of them (and not the label itself).
+        if (entry_label_seen && !entry_zeroed && n.op != OpVariable && n.op != OpLabel) {
+            entry_zeroed = true;
+            res.insert(res.end(), zero_stores.begin(), zero_stores.end());
+        }
         res.insert(res.end(), copy.begin(), copy.end());
+        if (n.op == OpEmitVertex || n.op == OpEmitStreamVertex)
+            res.insert(res.end(), zero_stores.begin(), zero_stores.end());   // every emit starts a fresh output slot
         if (n.at + n.len == first_cap_end) res.insert(res.end(), {(2u << 16) | OpCapability, CapTransformFeedback});
         if (n.at + n.len == after_entry) res.insert(res.end(), {(3u << 16) | OpExecutionMode, entry_id, ExecXfb});
     }
