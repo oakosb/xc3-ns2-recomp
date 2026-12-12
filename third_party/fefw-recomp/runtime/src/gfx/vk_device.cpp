@@ -690,6 +690,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkPhysicalDevicePresentIdFeaturesKHR apid = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
     VkPhysicalDeviceAntiLagFeaturesAMD aal = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
     VkPhysicalDevicePipelineRobustnessFeaturesEXT aprb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
+    VkPhysicalDeviceProvokingVertexFeaturesEXT apv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
     std::vector<const char*> dev_exts;
     void* chain = nullptr;
     auto add_ext = [&](const char* name, void* feat_struct) {
@@ -712,6 +713,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_vids = add_ext(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, &avids);
     const bool x_drua = add_ext(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME, &adrua);
     const bool x_tfb = add_ext(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, &atfb);
+    // NVN's provoking vertex is the last one (flat-interpolated instance/particle ids depend on it); Vulkan defaults to the
+    // first vertex, so the extension is enabled and every game pipeline asks for LAST. [nvn] provoking_vertex = last|first.
+    const bool pv_last = nxrt::config_get_str("nvn", "provoking_vertex", "last") != "first";
+    const bool x_pv = pv_last && add_ext(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, &apv);
     // Compute shader derivatives. Some of the game's compute shaders declare SPV_KHR_compute_shader_derivatives
     // (ComputeDerivativeGroupLinearKHR); without the extension and its feature the module itself is invalid
     // (VUID-VkShaderModuleCreateInfo-pCode-08740 and -08742). Enabled only when the driver advertises it.
@@ -816,6 +821,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.vertex_input_dynamic_state = x_vids && avids.vertexInputDynamicState;
     features_.dynamic_rendering_unused_attachments = x_drua && adrua.dynamicRenderingUnusedAttachments;
     features_.transform_feedback = x_tfb && atfb.transformFeedback;
+    features_.provoking_vertex_last = x_pv && apv.provokingVertexLast == VK_TRUE;
     features_.index_type_uint8 = x_u8 && au8.indexTypeUint8;
     if (features_.transform_feedback) {   // transformFeedbackQueries is a property: the primitive counters of indirect draws under feedback need it
         VkPhysicalDeviceTransformFeedbackPropertiesEXT tfp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT};
@@ -939,6 +945,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vkCreateFence(device_, &fci, nullptr, &impl_->once_fence) == VK_SUCCESS) vk_gauge_fences().add(1);
 
+    if (features_.provoking_vertex_last) NXLOG_I(kTag, "graphics: provoking vertex LAST (VK_EXT_provoking_vertex), the console's flat-attribute mode");
     NXLOG_I(kTag, "device ready: %s, queue family %u, validation %s, %s", props_.deviceName, queue_family_, validation_ ? "on" : "off",
             headless ? "headless" : "window surface");
     // Do NOT call prewarm_hwdec_async() here: creating a second FFmpeg Vulkan device concurrently with
