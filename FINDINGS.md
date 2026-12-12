@@ -151,6 +151,38 @@ commit bisect between the trees cannot see that difference. `xc3_boot` now warns
 Diagnostic added: the freeze / `dump_threads` report lists every guest fiber (entry, LR/SP, state). `fiber_dump()` existed
 with no caller, so a load job that was queued but never dispatched was invisible.
 
+### Shader cache: install gaps, and how they are verified (2026-12-12)
+
+The cache is built in two halves: the archives are mined into `build/xc3-shaders` (`code_<hash>.bin` +
+`ctrl_<hash>.bin` per shader) and the translated `<hash>.spv` files are installed into
+`build/shader_cache/spirv`. A block can be extracted and validated but never installed, and nothing says so
+until the game asks for it: `nvnProgramSetShaders` then reports "no translated shader for block <hash>;
+program not linked" and every draw of that program is skipped ("missing geometry or a black scene, with the
+UI still drawn"). Ten shaders of the "Scars of War" Event Theater cutscene were in that state (extracted on
+2026-12-04, absent from the cache):
+
+```
+06f50613f560871f  27b33d7728f07e14  34355490490c4922  3db3869d8a83e82e  4a50c472bdb9e58c
+dc7138dd648b8f80  e98079b15504fb25  ead71bc7157ec149  f213561ee852102d  fc2d9404ceeee187
+```
+
+They were dumped with `[nvn] dump_missing` (`NXRT_NVN_DUMP_MISSING`), translated with
+`build/xc3-shader-tools/bin/spirv_harness code_<hash>.bin ctrl_<hash>.bin -o <hash>.spv`, validated
+(10/10 `spirv-val`) and installed; the same cutscene then reports 0 missing shaders and 0 unlinked
+programs. This is also why an effect can vanish while the shaders that *draw* it are present: the skipped
+program is one stage of the effect, and the early-cutscene appearance of the same effect proves its shaders
+exist.
+
+22 further extracted blocks (`build/xc3-shaders/work-full/blocks`) cannot be translated at all: the
+decoder rejects their code with unknown opcodes (`.UNKNOWN_*`, `BMSK`, `DMUL.RP`, 64-bit
+`F2I.FTZ.U32.F64.NTZ`), a newer/foreign ISA rather than the Maxwell/Ampere set the other 28,785 use. None of
+them is ever requested in a run (checked against the boot, menu and cutscene logs), so they are left alone.
+
+`tools/shader/cache/verify_cache.py` compares the two halves in one command: it prints extracted vs
+installed and the gap by extraction work dir, `--stage DIR` writes the missing pairs in the
+`spirv_harness --batch` layout, and `--validate` runs `spirv-val` over the cache. Exit code 1 means the
+extraction and the cache disagree. It would have caught the ten before a run.
+
 ### Resolved items (2026-12-06)
 
 * **Everblight Plain performance optimization (`30–33 fps` → `57.4–58.6 fps`, `16.6–16.7 ms` median on i7-12700H + Intel Iris Xe)**:
