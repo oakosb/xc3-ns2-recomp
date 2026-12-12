@@ -17,6 +17,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
+#include "nxrt/fiber.h"
 #include "nxrt/gauge.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
@@ -204,6 +205,35 @@ std::string dump_text() {
     std::vector<ThreadDump> threads;
     collect_threads(threads);
     std::string out = format_threads(threads);
+    // Guest fibers (nxrt/fiber.h). A guest thread's host stack only says which host fiber is running; a task
+    // that never runs is a *suspended* fiber, and this is the only place its LR/SP are visible. The fiber held
+    // by a task system's worker is where "the load was queued but never dispatched" can be told from
+    // "the load was never queued": a suspended fiber at a wait says the first, no fiber at 0 says the second.
+    struct FiberRow {
+        uint64_t guest, fn, lr, sp;
+        int state;
+    };
+    std::vector<FiberRow> fibers;
+    fiber_dump(
+        [](void* user, uint64_t guest, uint64_t fn, uint64_t lr, uint64_t sp, int state) {
+            static_cast<std::vector<FiberRow>*>(user)->push_back(FiberRow{guest, fn, lr, sp, state});
+        },
+        &fibers);
+    out += "guest fibers:\n";
+    if (fibers.empty()) out += "  (none created)\n";
+    for (const FiberRow& f : fibers) {
+        const char* st = f.state == 2 ? "finished" : f.state == 1 ? "suspended" : "not started";
+        char line[512];
+        std::snprintf(line, sizeof line, "  fiber 0x%llx entry 0x%llx lr 0x%llx sp 0x%llx (%s",
+                      static_cast<unsigned long long>(f.guest), static_cast<unsigned long long>(f.fn),
+                      static_cast<unsigned long long>(f.lr), static_cast<unsigned long long>(f.sp), st);
+        out += line;
+        if (f.state == 1 && f.lr) {
+            out += ", ";
+            out += symbols_describe_guest(f.lr);
+        }
+        out += ")\n";
+    }
     out += "last files opened (oldest first):\n";
     const std::vector<std::string> files = diag_recent_files();
     if (files.empty()) out += "  (none)\n";

@@ -35,11 +35,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <immintrin.h>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
@@ -57,6 +59,7 @@
 #include "nxrt/platform.h"
 #include "nxrt/play.h"
 #include "nxrt/runtime.h"
+#include "nxrt/services.h"
 #include "nxrt/services_api.h"
 #include "nxrt/svc.h"
 #include "xc3_prompts.h"
@@ -221,6 +224,49 @@ static bool run_shader_prepare(bool interactive, bool force, const std::string &
     return !res.cancelled && res.failed == 0;
 }
 
+// A save written by the Switch 1 version (header format 9 or 10) is read in place: the game upgrades a save only when it
+// *writes* one, which happens when the game is saved, never at boot. Its Event Theater then waits forever on "Loading..."
+// for replay data that only a save written by this version carries (2026-12-12: a 100% Switch 1 save in the slot the
+// title loads stalled the theater on Linux, while the same save re-saved once in game played; the runtime, the ini and
+// the mods were all innocent, and a commit bisect over the two trees could not see it because the trees also differ in
+// [fs] save_dir). Say it at start-up instead of letting a player meet an endless spinner.
+static void warn_legacy_saves() {
+    namespace stdfs = std::filesystem;
+    std::error_code ec;
+    const stdfs::path base = stdfs::u8path(nxrt::services::save_dir());
+    if (!stdfs::is_directory(base, ec)) return;
+    // Account saves live in <save_dir>/account/<id>/; older layouts put <id>/ directly under <save_dir>.
+    std::vector<stdfs::path> dirs;
+    const stdfs::path account = base / "account";
+    if (stdfs::is_directory(account, ec))
+        for (const auto& de : stdfs::directory_iterator(account, ec))
+            if (de.is_directory(ec)) dirs.push_back(de.path());
+    for (const auto& de : stdfs::directory_iterator(base, ec))
+        if (de.is_directory(ec) && de.path().filename() != "account") dirs.push_back(de.path());
+    unsigned warned = 0;
+    for (const stdfs::path& dir : dirs) {
+        for (const auto& de : stdfs::directory_iterator(dir, ec)) {
+            const std::string name = de.path().filename().string();
+            if (name.size() < 12 || name.compare(0, 7, "bf3game") != 0 || name.compare(name.size() - 4, 4, ".sav") != 0) continue;
+            std::FILE* f = std::fopen(de.path().string().c_str(), "rb");
+            if (!f) continue;
+            unsigned char h[8] = {};
+            const size_t got = std::fread(h, 1, sizeof h, f);
+            std::fclose(f);
+            if (got != sizeof h) continue;
+            // "6afa68b3" on disk, then the format as a little-endian u32.
+            const bool magic = h[0] == 0x6a && h[1] == 0xfa && h[2] == 0x68 && h[3] == 0xb3;
+            const uint32_t version = h[4] | (h[5] << 8) | (h[6] << 16) | (uint32_t(h[7]) << 24);
+            if (!magic || version >= 11) continue;
+            NXLOG_W("xc3", "save %s is format %u (written by the Switch 1 version). The game reads it in place and only "
+                    "upgrades a save when it writes one, and the Event Theater of a save this version has not written yet "
+                    "can wait on \"Loading...\" forever. Load that slot in game and save once to upgrade it",
+                    de.path().filename().string().c_str(), version);
+            if (++warned >= 6) return;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     std::string exefs, link = "host", entry_mode = "start", logp, programs_file;
     const char *gfxmode = "window";
@@ -301,6 +347,7 @@ int main(int argc, char **argv) {
     // persisting pipeline_cache.bin works cleanly and preserves --prepare-shaders output across runs.
     if (!nxrt::config_has("nvn", "pipeline_cache_save")) nxrt::config_set("nvn", "pipeline_cache_save", "true");
 #endif
+    warn_legacy_saves();
     nxrt::play::load();
     const nxrt::play::DisplayConfig play_disp = nxrt::play::display();
 

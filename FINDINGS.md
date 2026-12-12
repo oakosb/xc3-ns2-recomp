@@ -129,6 +129,28 @@ Game strings show `C:\Monolithsoft\BFUG3\prog\application\BF3\Ounce64\Rom_Master
 3. **Game-internal camera / resolution / ultrawide hooks**: XC3 Switch 2 Edition natively targets 60 fps;
    reversing XC3's internal dynamic-resolution, ultrawide, and camera hooks in stripped `main` is open work.
 
+### Known issue: the Event Theater can wait on "Loading..." forever with an imported Switch 1 save (2026-12-12)
+
+A save whose slot header says format 9 (Switch 1 `V1.3.0`) or 10 is read in place: the game upgrades a save only when it
+*writes* one, and it never writes at boot. With such a slot where the title screen reads it, the Event Theater's event load
+never starts: the game shows "Loading..." forever while `main` keeps polling inside `GamePlay::frame_update` (~80k
+`SleepThread`/s), no file or archive read is issued, the movie is never opened (`MediaExtractor::Initialize` absent) and
+the guest task-system fiber is never handed the job. **One in-game save of that slot fixes it** (it rewrites the slot as
+format 11); a copy of the same save that had been saved over in game (as on Windows) plays.
+
+Evidence, one binary, one ini, one run dir, only `bf3game00a.sav` swapped:
+
+* slot 0 = the imported 100% save (format 9): 0 film reads, 0 VP9 decoders, spinner forever;
+* slot 0 = a format-11 slot of the same account: 953-982 film reads, VP9 3840x2160 decoder created, the cutscene plays;
+* the `76e5264` binary (before `f171d59`) stalls identically, so this is not a regression from the December commits.
+
+Why the two trees looked different: `xc3-old` has no `nxrt.ini`, so it read `~/.local/share/Xenoblade3NS2RecompPC/save`
+(format 11), while `xc3-ns2-recomp/build/run-native/nxrt.ini` sets `save_dir = save` (the imported format-9 save). A
+commit bisect between the trees cannot see that difference. `xc3_boot` now warns at start-up about every legacy slot.
+
+Diagnostic added: the freeze / `dump_threads` report lists every guest fiber (entry, LR/SP, state). `fiber_dump()` existed
+with no caller, so a load job that was queued but never dispatched was invisible.
+
 ### Resolved items (2026-12-06)
 
 * **Everblight Plain performance optimization (`30–33 fps` → `57.4–58.6 fps`, `16.6–16.7 ms` median on i7-12700H + Intel Iris Xe)**:
