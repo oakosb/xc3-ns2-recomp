@@ -160,8 +160,13 @@ That is only right when the window holds display-referred bytes. NVN's window su
 swapchain as display-referred, so the picture was shown linear: darker and oversaturated, the UI included (the Event
 Theater menu measured mean RGB 39/38/56). An `_SRGB` swapchain makes the GPU do the console's encode (Vulkan encodes
 writes to an sRGB attachment): `[nvn] present_srgb = srgb` gives the same menu 93/94/123, with the panels, header and
-thumbnails reading as the game intends. The key defaults to `off` until the encode is confirmed against a Switch capture;
-once it is, an `auto` rule can pick the sRGB swapchain when the window texture is a non-sRGB (linear) format.
+thumbnails reading as the game intends. The key defaulted to `off`, and that turned out to be right: a no-save boot reaches the "PRESS ANY BUTTON" title scene
+without a save's settings, and its colours match a 1920x1080 Switch capture of the same screen almost exactly (sky
+148/186/231 vs 148/186/235, snow 116/157/193 vs 120/160/199), so the SDR present path is already correct and the
+`srgb` swapchain (mean RGB 93/94/123 on a screen that is dark by design, i.e. washed out) is not the fix. The remaining
+difference in the cutscene comparisons is therefore save- or capture-side (in-game brightness, a different playthrough's
+state, the video's own processing), not a transfer the renderer gets wrong. `present_srgb` stays as an opt-in diagnostic,
+default `off`.
 
 ### Shader cache: install gaps, and how they are verified (2026-12-12)
 
