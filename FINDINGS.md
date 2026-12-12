@@ -164,9 +164,9 @@ thumbnails reading as the game intends. The key defaulted to `off`, and that tur
 without a save's settings, and its colours match a 1920x1080 Switch capture of the same screen almost exactly (sky
 148/186/231 vs 148/186/235, snow 116/157/193 vs 120/160/199), so the SDR present path is already correct and the
 `srgb` swapchain (mean RGB 93/94/123 on a screen that is dark by design, i.e. washed out) is not the fix. The remaining
-difference in the cutscene comparisons is therefore save- or capture-side (in-game brightness, a different playthrough's
-state, the video's own processing), not a transfer the renderer gets wrong. `present_srgb` stays as an opt-in diagnostic,
-default `off`.
+difference in the cutscene comparisons was therefore save-side: with a different save (its own settings) the same code
+draws the cutscene as the reference does. Not a transfer the renderer gets wrong. `present_srgb` stays as an opt-in
+diagnostic, default `off`.
 
 ### Shader cache: install gaps, and how they are verified (2026-12-12)
 
