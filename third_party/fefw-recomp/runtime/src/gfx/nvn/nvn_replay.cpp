@@ -438,9 +438,24 @@ bool g_xfb_slot_written[kXfbSlots] = {};
 // (up to the matching ReportCounter, in the same list) holds an indirect or feedback draw starts a query the GPU counts those draws with;
 // the CPU counts the other draws exactly (count_primitives) but cannot know the primitives of a draw whose arguments the GPU holds.
 // [0] pipeline statistics (input assembly primitives; a converted quad counts as its two triangles), [1] transform feedback stream 0 query.
-struct CounterWindow { VkQueryPool pool = VK_NULL_HANDLE; bool tried = false; uint32_t next = 0; int32_t active = -1, last = -1; };
+struct CounterWindow { VkQueryPool pool = VK_NULL_HANDLE; bool tried = false, is_xfb = false; uint32_t next = 0; int32_t active = -1, last = -1; };
 constexpr uint32_t kCounterSlots = 64;
 CounterWindow g_cw[2];
+
+VkBuffer g_cw_scratch = VK_NULL_HANDLE;   // XFB stream query results while the "needed" word has to be picked out of {written, needed}
+gfx::Buffer g_cw_scratch_mem;
+bool ensure_cw_scratch() {
+    if (g_cw_scratch) return true;
+    if (device().create_buffer(static_cast<VkDeviceSize>(kCounterSlots) * 16,
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::GpuOnly,
+                               &g_cw_scratch_mem, "nvn cw scratch") != VK_SUCCESS) {
+        g_cw_scratch_mem = gfx::Buffer();
+        return false;
+    }
+    g_cw_scratch = g_cw_scratch_mem.buffer;
+    return true;
+}
+
 int g_dbg_depth = 0;                  // debug labels open in this submission (PushDebugGroup / PopDebugGroup)
 // Primitive counters (NVN_COUNTER_TYPE_PRIMITIVES_GENERATED = 13, TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN = 14): counted on the CPU by every
 // draw (count_primitives), process-wide like the console's, zeroed by ResetCounter of their type, dropped at shutdown.
@@ -6726,6 +6741,7 @@ struct PendingReport {
     VkQueryPool qp;
     int query;
     bool stamp_after;
+    bool xfb_needed;
     BufRef pool;
     BufRef copy;
 };
@@ -6748,10 +6764,15 @@ void flush_pending_reports() {
     constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
     end_pass();
     transfer_pre_barrier(F->cb);
-    bool has_stamp_after = false;
+    bool has_stamp_after = false, has_xfb_needed = false;
     for (const PendingReport& r : g_pending_reports) {
         gpu_wrote(r.address, 16, kWriteUpdate);
-        if (r.query < 0) {
+        if (r.query >= 0 && r.xfb_needed && ensure_cw_scratch()) {
+            // {written, needed}: the second word is the generated-primitive count, which the copy's counter word takes below
+            vkCmdCopyQueryPoolResults(F->cb, r.qp, static_cast<uint32_t>(r.query), 1, g_cw_scratch,
+                                      static_cast<VkDeviceSize>(r.query) * 16, 16, kFlags);
+            has_xfb_needed = true;
+        } else if (r.query < 0) {
             struct { uint64_t counter, timestamp; } rep = {0, r.timestamp};
             vkCmdUpdateBuffer(F->cb, r.copy.buffer, r.copy.offset, sizeof rep, &rep);
         } else if (!r.stamp_after) {
@@ -6763,11 +6784,16 @@ void flush_pending_reports() {
             has_stamp_after = true;
         }
     }
-    if (has_stamp_after) {
+    if (has_stamp_after || has_xfb_needed) {
         transfer_post_barrier(F->cb);
         for (const PendingReport& r : g_pending_reports) {
             if (r.query >= 0 && r.stamp_after)
                 vkCmdUpdateBuffer(F->cb, r.copy.buffer, r.copy.offset + 8, 8, &r.timestamp);
+            if (r.query >= 0 && r.xfb_needed) {
+                vkCmdUpdateBuffer(F->cb, r.copy.buffer, r.copy.offset + 8, 8, &r.timestamp);
+                const VkBufferCopy c{static_cast<VkDeviceSize>(r.query) * 16 + 8, r.copy.offset, 8};
+                vkCmdCopyBuffer(F->cb, g_cw_scratch, r.copy.buffer, 1, &c);
+            }
         }
     }
     transfer_post_barrier(F->cb);
@@ -6865,7 +6891,7 @@ void pending_reports_before_op(const RecordReader& r) {
     }
 }
 
-void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int query, bool stamp_after) {
+void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int query, bool stamp_after, bool xfb_needed = false) {
     struct { uint64_t counter, timestamp; } rep = {0, timestamp};
     constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
     g_reports[address] = kReportUnknown;   // the query result lands on the GPU
@@ -6874,7 +6900,7 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
         const BufRef copy = pool.ok ? mirror_capture_bind(address, sizeof rep, true) : BufRef{};
         if (copy.ok && copy.buffer != pool.buffer) {
             flush_pending_reports_if_overlaps(address, sizeof rep);
-            g_pending_reports.push_back({address, timestamp, qp, query, stamp_after, pool, copy});
+            g_pending_reports.push_back({address, timestamp, qp, query, stamp_after, xfb_needed, pool, copy});
             if (address < g_pending_rep_lo) g_pending_rep_lo = address;
             if (address + sizeof rep > g_pending_rep_hi) g_pending_rep_hi = address + sizeof rep;
             return;
@@ -6885,6 +6911,16 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
     flush_write_mem_barrier();
     const BufRef b = resolve_buffer(address, sizeof rep);
     if (!b.ok) return;
+    if (xfb_needed && ensure_cw_scratch()) {
+        const VkDeviceSize off = static_cast<VkDeviceSize>(query) * 16;
+        vkCmdCopyQueryPoolResults(F->cb, qp, static_cast<uint32_t>(query), 1, g_cw_scratch, off, 16, kFlags);
+        transfer_post_barrier(F->cb);
+        const VkBufferCopy c{off + 8, b.offset, 8};
+        vkCmdCopyBuffer(F->cb, g_cw_scratch, b.buffer, 1, &c);
+        memory_barrier(F->cb);
+        if (stamp_after) do_write_memory(address + 8, &rep.timestamp, 8, false);
+        return;
+    }
     vkCmdCopyQueryPoolResults(F->cb, qp, static_cast<uint32_t>(query), 1, b.buffer, b.offset, 16, kFlags);
     memory_barrier(F->cb);
     if (stamp_after) do_write_memory(address + 8, &rep.timestamp, 8, false);
@@ -7445,23 +7481,30 @@ void mark_dirty(const RecordReader& r) {
 }
 
 // ---- windowed GPU counters (see g_cw) ----------------------------------------------------------------------------------------
-bool cw_ready(CounterWindow& w, bool xfb) {
+// Counter 13 (PRIMITIVES_GENERATED) wants the primitives a geometry shader *generated*. Pipeline statistics only count what the input
+// assembly read, so a particle spawner GS that emits 9 vertices per input primitive reports a ninth of the particles and the game sizes
+// its particle draw to that. The transform feedback stream query's second word (numPrimitivesNeeded) is the generated count of the same
+// draws; it needs the pass to be a stream-out pass, so it is preferred when the window holds such draws and pipeline statistics cover the
+// rest. Counter 14 (TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) is word 0 of the same query.
+bool cw_ready(CounterWindow& w, bool want_xfb) {
     if (w.pool) return true;
     if (w.tried) return false;
     w.tried = true;
     const gfx::DeviceFeatures& f = device().features();
-    if (xfb ? !(f.transform_feedback && f.transform_feedback_queries) : !f.pipeline_statistics_query) return false;
+    const bool xfb = want_xfb && f.transform_feedback && f.transform_feedback_queries;
+    if (!xfb && !f.pipeline_statistics_query) return false;
     VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qi.queryType = xfb ? VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT : VK_QUERY_TYPE_PIPELINE_STATISTICS;
     qi.queryCount = kCounterSlots;
     if (!xfb) qi.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT;
     if (vkCreateQueryPool(vkdev(), &qi, nullptr, &w.pool) != VK_SUCCESS) w.pool = VK_NULL_HANDLE;
+    w.is_xfb = w.pool != VK_NULL_HANDLE && xfb;
     return w.pool != VK_NULL_HANDLE;
 }
 
-void cw_end_query(CounterWindow& w, bool xfb) {
+void cw_end_query(CounterWindow& w) {
     if (w.active < 0) return;
-    if (xfb) vkCmdEndQueryIndexedEXT(F->cb, w.pool, static_cast<uint32_t>(w.active), 0);
+    if (w.is_xfb) vkCmdEndQueryIndexedEXT(F->cb, w.pool, static_cast<uint32_t>(w.active), 0);
     else vkCmdEndQuery(F->cb, w.pool, static_cast<uint32_t>(w.active));
 }
 
@@ -7471,7 +7514,7 @@ bool counter_window_has_gpu_draw(RecordReader look, uint32_t type) {
     while (look.next()) {
         const Op op = look.op();
         if ((op == Op::ReportCounter || op == Op::ResetCounter) && look.payload<P_Counter>().type == type) return false;
-        if (op == Op::DrawIndirect || op == Op::DrawXfb) return true;
+        if (op == Op::DrawIndirect || op == Op::DrawXfb || op == Op::BeginXfb || op == Op::CallCommands) return true;
     }
     return false;
 }
@@ -8008,11 +8051,13 @@ void run_list(const CmdList& list, int depth) {
                     CounterWindow& cw = g_cw[p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED ? 0 : 1];
                     if (cw.active >= 0) {   // the GPU counted this window (it holds indirect or feedback draws): the report is the query's result
                         end_pass(true);
-                        cw_end_query(cw, &cw == &g_cw[1]);
+                        cw_end_query(cw);
                         cw.last = cw.active;
                         cw.active = -1;
-                        // the feedback query has two results (written, needed): the second lands on the timestamp word, written again after it
-                        if (p.address) report_from_query(p.address, rep.timestamp, cw.pool, cw.last, &cw == &g_cw[1]);
+                        // The stream query has two results: word 0 is what was written (counter 14), word 1 is what was needed / generated
+                        // (counter 13 when the window was a stream-out pass). The unused word gets the timestamp.
+                        const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
+                        if (p.address) report_from_query(p.address, rep.timestamp, cw.pool, cw.last, !gen, gen && cw.is_xfb);
                         break;
                     }
                     rep.counter = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED ? g_prims_generated : g_prims_xfb;
@@ -8050,16 +8095,16 @@ void run_list(const CmdList& list, int depth) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
                     (gen ? g_prims_generated : g_prims_xfb) = 0;
                     CounterWindow& cw = g_cw[gen ? 0 : 1];
-                    if (cw.active >= 0) { end_pass(true); cw_end_query(cw, !gen); cw.active = -1; }   // an unreported window is over
-                    if (counter_window_has_gpu_draw(r, p.type) && cw_ready(cw, !gen)) {
+                    if (cw.active >= 0) { end_pass(true); cw_end_query(cw); cw.active = -1; }   // an unreported window is over
+                    if (counter_window_has_gpu_draw(r, p.type) && cw_ready(cw, true)) {
                         static bool noted = false;
-                        if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: primitive counter %u counted by a GPU query (first): its window holds an indirect or feedback draw", p.type); }
+                        if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: primitive counter %u counted by a GPU query (%s, first)", p.type, cw.is_xfb ? "xfb-stream" : "pipeline-stats"); }
                         end_pass(true);
                         const uint32_t slot = cw.next++ % kCounterSlots;
                         flush_pending_reports_for_query(cw.pool, slot);
                         vkCmdResetQueryPool(F->cb, cw.pool, slot, 1);
-                        if (gen) vkCmdBeginQuery(F->cb, cw.pool, slot, 0);
-                        else vkCmdBeginQueryIndexedEXT(F->cb, cw.pool, slot, 0, 0);
+                        if (cw.is_xfb) vkCmdBeginQueryIndexedEXT(F->cb, cw.pool, slot, 0, 0);
+                        else vkCmdBeginQuery(F->cb, cw.pool, slot, 0);
                         cw.active = static_cast<int32_t>(slot);
                     }
                 }
@@ -8545,7 +8590,7 @@ void replay_end_submit(Frame& f) {
         g_occ_active = -1;
     }
     for (int k = 0; k < 2; ++k) {
-        cw_end_query(g_cw[k], k == 1);
+        cw_end_query(g_cw[k]);
         g_cw[k].active = -1;
     }
     for (; g_dbg_depth > 0; --g_dbg_depth) vkCmdEndDebugUtilsLabelEXT(f.cb);   // labels cannot outlive their command buffer either
@@ -8592,6 +8637,9 @@ void replay_shutdown() {
         if (w.pool) vkDestroyQueryPool(vkdev(), w.pool, nullptr);
         w = CounterWindow();
     }
+    if (g_cw_scratch_mem) device().destroy_buffer(g_cw_scratch_mem);
+    g_cw_scratch_mem = gfx::Buffer();
+    g_cw_scratch = VK_NULL_HANDLE;
     g_dbg_depth = 0;
     g_gw_next = g_gw_count = 0;
     g_gw_lost_serial = 0;
