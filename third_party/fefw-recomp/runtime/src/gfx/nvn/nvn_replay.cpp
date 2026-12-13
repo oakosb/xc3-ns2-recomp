@@ -440,7 +440,8 @@ bool g_xfb_slot_written[kXfbSlots] = {};
 // [0] pipeline statistics (input assembly primitives; a converted quad counts as its two triangles), [1] transform feedback stream 0 query.
 struct CounterWindow { VkQueryPool pool = VK_NULL_HANDLE; bool tried = false, is_xfb = false; uint32_t next = 0; int32_t active = -1, last = -1; };
 constexpr uint32_t kCounterSlots = 64;
-CounterWindow g_cw[2];
+CounterWindow g_cw[3];   // [0] counter 13 (xfb-stream), [1] counter 14 (xfb-stream), [2] counter 13 (pipeline-stats, non-XFB)
+int g_cw_gen_idx = 0;    // which CounterWindow slot ([0] or [2]) the active counter-13 window opened
 
 VkBuffer g_cw_scratch = VK_NULL_HANDLE;   // XFB stream query results while the "needed" word has to be picked out of {written, needed}
 gfx::Buffer g_cw_scratch_mem;
@@ -5429,9 +5430,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         VkDeviceSize offs[4] = {};
         VkDeviceSize sizes[4] = {};
         uint32_t n = 0;
+        static const bool xfb_wb = nxrt::config_get_bool("nvn", "mirror_gfx_storage_writeback", true);
         for (uint32_t i = 0; i < 4; ++i) {
             if (!S.xfb[i].addr) continue;
-            BufRef xb = mirror_capture_on() ? mirror_capture_bind(S.xfb[i].addr, S.xfb[i].size, /*write=*/true)
+            BufRef xb = mirror_capture_on() ? mirror_capture_bind(S.xfb[i].addr, S.xfb[i].size, /*write=*/xfb_wb)
                                             : resolve_buffer(S.xfb[i].addr, S.xfb[i].size);
             if (!xb.ok) continue;
             if (!xb.snapped) gpu_wrote(S.xfb[i].addr, S.xfb[i].size ? S.xfb[i].size : xb.avail, kWriteXfb);
@@ -6466,7 +6468,7 @@ void do_draw_xfb(const P_DrawXfb& p) {
     if (!device().features().transform_feedback) { note_unsupported("DrawTransformFeedback (the device has no VK_EXT_transform_feedback)"); counters().draws_skipped.fetch_add(1); return; }
     const auto it = g_xfb_slot_of.find(p.control);
     if (!g_xfb_counter || it == g_xfb_slot_of.end() || !g_xfb_slot_written[it->second]) {
-        TRACE("DrawTransformFeedback control %llx: the section wrote nothing", static_cast<unsigned long long>(p.control));   // zero bytes: zero vertices
+        note_unsupported("DrawTransformFeedback skipped (feedback section wrote nothing)");
         counters().draws_skipped.fetch_add(1);
         return;
     }
@@ -7508,15 +7510,48 @@ void cw_end_query(CounterWindow& w) {
     else vkCmdEndQuery(F->cb, w.pool, static_cast<uint32_t>(w.active));
 }
 
-// Does the window that a ResetCounter of `type` opens (up to the next report or reset of that type in the same list) hold a draw whose
-// primitives the CPU cannot count: an indirect draw or a DrawTransformFeedback? The record reader is copied; the list itself is not touched.
-bool counter_window_has_gpu_draw(RecordReader look, uint32_t type) {
-    while (look.next()) {
-        const Op op = look.op();
-        if ((op == Op::ReportCounter || op == Op::ResetCounter) && look.payload<P_Counter>().type == type) return false;
-        if (op == Op::DrawIndirect || op == Op::DrawXfb || op == Op::BeginXfb || op == Op::CallCommands) return true;
+bool list_has_xfb(const CmdList& list, int depth = 0) {
+    if (depth > 4) return false;
+    for (RecordReader r(list); r.next();) {
+        const Op op = r.op();
+        if (op == Op::BeginXfb) return true;
+        if (op == Op::CallCommands) {
+            const auto& p = r.payload<P_CallCommands>();
+            const uint64_t* h = reinterpret_cast<const uint64_t*>(r.blob<P_CallCommands>());
+            for (uint32_t i = 0; i < p.count; ++i) {
+                Ref<CmdList> l = handle_lookup(h[i]);
+                if (l && list_has_xfb(*l, depth + 1)) return true;
+            }
+        }
     }
     return false;
+}
+
+// Does the window that a ResetCounter of `type` opens (up to the next report or reset of that type in the same list) hold a draw whose
+// primitives the CPU cannot count: an indirect draw or a DrawTransformFeedback? Also sets `*has_xfb` when a BeginXfb occurs inside the
+// window (directly or via CallCommands) so counter 13 picks XFB-stream queries for XFB passes and pipeline-statistics queries otherwise.
+bool counter_window_has_gpu_draw(RecordReader look, uint32_t type, bool* has_xfb) {
+    bool gpu = false;
+    bool xfb = false;
+    while (look.next()) {
+        const Op op = look.op();
+        if ((op == Op::ReportCounter || op == Op::ResetCounter) && look.payload<P_Counter>().type == type) break;
+        if (op == Op::BeginXfb) { gpu = true; xfb = true; }
+        else if (op == Op::DrawIndirect || op == Op::DrawXfb) { gpu = true; }
+        else if (op == Op::CallCommands) {
+            gpu = true;
+            if (!xfb) {
+                const auto& p = look.payload<P_CallCommands>();
+                const uint64_t* h = reinterpret_cast<const uint64_t*>(look.blob<P_CallCommands>());
+                for (uint32_t i = 0; i < p.count; ++i) {
+                    Ref<CmdList> l = handle_lookup(h[i]);
+                    if (l && list_has_xfb(*l, 1)) { xfb = true; break; }
+                }
+            }
+        }
+    }
+    if (has_xfb) *has_xfb = xfb;
+    return gpu;
 }
 
 void run_list(const CmdList& list, int depth) {
@@ -8048,15 +8083,15 @@ void run_list(const CmdList& list, int depth) {
                     break;
                 }
                 if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
-                    CounterWindow& cw = g_cw[p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED ? 0 : 1];
+                    const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
+                    CounterWindow& cw = g_cw[gen ? g_cw_gen_idx : 1];
                     if (cw.active >= 0) {   // the GPU counted this window (it holds indirect or feedback draws): the report is the query's result
                         end_pass(true);
                         cw_end_query(cw);
                         cw.last = cw.active;
                         cw.active = -1;
                         // The stream query has two results: word 0 is what was written (counter 14), word 1 is what was needed / generated
-                        // (counter 13 when the window was a stream-out pass). The unused word gets the timestamp.
-                        const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
+                        // (counter 13 when the window was a stream-out pass). Pipeline-stats has 1 word (word 0).
                         if (p.address) report_from_query(p.address, rep.timestamp, cw.pool, cw.last, !gen, gen && cw.is_xfb);
                         break;
                     }
@@ -8094,11 +8129,20 @@ void run_list(const CmdList& list, int depth) {
                 } else if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
                     (gen ? g_prims_generated : g_prims_xfb) = 0;
-                    CounterWindow& cw = g_cw[gen ? 0 : 1];
-                    if (cw.active >= 0) { end_pass(true); cw_end_query(cw); cw.active = -1; }   // an unreported window is over
-                    if (counter_window_has_gpu_draw(r, p.type) && cw_ready(cw, true)) {
-                        static bool noted = false;
-                        if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: primitive counter %u counted by a GPU query (%s, first)", p.type, cw.is_xfb ? "xfb-stream" : "pipeline-stats"); }
+                    CounterWindow& prev_cw = g_cw[gen ? g_cw_gen_idx : 1];
+                    if (prev_cw.active >= 0) { end_pass(true); cw_end_query(prev_cw); prev_cw.active = -1; }   // an unreported window is over
+                    bool has_xfb = false;
+                    const bool has_gpu = counter_window_has_gpu_draw(r, p.type, &has_xfb);
+                    const bool want_xfb = !gen || has_xfb;
+                    const int cw_idx = gen ? (want_xfb ? 0 : 2) : 1;
+                    CounterWindow& cw = g_cw[cw_idx];
+                    if (has_gpu && cw_ready(cw, want_xfb)) {
+                        if (gen) g_cw_gen_idx = cw_idx;
+                        static bool noted[3] = {};
+                        if (!noted[cw_idx]) {
+                            noted[cw_idx] = true;
+                            NXLOG_I("nvn.replay", "replay: primitive counter %u counted by a GPU query (%s, first)", p.type, cw.is_xfb ? "xfb-stream" : "pipeline-stats");
+                        }
                         end_pass(true);
                         const uint32_t slot = cw.next++ % kCounterSlots;
                         flush_pending_reports_for_query(cw.pool, slot);
@@ -8589,7 +8633,7 @@ void replay_end_submit(Frame& f) {
         vkCmdEndQuery(f.cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
         g_occ_active = -1;
     }
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < 3; ++k) {
         cw_end_query(g_cw[k]);
         g_cw[k].active = -1;
     }
@@ -8609,7 +8653,7 @@ void replay_abort_submit() {
     g_xfb_began = false;
     g_pending.clear();
     g_occ_active = -1;
-    for (int k = 0; k < 2; ++k) g_cw[k].active = -1;
+    for (int k = 0; k < 3; ++k) g_cw[k].active = -1;
     g_dbg_depth = 0;
     g_fb_use.clear();
     g_fb_valid.clear();
