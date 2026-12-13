@@ -176,46 +176,45 @@ static bool uffd_poll(uint64_t lo, uint64_t hi, uint64_t* pages_out, size_t cap,
     }
     static thread_local std::vector<page_region> regions(2048);
     size_t n = 0;
-    bool overflow = false;
     for (const auto& [a, b] : spans) {
+        if (pages_out && n >= cap) break;
         uint64_t cur = a;
         while (cur < b) {
+            if (pages_out && n >= cap) break;
             pm_scan_arg arg{};
             arg.size = sizeof(arg);
-            // Only clear & re-arm WP for pages we actually return to the caller; once overflowed, count remaining dirty
-            // pages without clearing them so the caller's fallback never loses writes.
-            arg.flags = PM_SCAN_CHECK_WPASYNC | (!overflow ? PM_SCAN_WP_MATCHING : 0u);
+            // Match Win32 GetWriteWatch(WRITE_WATCH_FLAG_RESET): return up to `cap` dirty pages (clearing WP only on
+            // the returned pages) and return true so the caller loops from last_addr + kPage for the remainder.
+            // Previously, overflowing `cap` kept scanning and returned false, causing write_watch.cpp::capture_poll
+            // to discard all `cap` already-cleared dirty pages (permanently losing >16 MiB bursts such as reloading
+            // Event Theater thumbnails).
+            arg.flags = PM_SCAN_CHECK_WPASYNC | (pages_out ? PM_SCAN_WP_MATCHING : 0u);
             arg.start = cur;
             arg.end = b;
             arg.vec = reinterpret_cast<uintptr_t>(regions.data());
             arg.vec_len = regions.size();
-            arg.max_pages = (!overflow && pages_out) ? (cap - n) : 0;
+            arg.max_pages = pages_out ? (cap - n) : 0;
             arg.category_mask = PAGE_IS_WRITTEN;
             arg.return_mask = PAGE_IS_WRITTEN;
             const long got = ioctl(g_uffd_pm, PAGEMAP_SCAN, &arg);
             if (got < 0) return false;
             for (long i = 0; i < got; ++i) {
                 for (uint64_t p = regions[i].start; p < regions[i].end; p += ps) {
-                    if (pages_out && n < cap) pages_out[n] = p;
+                    if (pages_out) {
+                        if (n >= cap) break;
+                        pages_out[n] = p;
+                    }
                     ++n;
                 }
+                if (pages_out && n >= cap) break;
             }
-            if (pages_out && !overflow && n >= cap) {
-                if (arg.walk_end < b) {
-                    overflow = true;
-                    cur = arg.walk_end;
-                    continue;
-                }
-                // Check if any subsequent span also has dirty pages (counted without clearing).
-                overflow = true;
-                break;
-            }
+            if (pages_out && n >= cap) break;
             if (arg.walk_end <= cur || arg.walk_end >= b) break;
             cur = arg.walk_end;
         }
     }
     if (count_out) *count_out = n;
-    return !pages_out || n <= cap;
+    return true;
 }
 
 static bool uffd_reset(uint64_t lo, uint64_t hi) {
