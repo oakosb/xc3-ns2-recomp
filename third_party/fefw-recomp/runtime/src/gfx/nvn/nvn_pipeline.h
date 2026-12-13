@@ -90,7 +90,7 @@ struct GraphicsKey {
     uint32_t samples = 1;
     uint32_t attr_count = 0;
     KeyAttr attr[16] = {};
-    uint8_t binding_instance[16] = {};          // 1 = per-instance rate
+    uint8_t binding_instance[16] = {};          // 0 = per-vertex, 1..255 = per-instance divisor
     // blend, per colour slot
     uint8_t blend_enable[8] = {};
     uint8_t blend_src_rgb[8] = {}, blend_dst_rgb[8] = {}, blend_src_a[8] = {}, blend_dst_a[8] = {};   // VkBlendFactor

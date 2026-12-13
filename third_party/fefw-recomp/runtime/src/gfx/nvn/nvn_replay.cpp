@@ -427,12 +427,12 @@ bool g_pipe_xfb = false;             // the bound pipeline is a stream-out varia
 bool g_xfb_began = false;            // vkCmdBeginTransformFeedbackEXT is in effect in the open pass
 bool g_xfb_have_counter = false;     // a counter buffer holds the bytes written so far: the next begin continues after them
 gfx::Buffer g_xfb_counter;
-// One byte counter per feedback control buffer (NVN's Begin/End/Pause/Resume/Draw take its address): slot * 16 bytes into g_xfb_counter.
-// Private host GPU buffer (never writes into guest RAM). Ring eviction replaces only the oldest slot instead of wiping all live emitters.
-constexpr uint32_t kXfbSlots = 4096, kXfbSlotBytes = 16;
+// Up to 4 byte counters (8-byte stride, 32 bytes total, matching NVN's 32-byte control buffer) per feedback control buffer.
+// Ring eviction replaces only the oldest slot instead of wiping all live emitters.
+constexpr uint32_t kXfbSlots = 4096, kXfbSlotBytes = 32;
 std::unordered_map<uint64_t, uint32_t> g_xfb_slot_of;
 uint64_t g_xfb_addr_of[kXfbSlots] = {};
-uint32_t g_xfb_slot_next = 0, g_xfb_cur = 0;
+uint32_t g_xfb_slot_next = 0, g_xfb_cur = 0, g_xfb_n = 0;
 bool g_xfb_slot_written[kXfbSlots] = {};
 // Windowed GPU counters for the primitive counters (13 = primitives generated, 14 = feedback primitives written): a ResetCounter whose window
 // (up to the matching ReportCounter, in the same list) holds an indirect or feedback draw starts a query the GPU counts those draws with;
@@ -968,8 +968,14 @@ uint32_t xfb_slot_for(uint64_t addr) {
 void xfb_end_in_pass() {
     if (!g_xfb_began) return;
     VkBuffer cbuf = g_xfb_counter.buffer;
-    const VkDeviceSize off = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes;
-    if (cbuf) vkCmdEndTransformFeedbackEXT(F->cb, 0, 1, &cbuf, &off);
+    const uint32_t cnt = (cbuf && g_xfb_n) ? std::min<uint32_t>(g_xfb_n, 4) : 0;
+    VkBuffer cbufs[4];
+    VkDeviceSize offs[4];
+    for (uint32_t i = 0; i < cnt; ++i) {
+        cbufs[i] = cbuf;
+        offs[i] = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes + static_cast<VkDeviceSize>(i) * 8;
+    }
+    if (cnt) vkCmdEndTransformFeedbackEXT(F->cb, 0, cnt, cbufs, offs);
     else vkCmdEndTransformFeedbackEXT(F->cb, 0, 0, nullptr, nullptr);
     g_xfb_began = false;
     g_xfb_have_counter = true;
@@ -2209,7 +2215,8 @@ void feedback_prepare(const ProgLayout& pl) {
         // across subdivided quads), AMD RDNA 2 exhibits 128-row CB-tile read-after-write stripes; fall through to
         // FbClone + g_fb_valid snapshot reuse for blended self-writes while keeping zero-copy for opaque draws.
         static const bool fb_reuse = nxrt::config_get_bool("nvn", "fb_reuse", true);
-        if (fb_reuse && device().features().attachment_feedback_loop_layout && tex_has_feedback_loop(r.tex)) {
+        const bool small_rt = r.tex->b.width <= 256 && r.tex->b.height <= 256;
+        if (fb_reuse && !small_rt && device().features().attachment_feedback_loop_layout && tex_has_feedback_loop(r.tex)) {
             bool blended_self_write = false;
             if (!S.rasterizer_discard && S.stage[kFragment] && S.color.blend_enable_mask != 0) {
                 uint32_t fs_out_mask = 0;
@@ -2251,7 +2258,7 @@ void feedback_prepare(const ProgLayout& pl) {
         // in the same render-target set without an intervening barrier, clear, copy, dispatch or non-feedback write reuse
         // the snapshot taken before the first draw — matching console texture-cache semantics and avoiding ~96 full-screen
         // 1440p copies and 5-MRT pass breaks per frame (~30 ms GPU saved in Uraya).
-        if (fb_reuse && g_fb_valid.count(r.tex)) {
+        if (fb_reuse && !small_rt && g_fb_valid.count(r.tex)) {
             g_fb_use[r.tex] = c;
             continue;
         }
@@ -4054,7 +4061,17 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
             k.binding = static_cast<uint8_t>(a->stream & 15);
             k.offset = static_cast<uint16_t>(a->relative_offset);
             k.format = f;
-            key.binding_instance[k.binding] = S.stream[k.binding].divisor > 0 ? 1 : 0;
+            const int raw_div = S.stream[k.binding].divisor;
+            if (raw_div > 1) {
+                static bool logged_div = false;
+                if (!logged_div) {
+                    logged_div = true;
+                    NXLOG_I("nvn.replay", "vertex stream divisor > 1 (first): binding %u divisor %d (ext %s)",
+                            k.binding, raw_div, device().features().vertex_attribute_divisor ? "on" : "off");
+                }
+                if (raw_div > 255) log_once("vertex-divisor-clamp", "vertex stream divisor > 255 clamped to 255");
+            }
+            key.binding_instance[k.binding] = static_cast<uint8_t>(std::clamp(raw_div, 0, 255));
         }
     }
     if (nmissing) {
@@ -5443,15 +5460,23 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
         if (n > 0) {
             if (!g_xfb_counter) {
-                if (device().create_buffer(kXfbSlots * kXfbSlotBytes, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Upload,
-                                           &g_xfb_counter, "nvn xfb counter") != VK_SUCCESS)
+                if (device().create_buffer(kXfbSlots * kXfbSlotBytes,
+                                           VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
+                                               VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                           gfx::MemoryUse::Upload, &g_xfb_counter, "nvn xfb counter") != VK_SUCCESS)
                     g_xfb_counter = gfx::Buffer();
             }
             vkCmdBindTransformFeedbackBuffersEXT(F->cb, 0, n, bufs, offs, sizes);
             VkBuffer cbuf = g_xfb_counter.buffer;
-            const VkDeviceSize coff = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes;
-            if (g_xfb_have_counter && cbuf) vkCmdBeginTransformFeedbackEXT(F->cb, 0, 1, &cbuf, &coff);
+            VkBuffer cbufs[4];
+            VkDeviceSize coffs[4];
+            for (uint32_t i = 0; i < n; ++i) {
+                cbufs[i] = cbuf;
+                coffs[i] = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes + static_cast<VkDeviceSize>(i) * 8;
+            }
+            if (g_xfb_have_counter && cbuf) vkCmdBeginTransformFeedbackEXT(F->cb, 0, n, cbufs, coffs);
             else vkCmdBeginTransformFeedbackEXT(F->cb, 0, 0, nullptr, nullptr);
+            g_xfb_n = n;
             g_xfb_began = true;
         } else if (S.xfb[0].addr) {
             note_unsupported("transform feedback into an address outside every pool");
@@ -8268,8 +8293,23 @@ void run_list(const CmdList& list, int depth) {
                     g_xfb_have_counter = g_xfb_slot_written[g_xfb_cur];
                 } else if (r.op() == Op::EndXfb || r.op() == Op::PauseXfb) {
                     if (g_xfb_began) end_pass();    // closes XFB and emits outside-pass barrier so counter writes are visible to Resume/Draw
+                    if (p.address) {
+                        static const bool xfb_wb = nxrt::config_get_bool("nvn", "mirror_gfx_storage_writeback", true);
+                        BufRef dst = mirror_capture_on() ? mirror_capture_bind(p.address, kXfbSlotBytes, /*write=*/xfb_wb)
+                                                         : resolve_buffer(p.address, kXfbSlotBytes);
+                        if (dst.ok && dst.avail >= kXfbSlotBytes) {
+                            if (g_xfb_slot_written[g_xfb_cur] && g_xfb_counter) {
+                                const VkBufferCopy cp{static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes, dst.offset, kXfbSlotBytes};
+                                vkCmdCopyBuffer(F->cb, g_xfb_counter.buffer, dst.buffer, 1, &cp);
+                            } else {
+                                vkCmdFillBuffer(F->cb, dst.buffer, dst.offset, kXfbSlotBytes, 0);
+                            }
+                            if (!dst.snapped) gpu_wrote(p.address, kXfbSlotBytes, kWriteXfb);
+                            memory_barrier(F->cb);
+                        }
+                    }
                     g_xfb_active = false;
-                    if (r.op() == Op::EndXfb) g_xfb_have_counter = false;
+                    if (r.op() == Op::EndXfb) { g_xfb_have_counter = false; g_xfb_n = 0; }
                 }
                 break;
             }
@@ -8675,7 +8715,7 @@ void replay_shutdown() {
     g_xfb_began = g_xfb_active = g_xfb_have_counter = false;
     g_xfb_slot_of.clear();
     std::memset(g_xfb_addr_of, 0, sizeof g_xfb_addr_of);
-    g_xfb_slot_next = g_xfb_cur = 0;
+    g_xfb_slot_next = g_xfb_cur = g_xfb_n = 0;
     std::memset(g_xfb_slot_written, 0, sizeof g_xfb_slot_written);
     for (CounterWindow& w : g_cw) {
         if (w.pool) vkDestroyQueryPool(vkdev(), w.pool, nullptr);

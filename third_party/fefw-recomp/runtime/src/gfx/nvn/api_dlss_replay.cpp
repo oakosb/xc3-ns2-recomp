@@ -795,6 +795,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         aux_map(rk, tf.in_size[0], tf.in_size[1], tf.mask_base, tf.mask_ratio);
     }
     tf.depth_inverted = (net.flags & kDlssFlagDepthInverted) != 0;
+    tf.ldr = (net.flags & kDlssFlagLdr) != 0;
     tf.max_weight = s.max_weight;
 
     const auto now = std::chrono::steady_clock::now();

@@ -1,0 +1,24 @@
+Ryujinx shader translator: initialize all 4 components of every written output attribute to (0, 0, 0, 1) when
+translating a stage standalone (without SetNextStage / MergeFromtNextStage). Applied at build time by
+translator/Ryujinx.Graphics.Shader.csproj. The Ryujinx code in the context lines is MIT.
+--- a/Translation/Translator.cs
++++ b/Translation/Translator.cs
+@@ -210,6 +210,18 @@
+             }
+ 
+             UInt128 usedAttributes = context.TranslatorContext.AttributeUsage.NextInputAttributesComponents;
++
++            // Standalone stage translation (no SetNextStage): the components the next stage reads are unknown.
++            // Hardware initializes unwritten output components to (0, 0, 0, 1), so start every component of every
++            // written output there, matching a linked pipeline.
++            if (!context.TranslatorContext.AttributeUsage.NextStageKnown)
++            {
++                for (int mask = context.TranslatorContext.AttributeUsage.UsedOutputAttributes; mask != 0; mask &= mask - 1)
++                {
++                    usedAttributes |= (UInt128)0xf << (int.TrailingZeroCount(mask) * 4);
++                }
++            }
++
+             while (usedAttributes != UInt128.Zero)
+             {
+                 int index = (int)UInt128.TrailingZeroCount(usedAttributes);

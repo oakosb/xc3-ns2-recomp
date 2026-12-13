@@ -1591,6 +1591,9 @@ void tear_down() {
         }
         wait_serial_blocking(gp->submitted);
         retire();
+        if (const std::string rep = unsupported_report(); !rep.empty()) {
+            NXLOG_I("nvn.gpu", "unsupported ops summary:\n%s", rep.c_str());
+        }
         replay_shutdown();
         tex_shutdown();
         pool_shutdown();

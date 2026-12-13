@@ -53,11 +53,14 @@
     <ShaderPatch Include="ampere-bindless-pool.patch" File="Translation/Optimizations/BindlessElimination.cs" />
     <ShaderPatch Include="ampere-no-bindless-to-array.patch" File="Translation/Optimizations/Optimizer.cs" />
     <ShaderPatch Include="ampere-bindless-offsets.patch" File="Translation/Transforms/TexturePass.cs" />
+    <!-- Standalone stage translation: initialize all 4 components of every written output to (0, 0, 0, 1). -->
+    <ShaderPatch Include="spirv-init-unlinked-outputs-usage.patch" File="Translation/AttributeUsage.cs" />
+    <ShaderPatch Include="spirv-init-unlinked-outputs-translator.patch" File="Translation/Translator.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <Compile Include="$(ShaderSrc)**/*.cs"
-             Exclude="$(ShaderSrc)StructuredIr/AstOptimizer.cs;$(ShaderSrc)Instructions/InstEmitMove.cs;$(ShaderSrc)Translation/HelperFunctionManager.cs;$(ShaderSrc)Instructions/InstEmitWarp.cs;$(ShaderSrc)bin/**;$(ShaderSrc)obj/**;$(ShaderSrc)CodeGen/Spirv/SpirvGenerator.cs;$(ShaderSrc)Instructions/InstEmitFloatArithmetic.cs;$(ShaderSrc)IntermediateRepresentation/IoVariable.cs;$(ShaderSrc)CodeGen/Spirv/IoMap.cs;$(ShaderSrc)CodeGen/Glsl/Instructions/IoMap.cs;$(ShaderSrc)CodeGen/Spirv/Declarations.cs;$(ShaderSrc)Instructions/InstEmit.cs;$(ShaderSrc)Decoders/RegisterConsts.cs;$(ShaderSrc)Translation/Optimizations/GlobalToStorage.cs;$(ShaderSrc)Translation/ResourceManager.cs;$(ShaderSrc)Translation/Optimizations/BindlessElimination.cs;$(ShaderSrc)Translation/Optimizations/Optimizer.cs;$(ShaderSrc)Translation/Transforms/TexturePass.cs" />
+             Exclude="$(ShaderSrc)StructuredIr/AstOptimizer.cs;$(ShaderSrc)Instructions/InstEmitMove.cs;$(ShaderSrc)Translation/HelperFunctionManager.cs;$(ShaderSrc)Instructions/InstEmitWarp.cs;$(ShaderSrc)bin/**;$(ShaderSrc)obj/**;$(ShaderSrc)CodeGen/Spirv/SpirvGenerator.cs;$(ShaderSrc)Instructions/InstEmitFloatArithmetic.cs;$(ShaderSrc)IntermediateRepresentation/IoVariable.cs;$(ShaderSrc)CodeGen/Spirv/IoMap.cs;$(ShaderSrc)CodeGen/Glsl/Instructions/IoMap.cs;$(ShaderSrc)CodeGen/Spirv/Declarations.cs;$(ShaderSrc)Instructions/InstEmit.cs;$(ShaderSrc)Decoders/RegisterConsts.cs;$(ShaderSrc)Translation/Optimizations/GlobalToStorage.cs;$(ShaderSrc)Translation/ResourceManager.cs;$(ShaderSrc)Translation/Optimizations/BindlessElimination.cs;$(ShaderSrc)Translation/Optimizations/Optimizer.cs;$(ShaderSrc)Translation/Transforms/TexturePass.cs;$(ShaderSrc)Translation/AttributeUsage.cs;$(ShaderSrc)Translation/Translator.cs" />
     <Compile Include="$(PatchedDir)Translation/HelperFunctionManager.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitMove.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitWarp.cs" />
@@ -75,6 +78,8 @@
     <Compile Include="$(PatchedDir)Translation/Optimizations/BindlessElimination.cs" />
     <Compile Include="$(PatchedDir)Translation/Optimizations/Optimizer.cs" />
     <Compile Include="$(PatchedDir)Translation/Transforms/TexturePass.cs" />
+    <Compile Include="$(PatchedDir)Translation/AttributeUsage.cs" />
+    <Compile Include="$(PatchedDir)Translation/Translator.cs" />
     <!-- Ampere front end: SassInst -> Ryujinx IR (partial InstEmit and translator internals, hence in this assembly). -->
     <Compile Include="$(MSBuildThisFileDirectory)../../ampere/frontend/*.cs" />
     <EmbeddedResource Include="$(ShaderSrc)CodeGen/Glsl/HelperFunctions/*.glsl"

@@ -33,7 +33,7 @@ struct TaauFrame {
     float depth_base[2] = {}, depth_ratio[2] = {1, 1};    // depth texel = base + floor((colour region texel + 0.5) * ratio)
     float mv_base[2] = {}, mv_ratio[2] = {1, 1};          // the same, or per output pixel with mv_output_res
     float mask_base[2] = {}, mask_ratio[2] = {1, 1};
-    bool reset = false, depth_inverted = false, mv_output_res = false, spatial = false;
+    bool reset = false, depth_inverted = false, mv_output_res = false, spatial = false, ldr = false;
     float max_weight = 12.0f;
 };
 

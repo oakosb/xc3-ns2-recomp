@@ -27,7 +27,7 @@ struct PrepPush {
 };
 static_assert(sizeof(PrepPush) == 64, "push block of taau_prep.comp");
 
-constexpr uint32_t kReset = 1, kDepthInverted = 2, kMotionOut = 4, kMask = 8, kSpatial = 16;
+constexpr uint32_t kReset = 1, kDepthInverted = 2, kMotionOut = 4, kMask = 8, kSpatial = 16, kLdr = 32;
 
 std::mutex g_mu;
 Taau* g_inst = nullptr;
@@ -179,7 +179,7 @@ void Taau::record(VkCommandBuffer cb, VkDescriptorSet set, const TaauFrame& f) {
     copy2(p.mask_base, f.mask_base);
     copy2(p.mask_ratio, f.mask_ratio);
     p.flags = (f.reset ? kReset : 0) | (f.depth_inverted ? kDepthInverted : 0) | (f.mv_output_res ? kMotionOut : 0) | (f.mask ? kMask : 0) |
-              (f.spatial ? kSpatial : 0);
+              (f.spatial ? kSpatial : 0) | (f.ldr ? kLdr : 0);
     p.max_weight = f.max_weight > 1.0f ? f.max_weight : 1.0f;
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set, 0, nullptr);

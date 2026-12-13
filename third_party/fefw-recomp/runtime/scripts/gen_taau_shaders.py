@@ -64,13 +64,14 @@ layout(push_constant) uniform Push {
     float max_weight;
 } pc;
 
-const uint kReset = 1u, kDepthInverted = 2u, kMotionOut = 4u, kMask = 8u, kSpatial = 16u;
+const uint kReset = 1u, kDepthInverted = 2u, kMotionOut = 4u, kMask = 8u, kSpatial = 16u, kLdr = 32u;
 """ + COMMON + r"""
 float maxc(vec3 c) { return max(max(c.r, c.g), c.b); }
 // Reversible tone map around k, the neighbourhood's mean luma: the filter, the box and the blend do not depend on the scene's exposure
-// (Fortune's Weave hands over pre-exposure HDR, mostly around 0.001 with highlights of 10 and more).
-vec3 tonemap(vec3 c, float k) { return c / (k + maxc(c)); }
-vec3 untonemap(vec3 c, float k) { return k * c / max(1.0 - maxc(c), 1e-6); }
+// (Fortune's Weave hands over pre-exposure HDR, mostly around 0.001 with highlights of 10 and more). Display-referred LDR inputs
+// (kLdr, e.g. XC3 flags 0x3) bypass the tone map so neighbourhood variance clipping operates in their native range.
+vec3 tonemap(vec3 c, float k) { return (pc.flags & kLdr) != 0u ? c : c / (k + maxc(c)); }
+vec3 untonemap(vec3 c, float k) { return (pc.flags & kLdr) != 0u ? c : k * c / max(1.0 - maxc(c), 1e-6); }
 vec3 ycocg(vec3 c) { return vec3(dot(c, vec3(0.25, 0.5, 0.25)), dot(c, vec3(0.5, 0.0, -0.5)), dot(c, vec3(-0.25, 0.5, -0.25))); }
 vec3 rgb(vec3 y) { return vec3(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z); }
 
@@ -189,7 +190,12 @@ void main() {
         hw = textureLod(u_hist, puv, 0.0).a * clamp(1.0 - reject * clip_ratio, 0.0, 1.0);
         if (mv_edge > 0.25 && clip_ratio > 0.15) hw *= 0.25;
     }
-    if ((pc.flags & kMask) != 0u) hw *= 1.0 - clamp(texelFetch(u_mask, aux(pc.mask_base, pc.mask_ratio, region(ic)), 0).r, 0.0, 1.0);
+    // BiasCurrentColorMask is a reactivity bias, not a hard history wipe: zeroing hw completely on masked pixels
+    // leaves half-rate/jittered effects (smoke, particles) with zero temporal smoothing and causes frame-to-frame flicker.
+    if ((pc.flags & kMask) != 0u) {
+        float m = clamp(texelFetch(u_mask, aux(pc.mask_base, pc.mask_ratio, region(ic)), 0).r, 0.0, 1.0);
+        hw *= mix(1.0, 0.35, m);
+    }
     // Crisp input-space filter on reset/disoccluded pixels (no nearest-neighbor stairstepping on cuts);
     // once temporal history exists, splat cur_sharp with its output-space sample weight so moving scenes
     // keep full temporal super-resolution and stationary thin hair locks in without jitter shimmer.

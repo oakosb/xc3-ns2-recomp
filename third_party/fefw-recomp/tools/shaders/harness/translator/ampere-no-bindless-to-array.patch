@@ -16,3 +16,20 @@ translator/Ryujinx.Graphics.Shader.csproj to a copy under the build folder. The 
                  }
  
                  BindlessElimination.RunPass(context.Blocks[blkIndex], context.ResourceManager, context.GpuAccessor);
+@@ -384,7 +380,15 @@
+                     if (src.UseOps.Remove(node) && src.UseOps.Count == 0)
+                     {
+                         Debug.Assert(src.AsgOp != null);
+-                        nodes.Enqueue(src.AsgOp);
++
++                        // Only follow into a producer that will itself be removed. An operation with side effects
++                        // (a call, an atomic) stays in the block even when its result is unused, so its sources are
++                        // still live; stripping their use lists here made the next DCE pass delete the chain feeding
++                        // a side-effecting atomic/call.
++                        if (!HasSideEffects(src.AsgOp))
++                        {
++                            nodes.Enqueue(src.AsgOp);
++                        }
+                     }
+                 }
+             }
