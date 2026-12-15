@@ -118,90 +118,34 @@ bool system_memory_status(MemoryStatus* out) {
     return true;
 }
 
-// The private commit, from /proc/self/smaps_rollup. Reading that file walks every one of the process's mappings, and a recomp's
-// address space is enormous and extremely fragmented (33 GiB over ~700k mappings here: the guest's 1 TiB sparse memfd reservations
-// plus the driver's own), so one read costs ~38 ms on this machine. The memory guard polls this 4x a second and used to pay it every
-// time, and the test tools' per-frame trace paid it every 30 frames. Cache it: the value moves by megabytes, not gigabytes, so a
-// two-second-old reading is as good for a 16 GB guard as a fresh one, and a caller in between gets the statm estimate.
-namespace {
-struct PrivateSample {
-    uint64_t bytes = 0;
-    int64_t at_ns = 0;
-};
-PrivateSample g_private_cache;
-std::mutex g_private_mu;
-
-int64_t private_cache_ns() {
-    // This file is the bottom of the platform layer (nxrt_os does not link nxrt), so the interval is an environment variable
-    // rather than a [memory] key: NXRT_SMAPS_ROLLUP_MS (default 2000, 0 = 2000 as well, since reading it every call is the cost).
-    static const int64_t s = [] {
-        const char* e = std::getenv("NXRT_SMAPS_ROLLUP_MS");
-        const int64_t ms = e && *e ? std::atoll(e) : 2000;
-        return (ms <= 0 ? 2000 : ms) * 1000000;
-    }();
-    return s;
-}
-
-int64_t now_ns_steady() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-// The exact private bytes (Private_Clean + Private_Dirty + Swap), read from smaps_rollup and cached for [memory] smaps_rollup_ms.
-bool private_bytes_exact(uint64_t* out) {
-    const int64_t now = now_ns_steady();
-    {
-        std::lock_guard<std::mutex> lk(g_private_mu);
-        if (g_private_cache.bytes && now - g_private_cache.at_ns < private_cache_ns()) {
-            *out = g_private_cache.bytes;
-            return true;
-        }
-    }
-    FILE* g = fopen("/proc/self/smaps_rollup", "r");
-    if (!g) return false;
-    char line[256];
-    unsigned long long priv = 0, rss = 0, swap = 0;
-    while (fgets(line, sizeof line, g)) {
-        unsigned long long v = 0;
-        if (sscanf(line, "Private_Clean: %llu kB", &v) == 1) priv += v;
-        if (sscanf(line, "Private_Dirty: %llu kB", &v) == 1) priv += v;
-        if (sscanf(line, "Rss: %llu kB", &v) == 1) rss = v;
-        if (sscanf(line, "Swap: %llu kB", &v) == 1) swap = v;
-    }
-    fclose(g);
-    if (!rss && !priv && !swap) return false;
-    {
-        std::lock_guard<std::mutex> lk(g_private_mu);
-        g_private_cache.bytes = (priv + swap) * 1024;
-        g_private_cache.at_ns = now;
-    }
-    *out = (priv + swap) * 1024;
-    return true;
-}
-}  // namespace
-
 bool process_memory_info(ProcessMemory* out) {
     if (!out) return false;
     *out = ProcessMemory();
-    // statm: size resident shared text lib data dt (in pages)
-    const long ps = sysconf(_SC_PAGESIZE);
-    if (FILE* f = fopen("/proc/self/statm", "r")) {
+    // Read /proc/self/status once: O(1) per-CPU kernel RSS counters, avoiding /proc/self/smaps_rollup's ~38 ms
+    // mmap_lock VMA walk over hundreds of thousands of sparse guest mappings that stalled the render thread every 2 s.
+    const std::string status = read_small_file("/proc/self/status");
+    const uint64_t rss_kb = status_value(status, "VmRSS:");
+    const uint64_t anon_kb = status_value(status, "RssAnon:");
+    const uint64_t shmem_kb = status_value(status, "RssShmem:");
+    const uint64_t swap_kb = status_value(status, "VmSwap:");
+    out->peak_working_set = status_value(status, "VmHWM:") * 1024;
+    if (rss_kb || anon_kb || shmem_kb) {
+        out->working_set = rss_kb * 1024;
+        out->private_bytes = (anon_kb + shmem_kb + swap_kb) * 1024;
+        out->peak_pagefile_usage = out->private_bytes;
+        out->pagefile_usage = out->private_bytes;
+    } else if (FILE* f = fopen("/proc/self/statm", "r")) {
+        const long ps = sysconf(_SC_PAGESIZE);
         unsigned long size = 0, resident = 0, shared = 0, text = 0, lib = 0, data = 0;
         if (fscanf(f, "%lu %lu %lu %lu %lu %lu", &size, &resident, &shared, &text, &lib, &data) >= 6) {
             out->working_set = uint64_t(resident) * uint64_t(ps);
-            // The private bytes: what is resident and not shared with another process, plus the swapped-out
-            // private pages (smaps_rollup gives both exactly; it is cached, see private_bytes_exact).
-            uint64_t exact_bytes = 0;
-            if (private_bytes_exact(&exact_bytes)) {
-                out->private_bytes = exact_bytes;
-                out->peak_pagefile_usage = out->private_bytes;
-            } else {
-                out->private_bytes = uint64_t(data) * uint64_t(ps);
-                out->peak_pagefile_usage = out->private_bytes;
-            }
+            out->private_bytes = uint64_t(data) * uint64_t(ps);
+            out->peak_pagefile_usage = out->private_bytes;
             out->pagefile_usage = out->private_bytes;
         }
         fclose(f);
     }
+    if (out->peak_working_set < out->working_set) out->peak_working_set = out->working_set;
     // Peak resident set and the minor + major faults: /proc/self/stat fields 10, 12 (after the comm field).
     const std::string stat = read_small_file("/proc/self/stat");
     if (const char* rp = std::strrchr(stat.c_str(), ')')) {
@@ -210,10 +154,6 @@ bool process_memory_info(ProcessMemory* out) {
         if (sscanf(rp + 1, " %*c %*llu %*llu %*llu %*llu %*llu %*u %llu %*llu %llu", &minflt, &majflt) == 2)
             out->page_faults = uint32_t(minflt + majflt);
     }
-    // The peak working set: VmHWM of /proc/self/status.
-    const std::string status = read_small_file("/proc/self/status");
-    out->peak_working_set = status_value(status, "VmHWM:") * 1024;
-    if (out->peak_working_set < out->working_set) out->peak_working_set = out->working_set;
     return true;
 }
 

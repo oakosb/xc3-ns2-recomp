@@ -8452,11 +8452,24 @@ void run_list(const CmdList& list, int depth) {
                 g_fb_valid.clear();
                 if (!g_storage_fb_use.empty()) g_dirty |= kDesc;
                 // With VK_EXT_attachment_feedback_loop_layout active, an NVN tiled-fragment / texture-invalidate barrier
-                // (e.g. 0x14 = ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE) only needs a narrow color-to-sampled barrier
-                // between dynamic rendering passes (no FbClone copy, no ALL_COMMANDS stall, and spec-valid without
-                // VK_KHR_dynamic_rendering_local_read).
+                // (e.g. 0x14 = ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE) only needs a narrow color-to-sampled barrier.
+                // When VK_KHR_dynamic_rendering_local_read is enabled, that barrier can stay inside the open render pass
+                // with VK_DEPENDENCY_BY_REGION_BIT (eliminating ~40+ 6-MRT pass breaks/frame); otherwise end the pass first.
                 if (P.open && P.color_feedback != 0 && !P.depth_ro && P.color_general == 0 &&
                     (pb.bits & ~(0x01u | 0x02u | 0x04u | 0x10u)) == 0) {
+                    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                    mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                    mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                    mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                    di.memoryBarrierCount = 1;
+                    di.pMemoryBarriers = &mb;
+                    if (device().features().dynamic_rendering_local_read) {
+                        di.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+                        vkCmdPipelineBarrier2(F->cb, &di);
+                        break;
+                    }
                     Texture* fb_color[8] = {};
                     const uint32_t fb_n = std::min<uint32_t>(P.ncolor, 8u);
                     for (uint32_t i = 0; i < fb_n; ++i) fb_color[i] = P.color[i].tex;
@@ -8467,18 +8480,9 @@ void run_list(const CmdList& list, int depth) {
                         for (uint32_t i = 0; i < fb_n; ++i) if (fb_color[i] && same_image(w.tex.get(), fb_color[i])) return true;
                         return false;
                     }), g_pending.end());
-                    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-                    mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-                    mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-                    mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-                    mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-                    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-                    di.memoryBarrierCount = 1;
-                    di.pMemoryBarriers = &mb;
                     vkCmdPipelineBarrier2(F->cb, &di);
                     break;
                 }
-                flush_pending_reports();
                 if (P.open) {
                     if (barrier_keeps_pass() && P.color_general == 0 && !P.depth_general && P.color_feedback == 0) {
                         memory_barrier_in_pass(F->cb);

@@ -340,6 +340,8 @@ int main(int argc, char **argv) {
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
     // XC3 emits ~160 NVN barriers/frame inside active passes; keeping the pass open avoids hundreds of render pass breaks/frame.
     if (!nxrt::config_has("nvn", "barrier_keeps_pass")) nxrt::config_set("nvn", "barrier_keeps_pass", "1");
+    // Push descriptor updates for set 0 uniforms eliminate per-draw descriptor pool writes (-1.2 to -2.2 ms/frame replay).
+    if (!nxrt::config_has("nvn", "push_uniforms")) nxrt::config_set("nvn", "push_uniforms", "1");
     // Cap software VP9/AV1 decode threads to 2 by default: XC3 plays 4K VP9 video simultaneously with heavy 3D cutscenes,
     // and 8 unpinned libvpx threads preempt nvn-render on P-cores (p99 68.0 ms -> 54.6 ms with 2 threads, still 30.0 fps).
     if (!nxrt::config_has("media", "video_decoder_threads")) nxrt::config_set("media", "video_decoder_threads", "2");

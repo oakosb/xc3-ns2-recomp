@@ -79,8 +79,8 @@ ivec2 region(ivec2 t) { return clamp(t, ivec2(0), ivec2(pc.in_size) - 1); }
 vec3 color_at(ivec2 t) { return safe_color(texelFetch(u_color, ivec2(pc.in_base) + region(t), 0).rgb); }
 ivec2 aux(vec2 base, vec2 ratio, ivec2 t) { return ivec2(base + floor((vec2(t) + 0.5) * ratio)); }
 
-// Catmull-Rom of the history in five bilinear taps.
-vec3 history(vec2 uv) {
+// Catmull-Rom of the history in five bilinear taps; returns rgb and the center tap's alpha (accumulated weight).
+vec4 history(vec2 uv) {
     vec2 pos = uv * pc.out_size;
     vec2 tc = floor(pos - 0.5) + 0.5;
     vec2 f = pos - tc;
@@ -92,11 +92,12 @@ vec3 history(vec2 uv) {
     vec2 t0 = (tc - 1.0) / pc.out_size, t3 = (tc + 2.0) / pc.out_size, t12 = (tc + w2 / w12) / pc.out_size;
     vec3 r = textureLod(u_hist, vec2(t12.x, t0.y), 0.0).rgb * (w12.x * w0.y);
     r += textureLod(u_hist, vec2(t0.x, t12.y), 0.0).rgb * (w0.x * w12.y);
-    r += textureLod(u_hist, t12, 0.0).rgb * (w12.x * w12.y);
+    vec4 center = textureLod(u_hist, t12, 0.0);
+    r += center.rgb * (w12.x * w12.y);
     r += textureLod(u_hist, vec2(t3.x, t12.y), 0.0).rgb * (w3.x * w12.y);
     r += textureLod(u_hist, vec2(t12.x, t3.y), 0.0).rgb * (w12.x * w3.y);
     float ws = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    return safe_color(r / ws);
+    return vec4(safe_color(r / ws), center.a);
 }
 
 vec3 clip_box(vec3 lo, vec3 hi, vec3 h) {
@@ -107,12 +108,15 @@ vec3 clip_box(vec3 lo, vec3 hi, vec3 h) {
     return m > 1.0 ? c + v / m : h;
 }
 
+shared vec3 s_col[100];
+shared float s_dep[100];
+
 void main() {
     ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    if (o.x >= int(pc.out_size.x) || o.y >= int(pc.out_size.y)) return;
     vec2 uv = (vec2(o) + 0.5) / pc.out_size;
     vec2 q = uv * pc.in_size + pc.jitter;   // the pixel centre's scene point in the jittered input
     if ((pc.flags & kSpatial) != 0u) {
+        if (o.x >= int(pc.out_size.x) || o.y >= int(pc.out_size.y)) return;
         vec2 b = q - 0.5;
         ivec2 i = ivec2(floor(b));
         vec2 f = b - vec2(i);
@@ -120,29 +124,68 @@ void main() {
         imageStore(o_hist, o, vec4(c, 1.0));
         return;
     }
+    ivec2 o0 = ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 ic_min = ivec2(floor(((vec2(o0) + 0.5) / pc.out_size) * pc.in_size + pc.jitter));
+    ivec2 ic_max = ivec2(floor(((vec2(o0 + ivec2(7)) + 0.5) / pc.out_size) * pc.in_size + pc.jitter));
+    ivec2 tile_origin = ic_min - ivec2(1);
+    ivec2 tile_size = (ic_max - ic_min) + ivec2(3);
+    bool use_shared = tile_size.x <= 10 && tile_size.y <= 10;
+    if (use_shared) {
+        int tid = int(gl_LocalInvocationIndex);
+        int total_texels = tile_size.x * tile_size.y;
+        for (int idx = tid; idx < total_texels; idx += 64) {
+            int lx = idx % tile_size.x;
+            int ly = idx / tile_size.x;
+            ivec2 t = tile_origin + ivec2(lx, ly);
+            ivec2 tc = region(t);
+            s_col[ly * 10 + lx] = color_at(t);
+            s_dep[ly * 10 + lx] = texelFetch(u_depth, aux(pc.depth_base, pc.depth_ratio, tc), 0).r;
+        }
+        barrier();
+    }
+    if (o.x >= int(pc.out_size.x) || o.y >= int(pc.out_size.y)) return;
+
     ivec2 ic = ivec2(floor(q));
     vec2 kscale = pc.out_size / pc.in_size;
     bool inv = (pc.flags & kDepthInverted) != 0u;
-    vec3 lin[9];
-    float k = 0.0;
-    for (int i = 0; i < 9; ++i) {
-        lin[i] = color_at(ic + ivec2(i % 3 - 1, i / 3 - 1));
-        k += dot(lin[i], vec3(0.25, 0.5, 0.25));
+    bool is_ldr = (pc.flags & kLdr) != 0u;
+    float k = 1.0;
+    ivec2 loc0 = ic - tile_origin;
+    if (!is_ldr) {
+        k = 0.0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec3 sc = use_shared ? s_col[(loc0.y + dy) * 10 + (loc0.x + dx)] : color_at(ic + ivec2(dx, dy));
+                k += dot(sc, vec3(0.25, 0.5, 0.25));
+            }
+        }
+        k = max(k / 9.0, 1e-8);
     }
-    k = max(k / 9.0, 1e-8);
+    // Separable 1D Gaussian weights (12 exp()s instead of 18).
+    float wx_in[3], wy_in[3], wx_out[3], wy_out[3];
+    for (int i = 0; i < 3; ++i) {
+        float ox = float(ic.x + i - 1) + 0.5 - q.x;
+        float oy = float(ic.y + i - 1) + 0.5 - q.y;
+        wx_in[i] = exp(-6.0 * ox * ox);
+        wy_in[i] = exp(-6.0 * oy * oy);
+        float oxs = ox * kscale.x;
+        float oys = oy * kscale.y;
+        wx_out[i] = exp(-2.0 * oxs * oxs);
+        wy_out[i] = exp(-2.0 * oys * oys);
+    }
     vec3 sum_out = vec3(0.0), sum_in = vec3(0.0), m1 = vec3(0.0), m2 = vec3(0.0), bmin = vec3(1e9), bmax = vec3(-1e9);
     ivec2 best = region(ic);   // the nearest-depth texel, the centre one on ties
-    float best_z = texelFetch(u_depth, aux(pc.depth_base, pc.depth_ratio, best), 0).r;
+    float best_z = use_shared ? s_dep[loc0.y * 10 + loc0.x] : texelFetch(u_depth, aux(pc.depth_base, pc.depth_ratio, best), 0).r;
     float wsum_out = 0.0, wsum_in = 0.0, wmax = 0.0;
     for (int dy = -1; dy <= 1; ++dy) {
+        float wyi = wy_in[dy + 1], wyo = wy_out[dy + 1];
         for (int dx = -1; dx <= 1; ++dx) {
             ivec2 t = ic + ivec2(dx, dy);
             ivec2 tc = region(t);
-            vec3 c = tonemap(lin[(dy + 1) * 3 + dx + 1], k);
-            vec2 d_in = vec2(t) + 0.5 - q;           // sample minus pixel centre, input texels
-            vec2 d_out = d_in * kscale;              // sample minus pixel centre, output pixels
-            float w_in = exp(-6.0 * dot(d_in, d_in));
-            float w_out = exp(-2.0 * dot(d_out, d_out));
+            vec3 raw = use_shared ? s_col[(loc0.y + dy) * 10 + (loc0.x + dx)] : color_at(t);
+            vec3 c = is_ldr ? raw : raw / (k + maxc(raw));
+            float w_in = wx_in[dx + 1] * wyi;
+            float w_out = wx_out[dx + 1] * wyo;
             sum_in += c * w_in;
             wsum_in += w_in;
             sum_out += c * w_out;
@@ -153,7 +196,7 @@ void main() {
             m2 += y * y;
             bmin = min(bmin, y);
             bmax = max(bmax, y);
-            float z = texelFetch(u_depth, aux(pc.depth_base, pc.depth_ratio, tc), 0).r;
+            float z = use_shared ? s_dep[(loc0.y + dy) * 10 + (loc0.x + dx)] : texelFetch(u_depth, aux(pc.depth_base, pc.depth_ratio, tc), 0).r;
             if (inv ? z > best_z : z < best_z) {
                 best_z = z;
                 best = tc;
@@ -180,14 +223,15 @@ void main() {
     float clip_ratio = 0.0;
     vec3 hist = cur_spatial;
     if ((pc.flags & kReset) == 0u && all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)))) {
-        vec3 hy = ycocg(tonemap(history(puv), k));
+        vec4 h4 = history(puv);
+        vec3 hy = ycocg(is_ldr ? h4.rgb : h4.rgb / (k + maxc(h4.rgb)));
         vec3 cy = clip_box(lo, hi, hy);
         hist = rgb(cy);
         float clip_dist = length(cy - hy);
         float box_span = length(hi - lo) + 0.03;
         clip_ratio = clip_dist / box_span;
         float reject = mix(1.0, 3.5, max(motion_t, mv_edge));
-        hw = textureLod(u_hist, puv, 0.0).a * clamp(1.0 - reject * clip_ratio, 0.0, 1.0);
+        hw = h4.a * clamp(1.0 - reject * clip_ratio, 0.0, 1.0);
         if (mv_edge > 0.25 && clip_ratio > 0.15) hw *= 0.25;
     }
     // BiasCurrentColorMask is a reactivity bias, not a hard history wipe: zeroing hw completely on masked pixels
