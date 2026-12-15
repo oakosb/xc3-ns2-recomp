@@ -873,7 +873,36 @@ int pool_binding_of(const DescriptorBinding& b) {
     return s.dim == 1 ? int(kPoolTex2D) : s.dim == 3 ? int(kPoolTexCube) : -1;
 }
 
+// NVIDIA Maxwell/Ampere FMNMX/FSAT return the non-NaN operand (IEEE 754 minNum/maxNum). Ryujinx's translator emits
+// GLSL.std.450 FMin/FMax/FClamp (undefined on NaN), which on Intel/AMD GPUs can propagate NaN from sqrt(1 - x^2 - y^2)
+// into clamp(NaN, 0, 1) = 0 (e.g. XC3 Nopon fur direction buffer t359_RG8 turning into max blur over Riku's face).
+// Rewrite GLSL.std.450 FMin(37)/FMax(40)/FClamp(43) in-place to NMin(79)/NMax(80)/NClamp(81) on every loaded module.
+void fix_glsl_nan_minmax(std::vector<uint32_t>& w) {
+    if (w.size() < 5 || w[0] != 0x07230203u) return;
+    uint32_t glsl_id = 0;
+    size_t i = 5;
+    while (i < w.size()) {
+        const uint32_t wc = w[i] >> 16;
+        const uint32_t op = w[i] & 0xffffu;
+        if (wc == 0 || i + wc > w.size()) return;
+        if (op == 11u && wc >= 3) {  // OpExtInstImport
+            const char* s = reinterpret_cast<const char*>(&w[i + 2]);
+            const size_t max_bytes = (wc - 2) * 4;
+            if (max_bytes >= 13 && std::memcmp(s, "GLSL.std.450\0", 13) == 0) {
+                glsl_id = w[i + 1];
+            }
+        } else if (op == 12u && wc >= 5 && glsl_id && w[i + 3] == glsl_id) {  // OpExtInst
+            uint32_t& ext_op = w[i + 4];
+            if (ext_op == 37u) ext_op = 79u;       // FMin -> NMin
+            else if (ext_op == 40u) ext_op = 80u;  // FMax -> NMax
+            else if (ext_op == 43u) ext_op = 81u;  // FClamp -> NClamp
+        }
+        i += wc;
+    }
+}
+
 bool move_pool_arrays(std::vector<uint32_t>& w, ShaderReflection& refl, std::string* error) {
+    fix_glsl_nan_minmax(w);
     auto fail = [&](std::string why) {
         if (error) *error = std::move(why);
         return false;
