@@ -2323,7 +2323,9 @@ void feedback_prepare(const ProgLayout& pl) {
         const bool small_rt = r.tex->b.width <= 256 && r.tex->b.height <= 256;
         if (fb_reuse && !small_rt && device().features().attachment_feedback_loop_layout && tex_has_feedback_loop(r.tex)) {
             bool blended_self_write = false;
-            if (!S.rasterizer_discard && S.stage[kFragment] && S.color.blend_enable_mask != 0) {
+            // AMD RDNA 2 exhibits 128-row CB-tile read-after-write stripes on blended self-writes (XC2 cloud sea);
+            // Intel ANV / NVIDIA handle blended attachment feedback loops cleanly in-place with dynamic_rendering_local_read.
+            if (device().properties().vendorID == 0x1002 && !S.rasterizer_discard && S.stage[kFragment] && S.color.blend_enable_mask != 0) {
                 uint32_t fs_out_mask = 0;
                 for (const ShaderIo& o : S.stage[kFragment]->refl.outputs) {
                     const uint32_t count = o.array ? o.array : 1;
@@ -2532,15 +2534,10 @@ void prepare_textures(const ProgLayout& pl) {
             const DescriptorBinding& sb = d.shader->refl.bindings[d.index];
             const bool ro_frag = d.nvn_stage == kFragment && !sb.written;
             if (ro_frag && r.tex->b.samples <= 1) {
-                bool is_color_att = false;
-                for (uint32_t i = 0; i < S.ncolor && i < 8; ++i)
-                    if (shares_image(r.tex, S.color_tex[i].get())) { is_color_att = true; break; }
                 const bool need_fmt_convert = sb.image.format == 0 && r.tex->fmt && !r.tex->fmt->is_int && !r.tex->fmt->is_uint &&
                                               !format_supports_storage_read_without_format(tex_vk_format(r.tex));
-                if (is_color_att || need_fmt_convert) {
-                    const FormatInfo* want_fmt = need_fmt_convert
-                        ? format_info(r.tex->fmt->is_float ? NVN_FORMAT_RGBA16F : NVN_FORMAT_RGBA16)
-                        : nullptr;
+                if (need_fmt_convert) {
+                    const FormatInfo* want_fmt = format_info(r.tex->fmt->is_float ? NVN_FORMAT_RGBA16F : NVN_FORMAT_RGBA16);
                     Texture* c = feedback_clone(r.tex, want_fmt);
                     if (c && tex_has_storage(c)) {
                         g_storage_fb_use[r.tex] = c;

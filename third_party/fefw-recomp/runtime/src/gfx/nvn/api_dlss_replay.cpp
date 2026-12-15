@@ -425,14 +425,25 @@ void blit_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o) {
     gpu::tex_ensure_current(out, f);
     gpu::tex_transition(out, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     gpu::tex_mark_gpu_written(out);
-    VkImageBlit b = {};
-    b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    b.srcOffsets[1] = {static_cast<int32_t>(src.extent.width), static_cast<int32_t>(src.extent.height), 1};
-    b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, o.level, o.layer, 1};
     const int32_t x0 = std::min(static_cast<int32_t>(std::lround(o.x * o.sc)), o.img_w - 1), y0 = std::min(static_cast<int32_t>(std::lround(o.y * o.sc)), o.img_h - 1);
-    b.dstOffsets[0] = {x0, y0, 0};
-    b.dstOffsets[1] = {std::min(x0 + static_cast<int32_t>(src.extent.width), o.img_w), std::min(y0 + static_cast<int32_t>(src.extent.height), o.img_h), 1};
-    vkCmdBlitImage(f.cb, src.image, VK_IMAGE_LAYOUT_GENERAL, gpu::tex_image(out), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+    const int32_t x1 = std::min(x0 + static_cast<int32_t>(src.extent.width), o.img_w);
+    const int32_t y1 = std::min(y0 + static_cast<int32_t>(src.extent.height), o.img_h);
+    if (src.format == fmt && (x1 - x0) == static_cast<int32_t>(src.extent.width) && (y1 - y0) == static_cast<int32_t>(src.extent.height)) {
+        VkImageCopy c = {};
+        c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, o.level, o.layer, 1};
+        c.dstOffset = {x0, y0, 0};
+        c.extent = {src.extent.width, src.extent.height, 1};
+        vkCmdCopyImage(f.cb, src.image, VK_IMAGE_LAYOUT_GENERAL, gpu::tex_image(out), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    } else {
+        VkImageBlit b = {};
+        b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[1] = {static_cast<int32_t>(src.extent.width), static_cast<int32_t>(src.extent.height), 1};
+        b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, o.level, o.layer, 1};
+        b.dstOffsets[0] = {x0, y0, 0};
+        b.dstOffsets[1] = {x1, y1, 1};
+        vkCmdBlitImage(f.cb, src.image, VK_IMAGE_LAYOUT_GENERAL, gpu::tex_image(out), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+    }
     gpu::memory_barrier(f.cb);
 }
 
@@ -862,8 +873,23 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     // the built-in upscaler
     extras::Taau* t = extras::Taau::get(device());
     if (!t) return;
-    if (!ensure(n, h.img[0], out_img, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss history") ||
-        !ensure(n, h.img[1], out_img, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss history"))
+    // Display-referred LDR games (kLdr, e.g. XC3) with a 1:1 RGBA8 storage-capable output write directly to `out`
+    // (alpha = 1.0) alongside an RGBA8 history image: halves TAAU memory bandwidth and eliminates the 1080p blit_out pass.
+    VkImageView direct_out_view = VK_NULL_HANDLE;
+    if (tf.ldr && gpu::tex_has_storage(out) && gpu::tex_vk_format(out) == VK_FORMAT_R8G8B8A8_UNORM &&
+        ro.x == 0 && ro.y == 0 && static_cast<uint32_t>(ro.img_w) == out_img.width && static_cast<uint32_t>(ro.img_h) == out_img.height) {
+        gpu::ViewRequest dq;
+        dq.type = VK_IMAGE_VIEW_TYPE_2D;
+        dq.format = VK_FORMAT_R8G8B8A8_UNORM;
+        dq.base_level = ro.level;
+        dq.level_count = 1;
+        dq.base_layer = ro.layer;
+        dq.layer_count = 1;
+        direct_out_view = gpu::tex_sampled_view(out, dq);
+    }
+    const VkFormat hist_fmt = direct_out_view ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R16G16B16A16_SFLOAT;
+    if (!ensure(n, h.img[0], out_img, hist_fmt, "dlss history") ||
+        !ensure(n, h.img[1], out_img, hist_fmt, "dlss history"))
         return;
     if (h.size.width != out_img.width || h.size.height != out_img.height) {
         h.size = out_img;
@@ -875,16 +901,22 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     gpu::memory_barrier(f.cb);
     to_general(f, h.img[0]);
     to_general(f, h.img[1]);
+    if (direct_out_view) {
+        gpu::tex_ensure_current(out, f);
+        gpu::tex_transition(out, f, VK_IMAGE_LAYOUT_GENERAL);
+        gpu::tex_mark_gpu_written(out);
+    }
     Img& dst = h.img[h.cur];
     Img& src = h.img[h.cur ^ 1u];
     tf.history_in = src.img.view;
     tf.history_out = dst.img.view;
+    tf.direct_out = direct_out_view;
     tf.out = out_img;
     tf.reset = reset;
     tf.spatial = u == Upscaler::Bilinear;
     t->record(f.cb, set, tf);
     gpu::memory_barrier(f.cb);
-    blit_out(f, dst.img, out, ro);
+    if (!direct_out_view) blit_out(f, dst.img, out, ro);
     h.cur ^= 1u;
     h.valid = !tf.spatial;
     n.sdk_valid = false;

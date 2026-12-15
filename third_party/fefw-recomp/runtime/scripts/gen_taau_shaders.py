@@ -46,6 +46,7 @@ layout(set = 0, binding = 2) uniform sampler2D u_motion;
 layout(set = 0, binding = 3) uniform sampler2D u_mask;
 layout(set = 0, binding = 4) uniform sampler2D u_hist;
 layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D o_hist;
+layout(set = 0, binding = 6, rgba8) writeonly uniform image2D o_out;
 
 layout(push_constant) uniform Push {
     vec2 in_size;
@@ -64,7 +65,7 @@ layout(push_constant) uniform Push {
     float max_weight;
 } pc;
 
-const uint kReset = 1u, kDepthInverted = 2u, kMotionOut = 4u, kMask = 8u, kSpatial = 16u, kLdr = 32u;
+const uint kReset = 1u, kDepthInverted = 2u, kMotionOut = 4u, kMask = 8u, kSpatial = 16u, kLdr = 32u, kDirectOut = 64u;
 """ + COMMON + r"""
 float maxc(vec3 c) { return max(max(c.r, c.g), c.b); }
 // Reversible tone map around k, the neighbourhood's mean luma: the filter, the box and the blend do not depend on the scene's exposure
@@ -122,6 +123,7 @@ void main() {
         vec2 f = b - vec2(i);
         vec3 c = mix(mix(color_at(i), color_at(i + ivec2(1, 0)), f.x), mix(color_at(i + ivec2(0, 1)), color_at(i + ivec2(1, 1)), f.x), f.y);
         imageStore(o_hist, o, vec4(c, 1.0));
+        if ((pc.flags & kDirectOut) != 0u) imageStore(o_out, o, vec4(c, 1.0));
         return;
     }
     ivec2 o0 = ivec2(gl_WorkGroupID.xy) * 8;
@@ -161,17 +163,18 @@ void main() {
         }
         k = max(k / 9.0, 1e-8);
     }
-    // Separable 1D Gaussian weights (12 exp()s instead of 18).
+    // Separable 1D fast rational Gaussian weights (zero exp() transcendentals).
     float wx_in[3], wy_in[3], wx_out[3], wy_out[3];
     for (int i = 0; i < 3; ++i) {
         float ox = float(ic.x + i - 1) + 0.5 - q.x;
         float oy = float(ic.y + i - 1) + 0.5 - q.y;
-        wx_in[i] = exp(-6.0 * ox * ox);
-        wy_in[i] = exp(-6.0 * oy * oy);
-        float oxs = ox * kscale.x;
-        float oys = oy * kscale.y;
-        wx_out[i] = exp(-2.0 * oxs * oxs);
-        wy_out[i] = exp(-2.0 * oys * oys);
+        float tx = 6.0 * ox * ox, ty = 6.0 * oy * oy;
+        wx_in[i] = 1.0 / (1.0 + tx * (1.0 + 0.5 * tx));
+        wy_in[i] = 1.0 / (1.0 + ty * (1.0 + 0.5 * ty));
+        float oxs = ox * kscale.x, oys = oy * kscale.y;
+        float txs = 2.0 * oxs * oxs, tys = 2.0 * oys * oys;
+        wx_out[i] = 1.0 / (1.0 + txs * (1.0 + 0.5 * txs));
+        wy_out[i] = 1.0 / (1.0 + tys * (1.0 + 0.5 * tys));
     }
     vec3 sum_out = vec3(0.0), sum_in = vec3(0.0), m1 = vec3(0.0), m2 = vec3(0.0), bmin = vec3(1e9), bmax = vec3(-1e9);
     ivec2 best = region(ic);   // the nearest-depth texel, the centre one on ties
@@ -231,7 +234,8 @@ void main() {
         float box_span = length(hi - lo) + 0.03;
         clip_ratio = clip_dist / box_span;
         float reject = mix(1.0, 3.5, max(motion_t, mv_edge));
-        hw = h4.a * clamp(1.0 - reject * clip_ratio, 0.0, 1.0);
+        float h_weight = (pc.flags & kDirectOut) != 0u ? h4.a * 64.0 : h4.a;
+        hw = h_weight * clamp(1.0 - reject * clip_ratio, 0.0, 1.0);
         if (mv_edge > 0.25 && clip_ratio > 0.15) hw *= 0.25;
     }
     // BiasCurrentColorMask is a reactivity bias, not a hard history wipe: zeroing hw completely on masked pixels
@@ -252,7 +256,10 @@ void main() {
     if (hw < 0.01) w_eff = max(w_eff, 0.5);
     float total = min(hw + w_eff, max_w);
     float a = total > 1e-6 ? clamp(w_eff / total, 0.0, 1.0) : 1.0;
-    imageStore(o_hist, o, vec4(untonemap(mix(hist, cur, a), k), total));
+    vec3 out_rgb = untonemap(mix(hist, cur, a), k);
+    float out_a = (pc.flags & kDirectOut) != 0u ? clamp(total * (1.0 / 64.0), 0.0, 1.0) : total;
+    imageStore(o_hist, o, vec4(out_rgb, out_a));
+    if ((pc.flags & kDirectOut) != 0u) imageStore(o_out, o, vec4(out_rgb, 1.0));
 }
 """
 
@@ -350,7 +357,9 @@ def main():
     glslang = find_glslang()
     spirv_val = find_spirv_val()
     with tempfile.TemporaryDirectory() as tmp:
+        taau_ldr = TAAU.replace("layout(set = 0, binding = 5, rgba16f)", "layout(set = 0, binding = 5, rgba8)")
         arrays = [("kTaauComp", compile_one(glslang, spirv_val, tmp, "taau", TAAU)),
+                  ("kTaauLdrComp", compile_one(glslang, spirv_val, tmp, "taau_ldr", taau_ldr)),
                   ("kTaauPrepComp", compile_one(glslang, spirv_val, tmp, "taau_prep", PREP)),
                   ("kTaauOpaqueAlphaComp", compile_one(glslang, spirv_val, tmp, "taau_opaque_alpha", OPAQUE_ALPHA))]
     lines = [HEADER]
