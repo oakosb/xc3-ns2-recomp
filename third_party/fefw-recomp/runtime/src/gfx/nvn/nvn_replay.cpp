@@ -5520,10 +5520,12 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         VkDeviceSize offs[4] = {};
         VkDeviceSize sizes[4] = {};
         uint32_t n = 0;
-        static const bool xfb_wb = nxrt::config_get_bool("nvn", "mirror_gfx_storage_writeback", true);
         for (uint32_t i = 0; i < 4; ++i) {
             if (!S.xfb[i].addr) continue;
-            BufRef xb = mirror_capture_on() ? mirror_capture_bind(S.xfb[i].addr, S.xfb[i].size, /*write=*/xfb_wb)
+            // XFB outputs are GPU-owned (double-buffered ping-pong particle buffers): write back + exclude from capture
+            // regardless of mirror_gfx_storage_writeback so neighboring CPU writes on shared 4 KiB pages do not overwrite
+            // live GPU particles with stale host seed data on the next frame.
+            BufRef xb = mirror_capture_on() ? mirror_capture_bind(S.xfb[i].addr, S.xfb[i].size, /*write=*/true)
                                             : resolve_buffer(S.xfb[i].addr, S.xfb[i].size);
             if (!xb.ok) continue;
             if (!xb.snapped) gpu_wrote(S.xfb[i].addr, S.xfb[i].size ? S.xfb[i].size : xb.avail, kWriteXfb);
@@ -8391,8 +8393,7 @@ void run_list(const CmdList& list, int depth) {
                 } else if (r.op() == Op::EndXfb || r.op() == Op::PauseXfb) {
                     if (g_xfb_began) end_pass();    // closes XFB and emits outside-pass barrier so counter writes are visible to Resume/Draw
                     if (p.address) {
-                        static const bool xfb_wb = nxrt::config_get_bool("nvn", "mirror_gfx_storage_writeback", true);
-                        BufRef dst = mirror_capture_on() ? mirror_capture_bind(p.address, kXfbSlotBytes, /*write=*/xfb_wb)
+                        BufRef dst = mirror_capture_on() ? mirror_capture_bind(p.address, kXfbSlotBytes, /*write=*/true)
                                                          : resolve_buffer(p.address, kXfbSlotBytes);
                         if (dst.ok && dst.avail >= kXfbSlotBytes) {
                             if (g_xfb_slot_written[g_xfb_cur] && g_xfb_counter) {
