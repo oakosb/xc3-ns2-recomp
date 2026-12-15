@@ -383,13 +383,20 @@ bool g_restart = false, g_restart_valid = false;
 uint32_t g_key_attr_count = 0;
 uint8_t g_key_binding[16] = {};
 uint32_t g_key_inst_mask = 0;   // bit b set when current pipeline binding b is per-instance (divisor > 0)
-// Occlusion counter (NVN_COUNTER_TYPE_SAMPLES_PASSED): ResetCounter starts a Vulkan occlusion query outside any pass; it stays active across
-// the passes that follow (the console counts continuously); ReportCounter ends it and copies its 64-bit result into the report.
+// Occlusion counter (NVN_COUNTER_TYPE_SAMPLES_PASSED): ResetCounter marks a query pending; prepare_draw starts it inside the open render
+// pass (pre-resetting kOccBatch slots at a time outside a pass so consecutive visibility queries share one pass without breaking it);
+// ReportCounter ends it in-pass and defers the copy into g_pending_reports when mirror capture is on.
 constexpr uint32_t kOccSlots = 2048;
+constexpr uint32_t kOccBatch = 256;
 VkQueryPool g_occ_pool = VK_NULL_HANDLE;
 bool g_occ_tried = false;
 uint32_t g_occ_next = 0;
 int32_t g_occ_active = -1, g_occ_last = -1;
+bool g_occ_in_pass = false;
+bool g_occ_pending = false;
+bool g_occ_clean[kOccSlots] = {};
+
+void occ_reset_batch(uint32_t slot);
 
 bool occ_ready() {
     if (g_occ_pool) return true;
@@ -1069,6 +1076,12 @@ bool end_pass(bool to_pass = false, int why = kEpOther) {
     }
     if (why >= 0 && why < kEpN) ++g_rs.ep[why];
     xfb_end_in_pass();
+    if (g_occ_in_pass && g_occ_active >= 0) {
+        vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
+        g_occ_last = g_occ_active;
+        g_occ_active = -1;
+        g_occ_in_pass = false;
+    }
     if (g_intel_pass_q_open) {
         vkCmdEndQuery(F->cb, g_intel_occ_pool[g_intel_occ_slot], g_intel_pass_q);
         g_intel_pass_q_open = false;
@@ -1342,7 +1355,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
             mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                               VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                               VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
             VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             di.memoryBarrierCount = 1;
             di.pMemoryBarriers = &mb;
@@ -1467,7 +1480,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         device().cmd_checkpoint(F->cb, cp);
     }
     vkCmdBeginRendering(F->cb, &ri);
-    if (intel_pass_occ_on() && !g_intel_pass_q_open && g_occ_active < 0 && !(g_docc_on && g_trace) &&
+    if (intel_pass_occ_on() && !g_intel_pass_q_open && g_occ_active < 0 && !g_occ_pending && !(g_docc_on && g_trace) &&
         g_intel_occ_slot >= 0 && g_intel_occ_pool[g_intel_occ_slot] != VK_NULL_HANDLE &&
         g_intel_occ_used[g_intel_occ_slot] < kIntelOccMax) {
         g_intel_pass_q = g_intel_occ_used[g_intel_occ_slot]++;
@@ -2154,6 +2167,7 @@ struct FbClone {
 };
 std::unordered_map<Texture*, FbClone> g_fb_clone;          // attachment -> its copy (same shape, no storage in game memory)
 std::unordered_map<Texture*, Texture*> g_fb_use;           // attachment -> the copy the current draw samples
+std::unordered_map<Texture*, Texture*> g_storage_fb_use;   // attachment -> the copy the current draw reads via storage imageLoad
 std::unordered_set<Texture*> g_fb_valid;                   // attachments whose FbClone snapshot is reusable across consecutive barrier-free feedback draws
 bool g_fb_seen = false;                                    // the last check found a feedback binding: check every draw until it goes away
 // [nvn] fb_memo (round 45): the scan below is the replay's largest remaining cost (~2.2 us/draw, 31% of setup) because the engine
@@ -2182,12 +2196,26 @@ bool g_fb_key_any = false;                // what that scan answered
 uint64_t g_fb_memo_hits = 0, g_fb_memo_bad = 0;
 std::atomic<int64_t> g_fb_clone_n{0};                      // g_fb_clone's size, mirrored for the gauge (the map itself is render thread only)
 
-Texture* feedback_clone(Texture* t) {
+bool format_supports_storage_read_without_format(VkFormat fmt) {
+    if (fmt == VK_FORMAT_UNDEFINED) return true;
+    static std::unordered_map<VkFormat, bool> cache;
+    auto it = cache.find(fmt);
+    if (it != cache.end()) return it->second;
+    VkFormatProperties3 p3 = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+    VkFormatProperties2 p2 = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &p3};
+    vkGetPhysicalDeviceFormatProperties2(device().physical(), fmt, &p2);
+    const bool ok = (p3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT) != 0;
+    cache.emplace(fmt, ok);
+    return ok;
+}
+
+Texture* feedback_clone(Texture* t, const FormatInfo* override_fmt = nullptr) {
     FbClone& fe = g_fb_clone[t];
     fe.last = F ? F->serial : 0;
     Ref<Texture>& c = fe.tex;
+    const FormatInfo* want_fmt = override_fmt ? override_fmt : t->fmt;
     g_fb_clone_n.store(static_cast<int64_t>(g_fb_clone.size()), std::memory_order_relaxed);
-    if (c && (c->b.width != t->b.width || c->b.height != t->b.height || c->b.depth != t->b.depth || c->fmt != t->fmt || c->levels != t->levels || c->layers != t->layers ||
+    if (c && (c->b.width != t->b.width || c->b.height != t->b.height || c->b.depth != t->b.depth || c->fmt != want_fmt || c->levels != t->levels || c->layers != t->layers ||
               (c->gpu && tex_scale(c.get()) != tex_scale(t)))) {
         c = Ref<Texture>();                                 // the game made another texture at this address
         g_fb_valid.erase(t);
@@ -2195,7 +2223,11 @@ Texture* feedback_clone(Texture* t) {
     if (!c) {
         Texture* n = new Texture();
         n->b = t->b;
-        n->fmt = t->fmt;
+        n->fmt = want_fmt;
+        if (override_fmt) {
+            n->b.format = override_fmt->nvn;
+            n->b.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+        }
         n->levels = t->levels;
         n->layers = t->layers;
         n->block_linear = t->block_linear;
@@ -2481,6 +2513,7 @@ void prepare_textures(const ProgLayout& pl) {
     need_storage.clear();
     g_storage_bound.clear();
     g_storage_unscale.clear();
+    g_storage_fb_use.clear();
     bool written_gfx = false;   // a draw (not a dispatch) writes a storage image, which stays unscaled
     uint64_t uint_samplers = 0;
     static const bool uint_tex_patch = nxrt::config_get_bool("nvn", "uint_tex_patch", true);
@@ -2491,6 +2524,74 @@ void prepare_textures(const ProgLayout& pl) {
         if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
             const TexResolved& r = resolve_image_ref(d, tmp);
             if (!r.tex || !tex_gpu(r.tex) || !tex_has_storage(r.tex)) continue;
+            // A fragment shader reading a colour attachment of the same pass via imageLoad (e.g. XC3's deferred sand-footprint
+            // decals reading the RGB10A2 G-buffer normal map while writing it as rt2) is both an undefined storage-attachment
+            // feedback loop in Vulkan and, on Intel ANV, unsupported for formatless OpImageRead (A2B10G10R10_UNORM_PACK32 lacks
+            // VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT). Copy (or blit-convert to RGBA16/RGBA16F when formatless
+            // storage read is unsupported) into a feedback clone and bind the clone as the storage image.
+            const DescriptorBinding& sb = d.shader->refl.bindings[d.index];
+            const bool ro_frag = d.nvn_stage == kFragment && !sb.written;
+            if (ro_frag && r.tex->b.samples <= 1) {
+                bool is_color_att = false;
+                for (uint32_t i = 0; i < S.ncolor && i < 8; ++i)
+                    if (shares_image(r.tex, S.color_tex[i].get())) { is_color_att = true; break; }
+                const bool need_fmt_convert = sb.image.format == 0 && r.tex->fmt && !r.tex->fmt->is_int && !r.tex->fmt->is_uint &&
+                                              !format_supports_storage_read_without_format(tex_vk_format(r.tex));
+                if (is_color_att || need_fmt_convert) {
+                    const FormatInfo* want_fmt = need_fmt_convert
+                        ? format_info(r.tex->fmt->is_float ? NVN_FORMAT_RGBA16F : NVN_FORMAT_RGBA16)
+                        : nullptr;
+                    Texture* c = feedback_clone(r.tex, want_fmt);
+                    if (c && tex_has_storage(c)) {
+                        g_storage_fb_use[r.tex] = c;
+                        if (!g_fb_valid.count(r.tex)) {
+                            end_pass();
+                            tex_ensure_current(r.tex, *F);
+                            tex_transition(r.tex, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                            tex_transition(c, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                            if (want_fmt) {
+                                std::vector<VkImageBlit> blits;
+                                for (uint32_t lv = 0; lv < tex_levels(r.tex); ++lv) {
+                                    const VkExtent3D e = tex_image_extent(r.tex, lv);
+                                    VkImageBlit bl = {};
+                                    bl.srcSubresource = {tex_aspect(r.tex), lv, 0, tex_layers(r.tex)};
+                                    bl.srcOffsets[1] = {static_cast<int32_t>(e.width), static_cast<int32_t>(e.height), static_cast<int32_t>(e.depth)};
+                                    bl.dstSubresource = {tex_aspect(c), lv, 0, tex_layers(c)};
+                                    bl.dstOffsets[1] = {static_cast<int32_t>(e.width), static_cast<int32_t>(e.height), static_cast<int32_t>(e.depth)};
+                                    blits.push_back(bl);
+                                }
+                                vkCmdBlitImage(F->cb, tex_image(r.tex), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(c),
+                                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(blits.size()), blits.data(), VK_FILTER_NEAREST);
+                            } else {
+                                std::vector<VkImageCopy> regions;
+                                for (uint32_t lv = 0; lv < tex_levels(r.tex); ++lv) {
+                                    const VkExtent3D e = tex_image_extent(r.tex, lv);
+                                    VkImageCopy rc = {};
+                                    rc.srcSubresource = {tex_aspect(r.tex), lv, 0, tex_layers(r.tex)};
+                                    rc.dstSubresource = {tex_aspect(c), lv, 0, tex_layers(c)};
+                                    rc.extent = e;
+                                    regions.push_back(rc);
+                                }
+                                vkCmdCopyImage(F->cb, tex_image(r.tex), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(c),
+                                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()), regions.data());
+                            }
+                            tex_mark_gpu_written(c);
+                            tex_transition(c, *F, VK_IMAGE_LAYOUT_GENERAL);
+                            g_fb_valid.insert(r.tex);
+                            counters().copies.fetch_add(1, std::memory_order_relaxed);
+                            static std::set<std::string> told_sfb;
+                            const char* fsh = S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "-";
+                            if (told_sfb.insert(fsh).second)
+                                NXLOG_I(kTag, "storage feedback copy: fs %s reads attachment %u (%s %dx%d) as storage image -> %s clone",
+                                        fsh, r.tex->id, r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height,
+                                        c->fmt ? c->fmt->name : "?");
+                        } else if (tex_layout(c) != VK_IMAGE_LAYOUT_GENERAL) {
+                            need_storage.push_back(c);
+                        }
+                        continue;
+                    }
+                }
+            }
             g_storage_bound.push_back(r.tex);
             // [gfx] render_scale: an image a fragment shader only reads (imageLoad at its own pixel, XC2 NS2's decals reading the G-buffer
             // normals) keeps its scale: the translator scales imageLoad coordinates like texelFetch (TexelFetchScale), and support_for_draw
@@ -2595,6 +2696,26 @@ void prepare_textures(const ProgLayout& pl) {
             for (uint32_t i = 0; i < n; ++i)
                 if (tex_gpu(ts[i]) && tex_scale(ts[i]) != 1.0f) tex_rescale(ts[i], *F, 1.0f, "a render target of a draw that writes an unscaled storage image");
         }
+    }
+    // A storage-image load/store of an attachment the current pass (or an unflushed earlier pass) wrote needs a pass break and
+    // memory barrier even when the image is already in GENERAL: otherwise tex_transition is a no-op and ANV/RADV read stale
+    // colour-cache data (e.g. XC3 sand footprint decals).
+    bool storage_needs_barrier = false;
+    for (Texture* st : g_storage_bound) {
+        if (P.open && g_pass_draws > 0) {
+            for (uint32_t i = 0; i < P.ncolor; ++i)
+                if (shares_image(st, P.color[i].tex)) storage_needs_barrier = true;
+            if (!P.depth_ro && shares_image(st, P.depth.tex)) storage_needs_barrier = true;
+        }
+        for (const PendingWrite& w : g_pending)
+            if (shares_image(st, w.tex.get())) storage_needs_barrier = true;
+        if (storage_needs_barrier) break;
+    }
+    if (storage_needs_barrier) {
+        for (Texture* t : need) out_texture_read(t);
+        for (Texture* t : need_storage) out_texture_read(t);
+        end_pass(false, kEpTexPrep);
+        counters().pass_breaks.fetch_add(1, std::memory_order_relaxed);
     }
     if (need.empty() && need_storage.empty()) return;
     {   // [nvn] tex_prologue (default on): a texture no command has touched yet (its image is still UNDEFINED) gets its first upload in the
@@ -3702,7 +3823,11 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                 }
             }
             TexResolved tmp_img;
-            const TexResolved& r = resolve_image_ref(d, tmp_img);
+            TexResolved r = resolve_image_ref(d, tmp_img);
+            if (r.tex) {
+                auto sit = g_storage_fb_use.find(r.tex);
+                if (sit != g_storage_fb_use.end()) r.tex = sit->second;
+            }
             if (r.tex && tex_gpu(r.tex) && tex_has_storage(r.tex)) {
                 ViewRequest q = make_request(b, r);
                 q.swizzle = {};
@@ -5249,10 +5374,17 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (!g_fb_valid.empty()) {
         for (uint32_t i = 0; i < S.ncolor; ++i) {
             Texture* t = S.color_tex[i].get();
-            if (t && !g_fb_use.count(t)) g_fb_valid.erase(t);
+            if (t && !g_fb_use.count(t) && !g_storage_fb_use.count(t)) g_fb_valid.erase(t);
         }
     }
     rs_mark(kRsFb);
+    if (g_occ_pending && g_occ_active < 0 && occ_ready()) {
+        const uint32_t next_slot = g_occ_next % kOccSlots;
+        if (!g_occ_clean[next_slot]) {
+            end_pass(true, kEpQuery);
+            occ_reset_batch(next_slot);
+        }
+    }
     if (!ensure_pass(g_want_depth_ro, g_prog_writes, g_depth_general, g_color_general, g_color_feedback)) {
         // which draw, and what its targets are (the first of each vertex/fragment shader pair)
         const std::string vs = S.stage[kVertex] ? S.stage[kVertex]->hash : "-", fs = S.stage[kFragment] ? S.stage[kFragment]->hash : "-";
@@ -5269,6 +5401,18 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                     tex_desc(S.depth_tex.get(), b, sizeof b));
         }
         return false;
+    }
+    if (g_occ_pending && g_occ_active < 0 && occ_ready()) {
+        const uint32_t slot = g_occ_next++ % kOccSlots;
+        if (g_intel_pass_q_open) {
+            vkCmdEndQuery(F->cb, g_intel_occ_pool[g_intel_occ_slot], g_intel_pass_q);
+            g_intel_pass_q_open = false;
+        }
+        vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+        g_occ_clean[slot] = false;
+        g_occ_active = static_cast<int32_t>(slot);
+        g_occ_in_pass = true;
+        g_occ_pending = false;
     }
     if (g_prog_writes || g_xfb_active) g_pass_unsafe = true;
     rs_mark(kRsPass);
@@ -6924,6 +7068,21 @@ void flush_pending_reports_for_query(VkQueryPool qp, uint32_t slot) {
     }
 }
 
+void occ_reset_batch(uint32_t slot) {
+    const uint32_t base = (slot / kOccBatch) * kOccBatch;
+    const uint32_t count = std::min<uint32_t>(kOccBatch, kOccSlots - base);
+    if (!g_pending_reports.empty()) {
+        for (const PendingReport& r : g_pending_reports) {
+            if (r.qp == g_occ_pool && r.query >= static_cast<int>(base) && r.query < static_cast<int>(base + count)) {
+                flush_pending_reports();
+                break;
+            }
+        }
+    }
+    vkCmdResetQueryPool(F->cb, g_occ_pool, base, count);
+    for (uint32_t i = 0; i < count; ++i) g_occ_clean[base + i] = true;
+}
+
 void pending_reports_before_op(const RecordReader& r) {
     if (g_pending_reports.empty()) return;
     auto check_stage = [](int st) {
@@ -7008,6 +7167,7 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
             return;
         }
     }
+    end_pass(true, kEpQuery);
     do_write_memory(address, &rep, sizeof rep, false);
     if (query < 0) return;
     flush_write_mem_barrier();
@@ -8173,11 +8333,18 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_Counter>();
                 struct { uint64_t counter, timestamp; } rep = {1, timestamp_ns()};   // counters other than the ones handled below are reported as non-zero
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass(true, kEpQuery);
+                    if (g_occ_pending && g_occ_active < 0) {
+                        g_occ_pending = false;
+                        g_occ_last = -1;
+                        if (p.address) report_from_query(p.address, rep.timestamp, g_occ_pool, -1, false);
+                        break;
+                    }
                     if (g_occ_active >= 0) {
+                        if (!g_occ_in_pass) end_pass(true, kEpQuery);
                         vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
                         g_occ_last = g_occ_active;
                         g_occ_active = -1;
+                        g_occ_in_pass = false;
                     }
                     if (p.address) report_from_query(p.address, rep.timestamp, g_occ_pool, g_occ_last, false);
                     break;
@@ -8232,14 +8399,14 @@ void run_list(const CmdList& list, int depth) {
             case Op::ResetCounter: {
                 const auto& p = r.payload<P_Counter>();
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass(true, kEpQuery);
-                    if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
-                    const uint32_t slot = g_occ_next++ % kOccSlots;
-                    flush_pending_reports_for_query(g_occ_pool, slot);
-                    vkCmdResetQueryPool(F->cb, g_occ_pool, slot, 1);
-                    vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-                    g_occ_active = static_cast<int32_t>(slot);
+                    if (g_occ_active >= 0) {
+                        if (!g_occ_in_pass) end_pass(true, kEpQuery);
+                        vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
+                        g_occ_active = -1;
+                        g_occ_in_pass = false;
+                    }
                     g_occ_last = -1;
+                    g_occ_pending = true;
                 } else if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
                     const int c = gen ? 0 : 1;
@@ -8283,6 +8450,7 @@ void run_list(const CmdList& list, int depth) {
                 const auto& pb = r.payload<P_Barrier>();
                 TRACE("barrier bits %x", pb.bits);
                 g_fb_valid.clear();
+                if (!g_storage_fb_use.empty()) g_dirty |= kDesc;
                 // With VK_EXT_attachment_feedback_loop_layout active, an NVN tiled-fragment / texture-invalidate barrier
                 // (e.g. 0x14 = ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE) only needs a narrow color-to-sampled barrier
                 // between dynamic rendering passes (no FbClone copy, no ALL_COMMANDS stall, and spec-valid without
@@ -8312,7 +8480,7 @@ void run_list(const CmdList& list, int depth) {
                 }
                 flush_pending_reports();
                 if (P.open) {
-                    if (barrier_keeps_pass()) {
+                    if (barrier_keeps_pass() && P.color_general == 0 && !P.depth_general && P.color_feedback == 0) {
                         memory_barrier_in_pass(F->cb);
                         g_pass_unsafe = true;
                     } else {
@@ -8602,6 +8770,7 @@ void replay_begin_submit(Frame& f) {
     g_color_general = 0;
     g_color_feedback = 0;
     g_fb_use.clear();
+    g_storage_fb_use.clear();
     g_fb_valid.clear();
     g_fb_seen = false;
     g_pending_write_mem = false;
@@ -8772,9 +8941,11 @@ void replay_end_submit(Frame& f) {
             else ++it;
         }
     }
+    g_occ_pending = false;
     if (g_occ_active >= 0) {   // a query cannot outlive its command buffer: the count of an unreported counter is dropped
         vkCmdEndQuery(f.cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
         g_occ_active = -1;
+        g_occ_in_pass = false;
     }
     for (int k = 0; k < 3; ++k) {
         cw_end_query(g_cw[k]);
@@ -8797,11 +8968,15 @@ void replay_abort_submit() {
     g_xfb_began = false;
     g_pending.clear();
     g_occ_active = -1;
+    g_occ_in_pass = false;
+    g_occ_pending = false;
+    std::memset(g_occ_clean, 0, sizeof g_occ_clean);
     for (int k = 0; k < 3; ++k) g_cw[k].active = -1;
     g_cw_xfb_want[0] = g_cw_xfb_want[1] = false;
     g_cw_xfb_slot[0] = g_cw_xfb_slot[1] = -1;
     g_dbg_depth = 0;
     g_fb_use.clear();
+    g_storage_fb_use.clear();
     g_fb_valid.clear();
     g_pending_write_mem = false;
     g_wm_last_addr = g_wm_last_size = 0;
@@ -8837,6 +9012,9 @@ void replay_shutdown() {
     g_occ_pool = VK_NULL_HANDLE;
     g_occ_tried = false;
     g_occ_active = g_occ_last = -1;
+    g_occ_in_pass = false;
+    g_occ_pending = false;
+    std::memset(g_occ_clean, 0, sizeof g_occ_clean);
     g_prims_generated = g_prims_xfb = 0;
     g_mask.shutdown();
     g_mask_ready = false;
@@ -8863,6 +9041,7 @@ void replay_shutdown() {
     g_set_cache.clear();
     tsr_cache_clear();
     g_fb_use.clear();
+    g_storage_fb_use.clear();
     g_fb_valid.clear();
     g_fb_clone.clear();
     g_vol3d_use.clear();
