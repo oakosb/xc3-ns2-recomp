@@ -141,6 +141,7 @@ struct Pass {
     uint32_t color_general = 0; // bit i: colour attachment i is also a storage image of the draw, so it has to be GENERAL
     uint32_t color_feedback = 0; // bit i: colour attachment i is in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (sampled in-place, zero copy)
     uint32_t samples = 1;
+    uint32_t layer_count = 1;   // VkRenderingInfo.layerCount for the open pass (layered/3D rendering + multi-layer clears)
     float scale = 1.0f;         // resolution scale of the attachments ([gfx] render_scale): viewports and scissors are multiplied by it
 };
 
@@ -440,8 +441,10 @@ bool g_xfb_slot_written[kXfbSlots] = {};
 // [0] pipeline statistics (input assembly primitives; a converted quad counts as its two triangles), [1] transform feedback stream 0 query.
 struct CounterWindow { VkQueryPool pool = VK_NULL_HANDLE; bool tried = false, is_xfb = false; uint32_t next = 0; int32_t active = -1, last = -1; };
 constexpr uint32_t kCounterSlots = 64;
-CounterWindow g_cw[3];   // [0] counter 13 (xfb-stream), [1] counter 14 (xfb-stream), [2] counter 13 (pipeline-stats, non-XFB)
+CounterWindow g_cw[3];   // [0] shared xfb-stream (counters 13 & 14), [1] unused, [2] counter 13 (pipeline-stats, non-XFB)
 int g_cw_gen_idx = 0;    // which CounterWindow slot ([0] or [2]) the active counter-13 window opened
+bool g_cw_xfb_want[2] = {};      // [0] counter 13, [1] counter 14 sharing g_cw[0] (avoids VUID-vkCmdBeginQueryIndexedEXT-queryPool-04753)
+int32_t g_cw_xfb_slot[2] = {-1, -1};
 
 VkBuffer g_cw_scratch = VK_NULL_HANDLE;   // XFB stream query results while the "needed" word has to be picked out of {written, needed}
 gfx::Buffer g_cw_scratch_mem;
@@ -610,6 +613,59 @@ VkQueryPool g_docc_pool = VK_NULL_HANDLE;
 uint32_t g_docc_used = 0;
 std::vector<std::pair<int, uint32_t>> g_docc_list;   // (draw number, query index) in submission order
 bool g_docc_on = false, g_docc_read = false;
+
+// [nvn] intel_pass_occ_wa = auto|0|1 (default auto): on Intel GPUs (vendorID 0x8086, e.g. Iris Xe / Gen12 ANV),
+// keeping a single occlusion query active across each render pass (zero CPU readback, zero per-draw stalls) prevents
+// ANV/Gen12 from non-deterministically dropping geometry-shader smoke/effect draws (and occasional skybox flashes).
+constexpr uint32_t kIntelOccMax = 512;
+VkQueryPool g_intel_occ_pool[4] = {};
+uint32_t g_intel_occ_used[4] = {};
+int g_intel_occ_slot = -1;
+bool g_intel_pass_q_open = false;
+uint32_t g_intel_pass_q = 0;
+bool g_intel_occ_init = false;
+bool g_intel_occ_on = false;
+bool intel_pass_occ_on() {
+    if (!g_intel_occ_init) {
+        g_intel_occ_init = true;
+        const std::string raw = nxrt::config_get_str("nvn", "intel_pass_occ_wa", "auto");
+        if (raw == "auto" || raw.empty()) {
+            g_intel_occ_on = device().properties().vendorID == 0x8086 && device().features().occlusion_query;
+        } else {
+            g_intel_occ_on = nxrt::config_get_bool("nvn", "intel_pass_occ_wa", false) && device().features().occlusion_query;
+        }
+        if (g_intel_occ_on) {
+            NXLOG_I(kTag, "intel_pass_occ_wa enabled (vendor 0x%04x, 1 occlusion query per render pass)", device().properties().vendorID);
+        }
+    }
+    return g_intel_occ_on;
+}
+void intel_pass_occ_frame_begin(VkCommandBuffer cb, int64_t now_frame) {
+    if (!intel_pass_occ_on()) return;
+    const int slot = static_cast<int>(now_frame & 3);
+    if (g_intel_occ_pool[slot] == VK_NULL_HANDLE) {
+        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_OCCLUSION;
+        qi.queryCount = kIntelOccMax;
+        if (vkCreateQueryPool(vkdev(), &qi, nullptr, &g_intel_occ_pool[slot]) != VK_SUCCESS) return;
+    }
+    vkCmdResetQueryPool(cb, g_intel_occ_pool[slot], 0, kIntelOccMax);
+    g_intel_occ_used[slot] = 0;
+    g_intel_occ_slot = slot;
+}
+void intel_pass_occ_shutdown() {
+    for (int i = 0; i < 4; ++i) {
+        if (g_intel_occ_pool[i] != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(vkdev(), g_intel_occ_pool[i], nullptr);
+            g_intel_occ_pool[i] = VK_NULL_HANDLE;
+        }
+        g_intel_occ_used[i] = 0;
+    }
+    g_intel_occ_slot = -1;
+    g_intel_pass_q_open = false;
+    g_intel_occ_init = false;
+    g_intel_occ_on = false;
+}
 
 void draw_occ_read_config() {
     if (g_docc_read) return;
@@ -1013,6 +1069,10 @@ bool end_pass(bool to_pass = false, int why = kEpOther) {
     }
     if (why >= 0 && why < kEpN) ++g_rs.ep[why];
     xfb_end_in_pass();
+    if (g_intel_pass_q_open) {
+        vkCmdEndQuery(F->cb, g_intel_occ_pool[g_intel_occ_slot], g_intel_pass_q);
+        g_intel_pass_q_open = false;
+    }
     vkCmdEndRendering(F->cb);
     P.open = false;
     P.targets_clean = false;
@@ -1100,21 +1160,26 @@ bool int_outputs_wanted() { return logic_op_active() && S.stage[kFragment] && fs
 Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
     Target tg;
     tg.tex = t;
+    if (has_view && v.has_levels) tg.level = static_cast<uint32_t>(v.min_level);
+    const uint32_t default_layers = t
+        ? (t->b.target == NVN_TEXTURE_TARGET_3D
+            ? std::max<uint32_t>(1, static_cast<uint32_t>(std::max(1, t->b.depth)) >> tg.level)
+            : std::max<uint32_t>(1, t->layers))
+        : 1u;
     if (has_view) {
-        if (v.has_levels) tg.level = static_cast<uint32_t>(v.min_level);
         if (v.has_layers) {
             tg.layer = static_cast<uint32_t>(v.min_layer);
             tg.layers = std::max(1, v.num_layers);
         }
-        else if (t && t->layers > 1 && t->b.target != NVN_TEXTURE_TARGET_3D) tg.layers = t->layers;   // a view without layers
+        else if (default_layers > 1) tg.layers = default_layers;   // a view without layers
         if (v.has_format) {
             const FormatInfo* fi = format_info(v.format);
             if (fi && fi->vk != VK_FORMAT_UNDEFINED) tg.view_format = fi->vk;
         }
-    } else if (t && t->layers > 1 && t->b.target != NVN_TEXTURE_TARGET_3D) {
-        // no view: an array or cube map target is attached with all its layers (layered rendering: a geometry shader picks the layer with
-        // gl_Layer; without it the shaders draw to layer 0)
-        tg.layers = t->layers;
+    } else if (default_layers > 1) {
+        // no view: an array, cube map, or 3D target is attached with all its layers/slices (layered rendering: a geometry shader picks
+        // the layer/slice with gl_Layer; without it the shaders draw to layer 0)
+        tg.layers = default_layers;
     }
     // the resolved attachment format is part of the target's identity, so a pass is restarted when it changes
     if (tg.tex && int_outputs_wanted()) tg.view_format = tex_attachment_format(tg.tex, tg.view_format, true);
@@ -1382,6 +1447,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         if (colors[i].imageView) layer_count = std::min(layer_count, std::max<uint32_t>(1, P.color[i].layers));
     if (have_depth) layer_count = std::min(layer_count, std::max<uint32_t>(1, P.depth.layers));
     ri.layerCount = layer_count == UINT32_MAX ? 1 : layer_count;
+    P.layer_count = ri.layerCount;
     uint32_t last = 0;
     for (uint32_t i = 0; i < S.ncolor; ++i)
         if (colors[i].imageView) last = i + 1;
@@ -1401,6 +1467,13 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         device().cmd_checkpoint(F->cb, cp);
     }
     vkCmdBeginRendering(F->cb, &ri);
+    if (intel_pass_occ_on() && !g_intel_pass_q_open && g_occ_active < 0 && !(g_docc_on && g_trace) &&
+        g_intel_occ_slot >= 0 && g_intel_occ_pool[g_intel_occ_slot] != VK_NULL_HANDLE &&
+        g_intel_occ_used[g_intel_occ_slot] < kIntelOccMax) {
+        g_intel_pass_q = g_intel_occ_used[g_intel_occ_slot]++;
+        vkCmdBeginQuery(F->cb, g_intel_occ_pool[g_intel_occ_slot], g_intel_pass_q, 0);
+        g_intel_pass_q_open = true;
+    }
     ++g_rs.pass_begins;
     P.open = true;
     P.targets_clean = true;
@@ -6966,7 +7039,7 @@ VkClearRect full_rect() {
     VkClearRect r = {};
     r.rect = S.nsc ? scissor_rect(S.sc[0]) : VkRect2D{{0, 0}, P.extent};
     r.baseArrayLayer = 0;
-    r.layerCount = 1;
+    r.layerCount = std::max<uint32_t>(1, P.layer_count);
     return r;
 }
 
@@ -8109,15 +8182,29 @@ void run_list(const CmdList& list, int depth) {
                 }
                 if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
-                    CounterWindow& cw = g_cw[gen ? g_cw_gen_idx : 1];
-                    if (cw.active >= 0) {   // the GPU counted this window (it holds indirect or feedback draws): the report is the query's result
+                    const int c = gen ? 0 : 1;
+                    if ((!gen || g_cw_gen_idx == 0) && g_cw_xfb_want[c] && g_cw_xfb_slot[c] >= 0) {
+                        CounterWindow& cw = g_cw[0];
+                        const int32_t slot = g_cw_xfb_slot[c];
+                        g_cw_xfb_want[c] = false;
+                        g_cw_xfb_slot[c] = -1;
+                        if (cw.active == slot) {
+                            end_pass(true);
+                            cw_end_query(cw);
+                            cw.last = slot;
+                            cw.active = -1;
+                        }
+                        // The stream query has two results: word 0 is what was written (counter 14), word 1 is what was needed / generated (counter 13).
+                        if (p.address) report_from_query(p.address, rep.timestamp, cw.pool, slot, !gen, gen);
+                        break;
+                    }
+                    if (gen && g_cw_gen_idx == 2 && g_cw[2].active >= 0) {
+                        CounterWindow& cw = g_cw[2];
                         end_pass(true);
                         cw_end_query(cw);
                         cw.last = cw.active;
                         cw.active = -1;
-                        // The stream query has two results: word 0 is what was written (counter 14), word 1 is what was needed / generated
-                        // (counter 13 when the window was a stream-out pass). Pipeline-stats has 1 word (word 0).
-                        if (p.address) report_from_query(p.address, rep.timestamp, cw.pool, cw.last, !gen, gen && cw.is_xfb);
+                        if (p.address) report_from_query(p.address, rep.timestamp, cw.pool, cw.last, false, false);
                         break;
                     }
                     rep.counter = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED ? g_prims_generated : g_prims_xfb;
@@ -8153,28 +8240,38 @@ void run_list(const CmdList& list, int depth) {
                     g_occ_last = -1;
                 } else if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
+                    const int c = gen ? 0 : 1;
                     (gen ? g_prims_generated : g_prims_xfb) = 0;
-                    CounterWindow& prev_cw = g_cw[gen ? g_cw_gen_idx : 1];
-                    if (prev_cw.active >= 0) { end_pass(true); cw_end_query(prev_cw); prev_cw.active = -1; }   // an unreported window is over
+                    if (gen && g_cw_gen_idx == 2 && g_cw[2].active >= 0) { end_pass(true); cw_end_query(g_cw[2]); g_cw[2].active = -1; }
+                    g_cw_xfb_want[c] = false;
+                    g_cw_xfb_slot[c] = -1;
+                    if (!g_cw_xfb_want[0] && !g_cw_xfb_want[1] && g_cw[0].active >= 0) { end_pass(true); cw_end_query(g_cw[0]); g_cw[0].active = -1; }
                     bool has_xfb = false;
                     const bool has_gpu = counter_window_has_gpu_draw(r, p.type, &has_xfb);
                     const bool want_xfb = !gen || has_xfb;
-                    const int cw_idx = gen ? (want_xfb ? 0 : 2) : 1;
+                    const int cw_idx = want_xfb ? 0 : 2;
                     CounterWindow& cw = g_cw[cw_idx];
                     if (has_gpu && cw_ready(cw, want_xfb)) {
                         if (gen) g_cw_gen_idx = cw_idx;
                         static bool noted[3] = {};
-                        if (!noted[cw_idx]) {
-                            noted[cw_idx] = true;
+                        if (!noted[gen ? (want_xfb ? 0 : 2) : 1]) {
+                            noted[gen ? (want_xfb ? 0 : 2) : 1] = true;
                             NXLOG_I("nvn.replay", "replay: primitive counter %u counted by a GPU query (%s, first)", p.type, cw.is_xfb ? "xfb-stream" : "pipeline-stats");
                         }
-                        end_pass(true);
-                        const uint32_t slot = cw.next++ % kCounterSlots;
-                        flush_pending_reports_for_query(cw.pool, slot);
-                        vkCmdResetQueryPool(F->cb, cw.pool, slot, 1);
-                        if (cw.is_xfb) vkCmdBeginQueryIndexedEXT(F->cb, cw.pool, slot, 0, 0);
-                        else vkCmdBeginQuery(F->cb, cw.pool, slot, 0);
-                        cw.active = static_cast<int32_t>(slot);
+                        if (want_xfb && cw.active >= 0) {
+                            // Counter 13 & 14 share one active VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT query on stream 0.
+                            g_cw_xfb_want[c] = true;
+                            g_cw_xfb_slot[c] = cw.active;
+                        } else {
+                            end_pass(true);
+                            const uint32_t slot = cw.next++ % kCounterSlots;
+                            flush_pending_reports_for_query(cw.pool, slot);
+                            vkCmdResetQueryPool(F->cb, cw.pool, slot, 1);
+                            if (cw.is_xfb) vkCmdBeginQueryIndexedEXT(F->cb, cw.pool, slot, 0, 0);
+                            else vkCmdBeginQuery(F->cb, cw.pool, slot, 0);
+                            cw.active = static_cast<int32_t>(slot);
+                            if (want_xfb) { g_cw_xfb_want[c] = true; g_cw_xfb_slot[c] = cw.active; }
+                        }
                     }
                 }
                 break;
@@ -8409,12 +8506,17 @@ void replay_begin_submit(Frame& f) {
         NXLOG_I("nvn.trace", "---- frame %lld ---- (trace_compact %d: %s detail after 600 draws)", static_cast<long long>(counters().presents.load()), compact_mode,
                 compact_mode == 1 ? "short" : compact_mode == 2 ? "long" : "short");
     }
-    {   // [nvn] draw_occ: the traced frame's occlusion-query window, reset once per traced frame outside any render pass
+    {   // [nvn] draw_occ & intel_pass_occ_wa: reset per-frame occlusion query pools outside any render pass
         static int64_t occ_frame = -1;
+        static int64_t intel_occ_last = -1;
         const int64_t now_frame = static_cast<int64_t>(counters().presents.load());
         if (g_trace && occ_frame != now_frame) {
             occ_frame = now_frame;
             draw_occ_frame_begin(f.cb);
+        }
+        if (intel_pass_occ_on() && intel_occ_last != now_frame) {
+            intel_occ_last = now_frame;
+            intel_pass_occ_frame_begin(f.cb, now_frame);
         }
     }
     {   // S38: device-local pool copies and tracked barriers. [nvn] gpuperf_ab = N: both are off in even windows of N presents and on in odd
@@ -8685,6 +8787,7 @@ void replay_end_submit(Frame& f) {
 // A recording that threw: its command buffer is thrown away, so nothing is ended in it. The state that would otherwise make the next
 // submission end a pass, query or label it never began is cleared.
 void replay_abort_submit() {
+    g_intel_pass_q_open = false;
     flush_sub_counters();
     P.open = false;
     P.targets_clean = false;
@@ -8694,6 +8797,8 @@ void replay_abort_submit() {
     g_pending.clear();
     g_occ_active = -1;
     for (int k = 0; k < 3; ++k) g_cw[k].active = -1;
+    g_cw_xfb_want[0] = g_cw_xfb_want[1] = false;
+    g_cw_xfb_slot[0] = g_cw_xfb_slot[1] = -1;
     g_dbg_depth = 0;
     g_fb_use.clear();
     g_fb_valid.clear();
@@ -8734,6 +8839,7 @@ void replay_shutdown() {
     g_prims_generated = g_prims_xfb = 0;
     g_mask.shutdown();
     g_mask_ready = false;
+    intel_pass_occ_shutdown();
     flush_sub_counters();
     g_ring_total.store(0, std::memory_order_release);
     dlss_replay_shutdown();

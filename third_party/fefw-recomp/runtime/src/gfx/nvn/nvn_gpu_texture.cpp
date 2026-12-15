@@ -364,7 +364,10 @@ gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags usage, 
 VkImageCreateFlags base_flags(const Shape& s, VkFormat fmt) {
     VkImageCreateFlags f = 0;
     if (s.cube) f |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-    if (s.type == VK_IMAGE_TYPE_3D) f |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;   // 2D views of the slices
+    if (s.type == VK_IMAGE_TYPE_3D) {
+        f |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;   // 2D views of the slices
+        if (device().features().image_2d_view_of_3d) f |= VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT;
+    }
     if (srgb_partner(fmt) != VK_FORMAT_UNDEFINED || bit_alias_class(fmt)) f |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     // A combined depth-stencil image is read per aspect: a stencil-only view is VK_FORMAT_S8_UINT, which is not the
     // image's own format, so the image has to be created mutable or every such view is invalid
@@ -2397,7 +2400,7 @@ VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint
     TexGpu* g = tex_or_null(t);
     if (!g) return VK_NULL_HANDLE;
     if (level >= g->levels) return bad_view(*t, "attachment level out of range");
-    const uint32_t total_layers = g->type == VK_IMAGE_TYPE_3D ? g->base.depth : g->layers;
+    const uint32_t total_layers = g->type == VK_IMAGE_TYPE_3D ? std::max<uint32_t>(1, g->base.depth >> level) : g->layers;
     const uint32_t n = layer_count > 1 ? layer_count : 1;
     if (layer >= total_layers || layer + n > total_layers) return bad_view(*t, "attachment layers out of range");
     const VkFormat fmt = attachment_format_of(*g, promoted_view_format(*g, view_format), keep_format);
@@ -2706,7 +2709,7 @@ static bool convert_png_impl(const uint8_t* src, VkFormat f, VkExtent3D e, uint3
             case VK_FORMAT_R32G32B32A32_UINT: for (int k = 0; k < 4; ++k) c[k] = (u32(k) & 255) / 255.0f; break;
             case VK_FORMAT_D16_UNORM: c[0] = c[1] = c[2] = u16(0) / 65535.0f; break;
             case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT: c[0] = c[1] = c[2] = f32(0); break;
-            case VK_FORMAT_D24_UNORM_S8_UINT: c[0] = c[1] = c[2] = (u32(0) & 0xffffff) / 16777215.0f; break;
+            case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_X8_D24_UNORM_PACK32: c[0] = c[1] = c[2] = (u32(0) & 0xffffff) / 16777215.0f; break;
             default: break;
         }
         bool any = false;
@@ -2748,7 +2751,7 @@ static uint32_t dump_bpp(VkFormat f, VkImageAspectFlags* aspect) {
         // gated on (the light bitmask t50 is built with "stencil EQUAL 64" - HANDOVER 42.9). Depth-only copies left that byte
         // as filler (0x3F) and made "is the mark set here?" unanswerable.
         case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT: *aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; return 4;
-        case VK_FORMAT_D32_SFLOAT: *aspect = VK_IMAGE_ASPECT_DEPTH_BIT; return 4;
+        case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_X8_D24_UNORM_PACK32: *aspect = VK_IMAGE_ASPECT_DEPTH_BIT; return 4;
         default: return 0;
     }
 }

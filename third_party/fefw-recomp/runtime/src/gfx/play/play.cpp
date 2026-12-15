@@ -795,8 +795,13 @@ void handle_event(const input::Event& e, uint64_t now) {
         case EventType::KeyDown:
             if (e.u.key.scancode == SDL_SCANCODE_F8 && !(e.mods & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_SHIFT))) {
                 if (!(e.flags & input::kFlagRepeat)) {
-                    NXLOG_I("play", "F8 pressed: tracing next 8 submissions (~3-4 consecutive frames)");
-                    nxrt::nvn::backend_trace_frames(8);
+                    int n = 8;
+                    if (const char* env = std::getenv("NXRT_NVN_F8_SUBMISSIONS"); env && *env) {
+                        const int v = std::atoi(env);
+                        if (v > 0 && v <= 512) n = v;
+                    }
+                    NXLOG_I("play", "F8 pressed: tracing next %d submissions", n);
+                    nxrt::nvn::backend_trace_frames(n);
                 }
                 return;
             }

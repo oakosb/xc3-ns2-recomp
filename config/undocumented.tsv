@@ -74,6 +74,7 @@ nvn	gpu_untile
 nvn	hid_dbg	
 nvn	hot_state_file	
 nvn	init_outputs	
+nvn	intel_pass_occ_wa	
 nvn	lean_draws	
 nvn	log_textures	
 nvn	mirror_arm_ms	
