@@ -853,8 +853,8 @@ jobs:
 
           ### Scope, honestly
 
-          The prologue and the first open areas are what we can point at: it boots, films play, and it reaches gameplay,
-          menus and field traversal. Later areas, battles and the rest of the story have had far less testing. The Windows
+          The prologue and the first open areas are what we can point at: it boots, and it reaches gameplay, menus and
+          field traversal. Later areas, battles and the rest of the story have had far less testing. The Windows
           package is built by CI but was not re-tested this cycle; the previous package was functional and nothing here is
           platform-specific by design. If something breaks, the launcher's `setup.log` and the install's `nxrt.log` are what
           make a report useful.
