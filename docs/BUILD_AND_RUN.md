@@ -14,9 +14,25 @@ The lifted C++ (`build/lift/`) is generated locally by `nxrecomp` from your extr
 ./lift.sh sdk main           # re-lift only specific modules
 ```
 
-`third_party/nxrecomp/` is git-ignored; all five patches it requires over upstream `e7a5a54`
-(including XC3's register PAC/AUT handling, `extra_function_ranges` for SDK JPEG SIMD callbacks,
-and the `xc3ns2` game profile) are tracked in `tools/lifter/patches/0001..0005`.
+`third_party/nxrecomp/` is git-ignored. **Do not `git clone` the recompiler.** Its upstream repository
+rewrote its history on 2026-11-16, so the commit this build needs (`e7a5a54`) is no longer fetchable (the
+old URL either 404s or prompts for GitHub credentials). The same tree is published as a tarball by the
+sibling xc2 project, and that is what `install.sh` and CI bootstrap from:
+
+```bash
+curl -fsSL --retry 3 -o /tmp/nxrecomp.tar.gz \
+  https://github.com/weile10000/xc2-ns2-recomp/releases/download/v0.1.0/nxrecomp-e7a5a54-xc2.tar.gz
+# 4.6 MB, sha256 6b140959ada4d74b1843783736569db03ab307d8b84fb376da9c77cdc0729419
+mkdir -p third_party/nxrecomp
+tar -xzf /tmp/nxrecomp.tar.gz -C third_party/nxrecomp --strip-components=1
+```
+
+Then apply the five patches in `tools/lifter/patches/` (the tarball already carries the shared xc2-side
+ones, so `patch -p1 --forward` is used and already-applied hunks are skipped): XC3's register PAC/AUT
+handling, `extra_function_ranges` for SDK JPEG SIMD callbacks, and the `xc3ns2` game profile. The
+authoritative `xc3ns2` profile is `xc3/recomp/xc3ns2/config.py` in this repository and is copied over the
+patched copy. `install.sh` does all of this in step 2, verifies the tarball's checksum, and cleans up
+`patch` backups.
 
 ## 2. Build
 

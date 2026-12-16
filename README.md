@@ -33,7 +33,7 @@ Both **native Linux (ELF)** and **Windows x86-64 (PE, via llvm-mingw)** build fr
 ./install.sh --dump /path/to/xc3_sw2_extracted --launcher --desktop
 ```
 
-`install.sh` checks prerequisites, clones and patches `third_party/nxrecomp` (`0001..0005`), validates your Switch 2 Edition dump, lifts all 7 NSO modules, builds `build/native/xc3_boot`, prepares the Vulkan shader cache, and optionally builds the **Tauri 2 GUI launcher** (`build/xc3-launcher`) + Linux desktop entry.
+`install.sh` checks prerequisites, downloads the pinned `e7a5a54` nxrecomp tree and applies `0001..0005` (`third_party/nxrecomp`), validates your Switch 2 Edition dump, lifts all 7 NSO modules, builds `build/native/xc3_boot`, prepares the Vulkan shader cache, and optionally builds the **Tauri 2 GUI launcher** (`build/xc3-launcher`) + Linux desktop entry.
 
 ## Android (experimental)
 
@@ -64,7 +64,7 @@ See [docs/BUILD_AND_RUN.md](docs/BUILD_AND_RUN.md) for prerequisites, `nxrecomp`
 | `lift.sh`, `build.sh`, `run.sh` | Top-level lift, cross-platform build, and launch drivers for XC3. |
 | `xc3/` | XC3 boot harness (`src/xc3_boot.cpp`), live prompt patcher (`src/xc3_prompts.h`), lifter profile (`recomp/xc3ns2/config.py`), and verified hook sites (`sites/sites-{main,rtld,sdk}.txt`). |
 | `third_party/fefw-recomp/runtime/` | Cross-platform `nxrt` OS/HLE + NVN→Vulkan runtime (`src/os/{win,posix}/`), and the XC3 game module (`games/xc3ns2/`). |
-| `tools/lifter/patches/` | Patches (`0001..0005`) applied on top of upstream `nxrecomp` (`third_party/nxrecomp/`, git-ignored). |
+| `tools/lifter/patches/` | Patches (`0001..0005`) applied on top of the pinned `e7a5a54` `nxrecomp` tree (`third_party/nxrecomp/`, git-ignored; `install.sh` downloads it). |
 | `dev/` | Scripted run helper (`dev/run.sh`), `.nxs` input/screenshot scripts (`dev/scripts/`), and local throughput helpers (`bench.sh`, `ab.sh`, `profile.sh`, `band.py`; not part of the build). Output goes to `dev/out/` (git-ignored). |
 | `docs/` | [BUILD_AND_RUN.md](docs/BUILD_AND_RUN.md), [PLATFORM_LAYER.md](docs/PLATFORM_LAYER.md), and [INVARIANTS.md](docs/INVARIANTS.md). |
 | `FINDINGS.md` | Verified XC3 technical reference: dump layout, 7-module table, build IDs, symbols, hook sites, and runtime notes. |

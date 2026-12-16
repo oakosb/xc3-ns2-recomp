@@ -13,7 +13,10 @@
 # Environment (all optional):
 #   XC3_DUMP_DIR   extracted game dump (default: <project>/../xc3_sw2_extracted)
 #   XC3_EXEFS_DIR  override ExeFS directory directly
-#   NXRECOMP_URL   upstream nxrecomp git URL (default: https://github.com/niclasl/nxrecomp.git)
+#   NXRECOMP_TARBALL  pinned nxrecomp source (URL or local file; default: the e7a5a54 tarball from
+#                     weile10000/xc2-ns2-recomp's v0.1.0 release). Upstream rewrote its history on
+#                     2026-11-16, so the commit this build needs can no longer be cloned.
+#   NXRECOMP_SHA256   expected checksum of that tarball (default: the release asset's; empty skips it)
 set -euo pipefail
 
 PROJECT="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -26,7 +29,8 @@ NO_LAUNCHER=0
 INSTALL_DESKTOP=0
 SKIP_SHADERS=0
 NXRECOMP_COMMIT="e7a5a54"
-NXRECOMP_URL="${NXRECOMP_URL:-https://github.com/niclasl/nxrecomp.git}"
+NXRECOMP_TARBALL="${NXRECOMP_TARBALL:-https://github.com/weile10000/xc2-ns2-recomp/releases/download/v0.1.0/nxrecomp-e7a5a54-xc2.tar.gz}"
+NXRECOMP_SHA256="${NXRECOMP_SHA256-6b140959ada4d74b1843783736569db03ab307d8b84fb376da9c77cdc0729419}"
 
 log() { printf '\n==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -54,9 +58,12 @@ done
 # ---- 1. Check host prerequisites -------------------------------------------------------------------------------------
 log "Checking build prerequisites"
 missing_cmds=()
-for cmd in clang clang++ cmake ninja python3 git pkg-config; do
+for cmd in clang clang++ cmake ninja python3 git pkg-config tar patch sha256sum; do
     command -v "$cmd" >/dev/null 2>&1 || missing_cmds+=("$cmd")
 done
+if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    missing_cmds+=("curl")
+fi
 missing_pkgs=()
 if command -v pkg-config >/dev/null 2>&1; then
     for pkg in sdl3 vpx vorbis ogg; do
@@ -80,15 +87,57 @@ printf 'All core prerequisites found (jobs=%s).\n' "$JOBS"
 # ---- 2. Bootstrap third_party/nxrecomp (if not already present) ------------------------------------------------------
 NX_DIR="$PROJECT/third_party/nxrecomp"
 if [ ! -d "$NX_DIR/recomp/nxrecomp" ]; then
-    log "Bootstrapping third_party/nxrecomp ($NXRECOMP_COMMIT + XC3 patches)"
+    # The upstream repository rewrote its history on 2026-11-16: the commit this build needs (e7a5a54) cannot be fetched, and a
+    # clone of the old URL fails (or, worse, prompts for GitHub credentials). The sibling xc2 project publishes that exact tree as
+    # a tarball, and CI bootstraps the same way (`.github/workflows/release.yml`, "Bootstrap & patch nxrecomp").
+    log "Bootstrapping third_party/nxrecomp ($NXRECOMP_COMMIT tree + patches)"
     mkdir -p "$PROJECT/third_party"
-    git clone "$NXRECOMP_URL" "$NX_DIR"
-    git -C "$NX_DIR" checkout "$NXRECOMP_COMMIT"
+    tmp="$(mktemp -d)"
+    tarball="$tmp/nxrecomp.tar.gz"
+    case "$NXRECOMP_TARBALL" in
+        http://*|https://*)
+            if command -v curl >/dev/null 2>&1; then
+                curl -fsSL --retry 3 -o "$tarball" "$NXRECOMP_TARBALL" || die "could not download $NXRECOMP_TARBALL"
+            elif command -v wget >/dev/null 2>&1; then
+                wget -q -O "$tarball" "$NXRECOMP_TARBALL" || die "could not download $NXRECOMP_TARBALL"
+            else
+                die "need curl or wget to download the nxrecomp tree (or point NXRECOMP_TARBALL at a local file)"
+            fi
+            ;;
+        *)
+            cp -f "$NXRECOMP_TARBALL" "$tarball" || die "NXRECOMP_TARBALL not found: $NXRECOMP_TARBALL"
+            ;;
+    esac
+    if [ -n "$NXRECOMP_SHA256" ]; then
+        got="$(sha256sum "$tarball" | awk '{print $1}')"
+        if [ "$got" != "$NXRECOMP_SHA256" ]; then
+            rm -rf "$tmp"
+            die "nxrecomp tarball checksum mismatch: got $got, expected $NXRECOMP_SHA256 (set NXRECOMP_SHA256= to skip, or NXRECOMP_TARBALL=<mirror>)"
+        fi
+    fi
+    rm -rf "$NX_DIR"
+    mkdir -p "$NX_DIR"
+    tar -xzf "$tarball" -C "$NX_DIR" --strip-components=1 || { rm -rf "$tmp"; die "could not extract $NXRECOMP_TARBALL"; }
+    rm -rf "$tmp"
     for patch in "$PROJECT"/tools/lifter/patches/*.patch; do
         [ -f "$patch" ] || continue
-        printf 'Applying %s\n' "$(basename "$patch")"
-        git -C "$NX_DIR" apply "$patch"
+        # --forward: the tarball already carries the shared xc2-side patches, so some of ours are already in it.
+        if patch -d "$NX_DIR" -p1 --forward --dry-run < "$patch" >/dev/null 2>&1; then
+            printf 'Applying %s\n' "$(basename "$patch")"
+            patch -d "$NX_DIR" -p1 --forward --no-backup-if-mismatch < "$patch" >/dev/null || die "$(basename "$patch") does not apply cleanly"
+        else
+            printf 'Already applied: %s\n' "$(basename "$patch")"
+        fi
     done
+    # A hunks-with-fuzz apply leaves a .orig copy of the file; a .rej means the tree is not the one these patches were made for.
+    find "$NX_DIR" -name '*.orig' -delete 2>/dev/null || true
+    if find "$NX_DIR" -name '*.rej' -print -quit | grep -q .; then
+        die "a patch left .rej files under $NX_DIR: the nxrecomp tree is not the e7a5a54 one these patches were made for"
+    fi
+    # The XC3 game profile is tracked in this repository (xc3/recomp/xc3ns2/config.py); the patch set may carry an older copy.
+    mkdir -p "$NX_DIR/recomp/games/xc3ns2"
+    cp -f "$PROJECT/xc3/recomp/xc3ns2/config.py" "$NX_DIR/recomp/games/xc3ns2/config.py" || die "missing xc3/recomp/xc3ns2/config.py"
+    [ -d "$NX_DIR/recomp/nxrecomp" ] || die "the nxrecomp tree is incomplete after bootstrapping: $NX_DIR"
 else
     printf 'third_party/nxrecomp already present.\n'
 fi
