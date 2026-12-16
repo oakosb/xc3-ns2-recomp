@@ -36,7 +36,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <immintrin.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -67,6 +66,14 @@
 #include <nxrecomp/ctx.h>
 
 #include "xc3ns2/xc3ns2_game.h"
+
+#if defined(__ANDROID__)
+// SDLActivity loads libmain.so and calls the exported SDL_main; the main body runs on a 64 MiB-stack pthread created below.
+#include <pthread.h>
+#if !defined(XC3_ANDROID_NO_SDL_MAIN)
+#include <SDL3/SDL_main.h>
+#endif
+#endif
 
 // ---- the module table -------------------------------------------------------------------------------------------
 // The lifted modules are linked straight into this executable (no DLL split: one cross-compiled binary is simpler
@@ -106,12 +113,12 @@ static uint32_t g_main_handle = 0;
 static uint64_t g_main_base = 0, g_sdk_base = 0, g_rtld_base = 0;
 
 [[noreturn]] static void die(const char *fmt, ...) {
+    char msg[4096];
     va_list ap;
     va_start(ap, fmt);
-    std::vfprintf(stderr, fmt, ap);
-    std::fputc('\n', stderr);
+    std::vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
-    std::fflush(stderr);
+    nxrt::os::debug_write(msg);   // stderr on desktop; stderr + logcat on Android
     nxrt::log_flush();
     // A start-up failure must not run teardown: the NVN back end may be up with its shader preload threads running, and
     // their static destructors abort() inside std::exit.
@@ -267,7 +274,7 @@ static void warn_legacy_saves() {
     }
 }
 
-int main(int argc, char **argv) {
+static int xc3_main_body(int argc, char **argv) {
     std::string exefs, link = "host", entry_mode = "start", logp, programs_file;
     const char *gfxmode = "window";
     int max_seconds = 0;
@@ -305,6 +312,11 @@ int main(int argc, char **argv) {
 
     nxrt::InitOptions opt;
     opt.log_path = logp.empty() ? nullptr : logp.c_str();
+#if defined(__ANDROID__)
+    // ART's sigchain and debuggerd own the fatal-signal handlers, and the default report path beside /proc/self/exe is
+    // not writable. Keep the process's handlers; the runtime log and logcat/tombstones are the diagnostics.
+    opt.crash_handler = false;
+#endif
     if (!nxrt::init(opt)) die("runtime start-up failed (address-space layout)");
     // XC3 uses the Maxwell byte order for block-linear textures, including its 3D colour LUTs.
     if (!nxrt::config_has("nvn", "gob_switch1")) nxrt::config_set("nvn", "gob_switch1", "1");
@@ -621,7 +633,7 @@ int main(int argc, char **argv) {
             const auto t0 = timeout > 0.0f ? clk::now() : clk::time_point{};
             for (int round = 0;; ++round) {
                 for (int i = 0; i < 64; ++i) {
-                    _mm_pause();
+                    nxrt::os::cpu_relax();
                     if (p->load(std::memory_order_relaxed) != 1 && p->exchange(1, std::memory_order_acquire) != 1)
                         return 1;
                 }
@@ -724,3 +736,40 @@ int main(int argc, char **argv) {
     nxrt::shutdown();
     return static_cast<int>(ctx->x[0] & 0xff);
 }
+
+#if defined(__ANDROID__)
+namespace {
+struct AndroidMainCall {
+    int argc;
+    char** argv;
+    int rc;
+};
+
+void* android_main_thread(void* p) {
+    auto* call = static_cast<AndroidMainCall*>(p);
+    call->rc = xc3_main_body(call->argc, call->argv);
+    return nullptr;
+}
+}  // namespace
+
+// SDLActivity's SDLThread is a Java/ART thread with a small stack; the lifted C++ calls recurse on the host stack, which
+// the desktop builds size to 64 MiB. Run the whole boot (including SDL window/event ownership) on a pthread of that size.
+int main(int argc, char** argv) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        if (pthread_attr_setstacksize(&attr, size_t(64) << 20) == 0) {
+            AndroidMainCall call{argc, argv, 1};
+            pthread_t thread;
+            if (pthread_create(&thread, &attr, android_main_thread, &call) == 0) {
+                pthread_join(thread, nullptr);
+                pthread_attr_destroy(&attr);
+                return call.rc;
+            }
+        }
+        pthread_attr_destroy(&attr);
+    }
+    return xc3_main_body(argc, argv);
+}
+#else
+int main(int argc, char** argv) { return xc3_main_body(argc, argv); }
+#endif

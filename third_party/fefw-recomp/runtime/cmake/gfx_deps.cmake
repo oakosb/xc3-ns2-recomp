@@ -54,13 +54,35 @@ FetchContent_Declare(zstd
 # NXRT_SYSTEM_SDL3 (default on Linux): SDL3::SDL3-static is an INTERFACE target on the system SDL3 (pkg-config, sdl3 >= 3.2;
 # the runtime only uses the stable SDL3 API) and the sdl3 source is not fetched. The other pins still come from
 # FetchContent (-DFETCHCONTENT_SOURCE_DIR_<NAME>=... points them at an existing checkout).
-if(NOT WIN32 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(ANDROID)
+    # Android is hosted by SDL's SDLActivity: libSDL3.so is loaded by the Java side first and its native glue then calls
+    # SDL_main in libmain.so. The runtime must use that same shared library (a second, static SDL3 inside libmain.so would
+    # have no Android activity state), so android/build_deps.sh builds and installs SDL3 here before this configure.
+    set(NXRT_ANDROID_SDL3_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/android-deps/sysroot" CACHE PATH
+        "Android dependency sysroot built by android/build_deps.sh (include/, lib/libSDL3.so)")
+    # NO_CMAKE_FIND_ROOT_PATH: the Android toolchain re-roots find_* under its sysroot; this is a host-built prefix.
+    find_path(NXRT_ANDROID_SDL3_INCLUDE_DIR SDL3/SDL.h PATHS "${NXRT_ANDROID_SDL3_ROOT}/include" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    find_library(NXRT_ANDROID_SDL3_LIBRARY NAMES SDL3 PATHS "${NXRT_ANDROID_SDL3_ROOT}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    if(NOT NXRT_ANDROID_SDL3_INCLUDE_DIR OR NOT NXRT_ANDROID_SDL3_LIBRARY)
+        message(FATAL_ERROR "nxrt: Android SDL3 not found under ${NXRT_ANDROID_SDL3_ROOT} (run android/build_deps.sh first, "
+                            "or set NXRT_ANDROID_SDL3_ROOT to its sysroot)")
+    endif()
+    add_library(SDL3::SDL3-static SHARED IMPORTED)
+    set_target_properties(SDL3::SDL3-static PROPERTIES
+        IMPORTED_LOCATION "${NXRT_ANDROID_SDL3_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${NXRT_ANDROID_SDL3_INCLUDE_DIR}")
+    add_library(SDL3::Headers INTERFACE IMPORTED)
+    target_include_directories(SDL3::Headers INTERFACE "${NXRT_ANDROID_SDL3_INCLUDE_DIR}")
+    message(STATUS "nxrt: Android SDL3 ${NXRT_ANDROID_SDL3_LIBRARY} (shared, from ${NXRT_ANDROID_SDL3_ROOT})")
+elseif(NOT WIN32 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(_nxrt_system_sdl3_default ON)
 else()
     set(_nxrt_system_sdl3_default OFF)
 endif()
 option(NXRT_SYSTEM_SDL3 "Use the system SDL3 (pkg-config sdl3) instead of building the pinned SDL source" ${_nxrt_system_sdl3_default})
-if(NXRT_SYSTEM_SDL3)
+if(ANDROID)
+    # Handled above: SDL3::SDL3-static is the shared library the Android activity loads.
+elseif(NXRT_SYSTEM_SDL3)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(NXRT_SDL3 REQUIRED IMPORTED_TARGET sdl3)
     add_library(SDL3::SDL3-static INTERFACE IMPORTED)

@@ -38,7 +38,12 @@ struct Info {
     const char* short_title = "";           // a short name for file headers (the launcher's ini comment): "Metroid Prime" (empty: product)
     uint64_t program_id = 0;                // the Switch title id
     const char* version = "";               // the game version the hooks were found in: "1.0.0"
-    uint64_t main_base = 0x7100000000ull;   // where main is mapped (the lifter's base for it): hook offsets are relative to this
+    uint64_t main_base =
+#if defined(__ANDROID__)
+        0x4000000000ull;                    // Android lift (see nxrt/memory.h and lift.sh --android)
+#else
+        0x7100000000ull;                    // where main is mapped (the lifter's base for it): hook offsets are relative to this
+#endif
     uint32_t languages = 0;                 // control.nacp SupportedLanguage: bit n = services::Language n (0: American English only)
     Platform platform = Platform::Switch1;  // the console the game targets
     int nvn_api_minor = 30;                 // Switch 2: the NVN2 driver is part of the game's sdk, version 231.<this> (Pokopia 30, SDK 22.2 40);

@@ -11,6 +11,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__ANDROID__)
+// Bionic has no execinfo.h/backtrace(). The NDK ships libunwind, whose _Unwind_Backtrace walks the calling thread.
+#include <unwind.h>
 #else
 #include <execinfo.h>
 #endif
@@ -89,12 +92,31 @@ size_t capture_stack(const os::ThreadContext* ctx, uint64_t* frames, size_t max)
 }
 
 size_t capture_stack_now(uint64_t* frames, size_t max) {
+#if defined(__ANDROID__)
+    if (!frames || max == 0) return 0;
+    struct State {
+        uint64_t* frames;
+        size_t max;
+        size_t n;
+    } state{frames, max, 0};
+    _Unwind_Backtrace(
+        [](struct _Unwind_Context* ctx, void* arg) -> _Unwind_Reason_Code {
+            auto* s = static_cast<State*>(arg);
+            if (s->n >= s->max) return _URC_END_OF_STACK;
+            const uintptr_t ip = _Unwind_GetIP(ctx);
+            if (ip) s->frames[s->n++] = static_cast<uint64_t>(ip);
+            return _URC_NO_REASON;
+        },
+        &state);
+    return state.n;
+#else
     if (!frames || max == 0) return 0;
     void* bt[64];
     const int want = static_cast<int>(max < 64 ? max : 64);
     const int n = backtrace(bt, want);
     for (int i = 0; i < n; ++i) frames[i] = reinterpret_cast<uint64_t>(bt[i]);
     return n > 0 ? static_cast<size_t>(n) : 0;
+#endif
 }
 
 #endif

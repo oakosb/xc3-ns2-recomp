@@ -293,6 +293,9 @@ std::shared_ptr<Service> make_file(std::shared_ptr<fs::VFile> f, const std::stri
                 }
             }
             const uint32_t r = f->write(off, src, size);
+            if (save && file_trace_on() && file_trace_budget())
+                NXLOG_I("fs", "file write %s off=%lld size=%llu -> 0x%x", path.c_str(), (long long)off,
+                        (unsigned long long)size, r);
             if (r) return r;
             if (req.arg<uint32_t>(0) & 1) return f->flush();   // WriteOption flush
             return 0;
@@ -489,7 +492,7 @@ uint64_t ini_settings_object() { return g_ini_settings.load(std::memory_order_re
 uint64_t ini_settings_object2() { return g_ini_settings2.load(std::memory_order_relaxed); }
 
 void note_ini_settings(uint64_t fp, uint64_t ret) {
-    if (ret != 0x71007cd96cULL || !fp || !nxrt::mem::is_mapped(fp + 0x60, 0x20)) return;
+    if (ret != nxrt::mem::kMainBase + 0x7cd96cULL || !fp || !nxrt::mem::is_mapped(fp + 0x60, 0x20)) return;
     // prologue: stp x20, x19, [sp, #0x60] with x29 = sp + 0x10 -> x20 at [x29+0x50], x19 at [x29+0x58]
     uint64_t x20 = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(fp + 0x50));
     uint64_t x19 = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(fp + 0x58));

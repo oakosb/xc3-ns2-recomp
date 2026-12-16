@@ -94,7 +94,13 @@ uint64_t select_alias_base() {
     os::MemoryInfo blocker{};
     if (host_range_free(kAliasBase, kAliasSize, &blocker)) return kAliasBase;
     static constexpr uint64_t kPreferred[] = {
-        0x4000000000ull, 0x3000000000ull, 0x1000000000ull, 0x5000000000ull,
+#if defined(__ANDROID__)
+        0x1800000000ull, 0x1C00000000ull,
+#else
+        0x4000000000ull, 0x3000000000ull,
+        0x1000000000ull,
+        0x5000000000ull,
+#endif
     };
     for (uint64_t cand : kPreferred) {
         if (cand + kAliasSize <= kMainBase && host_range_free(cand, kAliasSize)) {
@@ -106,7 +112,15 @@ uint64_t select_alias_base() {
             return cand;
         }
     }
-    for (uint64_t cand = 0x0800000000ull; cand + kAliasSize <= kMainBase; cand += 0x10000000ull) {
+    // Android's heap/stacks/kernel live at 0x1000000000..0x1600000000 and its modules start at 0x4000000000
+    // (nxrt/memory.h), so its fallback scan uses the gap 0x1800000000..0x4000000000. The desktop scan keeps its original
+    // range, where nothing runtime-owned sits.
+#if defined(__ANDROID__)
+    constexpr uint64_t kFallbackStart = 0x1800000000ull;
+#else
+    constexpr uint64_t kFallbackStart = 0x0800000000ull;
+#endif
+    for (uint64_t cand = kFallbackStart; cand + kAliasSize <= kMainBase; cand += 0x10000000ull) {
         if (host_range_free(cand, kAliasSize)) {
             NXLOG_W(kTag, "alias region %llx (+%llx) blocked on host at %p (+%llx, state 0x%lx, type 0x%lx); using %llx instead",
                     static_cast<unsigned long long>(kAliasBase), static_cast<unsigned long long>(kAliasSize),

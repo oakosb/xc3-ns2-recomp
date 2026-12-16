@@ -497,8 +497,20 @@ bool vm_release(uint64_t addr) {
         set_last_error(kErrorInvalidAddress);
         return false;
     }
-    const uint64_t alloc = it->second.alloc_base;
-    auto res = g_reservations.find(alloc);
+    auto res = g_reservations.end();
+    if (it->second.alloc_base) res = g_reservations.find(it->second.alloc_base);
+    if (res == g_reservations.end()) {
+        // `addr` can be a free record left by a partial vm_decommit that unmapped the first pages of a reservation
+        // (UnmapPhysicalMemory is page granular, MapPhysicalMemory maps 64 KiB granules): the record's alloc_base is 0,
+        // but the reservation table still owns the whole range. Releasing only the free record's extent left the rest of
+        // the memfd mapping in place; on Android that stale mapping then made the movie's MapPhysicalMemory fail with
+        // "range holds other memory" (a 60 KiB leftover at 0x2381091000 of a 64 KiB granule). Find the enclosing entry.
+        auto r = g_reservations.upper_bound(addr);
+        if (r != g_reservations.begin()) {
+            --r;
+            if (r->first <= addr && addr < r->first + r->second) res = r;
+        }
+    }
     if (res == g_reservations.end()) {
         // A view or a mapping this backend did not reserve: unmap exactly the segment's run.
         if (munmap(reinterpret_cast<void*>(it->first), it->second.size) != 0) {

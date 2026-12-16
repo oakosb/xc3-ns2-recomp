@@ -1346,7 +1346,11 @@ void decode_one(Decoder& d) {
             d.film_end_signaled = true;
             player_trace_eos();   // from here no new picture is expected: the dump that follows is the hand-back, or its absence
             movie_adec_film_end();   // the placeholder audio track ends with the picture; the player's finish covers every track
+#if NXRT_HAVE_DAV1D
             if (d.vpx_ok || d.av1) decode_into(d, nullptr, 0, p.pts, out);   // drain
+#else
+            if (d.vpx_ok) decode_into(d, nullptr, 0, p.pts, out);   // drain
+#endif
             d.eos_pending = true;
             NXLOG_I("vcodec", "decoder %u: end of stream after %llu pictures (%zu still queued)", d.id,
                     (unsigned long long)d.pictures, d.pending.size());
@@ -2000,6 +2004,15 @@ VideoCodecStats video_codec_stats() {
 }
 
 #else   // built without libvpx
+
+// The NVN reader, the SVC dispatcher and the thread wakeups call these media predicates even in builds with neither
+// codec (NXRT_HAVE_LIBVPX=0 and NXRT_HAVE_DAV1D=0, e.g. the first Android bring-up build). Keep the no-film behaviour.
+bool media_film_active() { return false; }
+int64_t media_film_video_pts() { return 0; }
+bool media_decoder_has_backlog() { return false; }
+void media_dump_state(const char*) {}
+bool media_film_range_hit(uint64_t, uint64_t) { return false; }
+void media_drain_signals(::Ctx*) {}
 
 bool install_video_codec_hle() {
     static bool logged = false;

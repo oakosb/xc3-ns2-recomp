@@ -74,10 +74,11 @@ Waitable* named_open(Waitable::Kind kind, const char* name, bool* already_existe
     std::string safe;
     for (unsigned char c : leaf) safe.push_back((c > 0x20 && c < 0x7f && std::strchr("/\\:*?\"<>|", c) == nullptr) ? char(c) : '_');
     if (safe.empty()) safe = "object";
-    char dir[64];
-    std::snprintf(dir, sizeof dir, "/tmp/nxrt-%u", static_cast<unsigned>(getuid()));
-    mkdir(dir, 0700);
-    const std::string path = std::string(dir) + "/" + safe + ".lock";
+    // Android app processes cannot create directories under /tmp (untrusted_app); its TMPDIR points at the app cache.
+    // On Linux TMPDIR is normally unset and temp_dir() keeps the old /tmp behaviour.
+    const std::string dir = temp_dir() + "/nxrt-" + std::to_string(static_cast<unsigned>(getuid()));
+    mkdir(dir.c_str(), 0700);
+    const std::string path = dir + "/" + safe + ".lock";
     std::lock_guard<std::mutex> lk(g_named_mu);
     auto it = g_named.find(safe);
     if (it != g_named.end()) {                   // opened again in this process: one lock for all of them

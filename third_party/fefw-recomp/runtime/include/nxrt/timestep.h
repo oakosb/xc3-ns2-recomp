@@ -55,7 +55,12 @@ struct Config {
     double movie_max = 0.5;          // longest delta handed to the movie player in one call (seconds)
     int log_every = 0;
     std::string csv;
-    uint64_t game_base = 0x7100000000ull;
+    uint64_t game_base =
+#if defined(__ANDROID__)
+        0x4000000000ull;
+#else
+        0x7100000000ull;
+#endif
 };
 
 Config load_config();                       // reads [time]

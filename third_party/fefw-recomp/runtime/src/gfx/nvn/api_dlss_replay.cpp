@@ -721,7 +721,13 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     const Region ro = region_of(out, e->output_view, e->has_output_view, p.out_base[0], p.out_base[1], e->out_w, e->out_h);
     if (c.w <= 0 || c.h <= 0 || ro.w <= 0 || ro.h <= 0) return;
     const VkExtent2D in_img{std::max(1u, static_cast<uint32_t>(std::lround(c.w * c.sc))), std::max(1u, static_cast<uint32_t>(std::lround(c.h * c.sc)))};
-    const VkExtent2D out_img{std::max(1u, static_cast<uint32_t>(std::lround(ro.w * ro.sc))), std::max(1u, static_cast<uint32_t>(std::lround(ro.h * ro.sc)))};
+    // The network names its output in output pixels (1920x1080 here). When the output texture is a scaled display target
+    // (handheld XC3: base 3840x2160 with a 0.5 attachment scale, image extent 1920x1080), multiplying that region by the
+    // scale gave 960x540: the temporal upscaler then produced half the picture and blit_out filled only its top-left
+    // quarter. The result must fill the texture's actual (scaled) extent, capped to the network's own output size.
+    const VkExtent3D oie = gpu::tex_image_extent(out, ro.level);
+    const VkExtent2D out_img{std::max(1u, std::min<uint32_t>(static_cast<uint32_t>(std::max(0, e->out_w)), oie.width)),
+                             std::max(1u, std::min<uint32_t>(static_cast<uint32_t>(std::max(0, e->out_h)), oie.height))};
 
     NetGpu& n = *net_gpu(net);
     History& h = n.hist;

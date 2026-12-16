@@ -1,0 +1,94 @@
+# Scars of War (Prologue, two tiles right of the first): play it and take a shot every 10
+# frames from the play press, to find the first cutscene frame (30 fps lock).
+@frame 1000
+press A for 8
+@frame 1025
+press A for 8
+@frame 1100
+press A for 8
+@frame 1150
+press DOWN for 8
+@frame 1175
+press DOWN for 8
+@frame 1200
+press A for 8
+@frame 1400
+press A for 8
+@frame 1500
+press RIGHT for 8
+@frame 1550
+press RIGHT for 8
+@frame 1750
+@shot sel
+@frame 1850
+press A for 8
+@frame 1900
+@shot 01900
+@frame 1930
+@shot 01930
+@frame 1960
+@shot 01960
+@frame 1990
+@shot 01990
+@frame 2020
+@shot 02020
+@frame 2050
+@shot 02050
+@frame 2080
+@shot 02080
+@frame 2110
+@shot 02110
+@frame 2140
+@shot 02140
+@frame 2170
+@shot 02170
+@frame 2200
+@shot 02200
+@frame 2230
+@shot 02230
+@frame 2260
+@shot 02260
+@frame 2290
+@shot 02290
+@frame 2320
+@shot 02320
+@frame 2350
+@shot 02350
+@frame 2380
+@shot 02380
+@frame 2410
+@shot 02410
+@frame 2440
+@shot 02440
+@frame 2470
+@shot 02470
+@frame 2500
+@shot 02500
+@frame 2530
+@shot 02530
+@frame 2560
+@shot 02560
+@frame 2590
+@shot 02590
+@frame 2620
+@shot 02620
+@frame 2650
+@shot 02650
+@frame 2680
+@shot 02680
+@frame 2710
+@shot 02710
+@frame 2740
+@shot 02740
+@frame 2770
+@shot 02770
+@frame 2800
+@shot 02800
+@frame 2830
+@shot 02830
+@frame 2860
+@shot 02860
+@frame 2890
+@shot 02890
+@frame 3000
+@pass

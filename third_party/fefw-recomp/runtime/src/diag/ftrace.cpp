@@ -51,8 +51,15 @@ size_t g_threads_written = 0;
 bool g_started = false;
 thread_local int t_index = -1;
 
-// The timestamp counter (x86: RDTSC). Both compilers on every platform have this builtin.
-inline uint64_t rdtsc() { return __builtin_ia32_rdtsc(); }
+// The timestamp counter (x86: RDTSC). ARM hosts have no architectural cycle counter exposed here; qpc_ns is monotonic
+// nanoseconds and tsc_per_ns() calibrates to 1, which keeps the sampler's CPU-ms arithmetic right.
+inline uint64_t rdtsc() {
+#if defined(__x86_64__) || defined(__i386__)
+    return __builtin_ia32_rdtsc();
+#else
+    return static_cast<uint64_t>(os::qpc_ns());
+#endif
+}
 
 int thread_index() {
     if (t_index >= 0) return t_index;

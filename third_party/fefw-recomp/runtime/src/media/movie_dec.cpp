@@ -36,7 +36,7 @@ namespace {
 #define RET(v) (c->x[0] = static_cast<uint64_t>(v))
 
 constexpr const char* kTag = "movie.dec";
-constexpr uint64_t kSubsdk0 = 0x7600000000ull;
+constexpr uint64_t kSubsdk0 = nxrt::mem::kSubsdk0Base;
 constexpr uint32_t kOk = 0, kNoInput = 0x1011, kNoOutput = 0x100e, kBadArg = 0x100b;
 constexpr size_t kInSlots = 4, kInCap = 4u << 20, kOutSlots = 16;
 constexpr uint64_t kBufData = 0x00, kBufSize = 0x08, kBufFilled = 0x10, kBufTime = 0x18, kBufFlags = 0x20;

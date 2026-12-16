@@ -106,11 +106,19 @@ ModuleRef module_of(uint64_t addr) {
 // name. Only for a value that came from the loader: the caller of symbols_load_image_map[_text] may pass either an address
 // inside the module or such a handle, and this tells the two apart without ever treating an address as a handle.
 bool loader_handle_module(uint64_t h, ModuleRef& out) {
+#if defined(__ANDROID__)
+    // Bionic has no dlinfo(RTLD_DI_LINKMAP). Loader-handle callers fall back to an address (module_of); a bare handle
+    // cannot be resolved here, which only leaves that module without a linker-map symbol table.
+    (void)h;
+    (void)out;
+    return false;
+#else
     struct link_map* map = nullptr;
     if (dlinfo(reinterpret_cast<void*>(static_cast<uintptr_t>(h)), RTLD_DI_LINKMAP, &map) != 0 || !map || !map->l_addr) return false;
     out.base = reinterpret_cast<uintptr_t>(map->l_addr);
     out.path = map->l_name ? map->l_name : "";
     return true;
+#endif
 }
 // The module this code is linked into: the main executable, unless the runtime is a library of its own (the release split).
 ModuleRef main_module() { return module_of(reinterpret_cast<uintptr_t>(&symbols_lookup)); }
@@ -806,4 +814,3 @@ std::string symbols_describe(uint64_t host_addr) {
 }
 
 }  // namespace nxrt
-

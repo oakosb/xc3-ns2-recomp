@@ -1,0 +1,73 @@
+# Robust, save-independent navigation: B spam over the whole start-up notice window
+# (B is inert on the title menu), clamp the cursor to the top with UP, then step DOWN.
+# K_DOWN below is the only save-dependent number (3 = EVENT THEATER when the cursor
+# would otherwise start on CONTINUE with NEW GAME+ absent).
+@frame 900
+press B for 6
+@frame 950
+press B for 6
+@frame 1000
+press B for 6
+@frame 1050
+press B for 6
+@frame 1100
+press B for 6
+@frame 1150
+press B for 6
+@frame 1200
+press B for 6
+@frame 1250
+press B for 6
+@frame 1300
+press B for 6
+@frame 1350
+press B for 6
+@frame 1400
+press B for 6
+@frame 1450
+press B for 6
+@frame 1500
+press B for 6
+@frame 1600
+press UP for 6
+@frame 1625
+press UP for 6
+@frame 1650
+press UP for 6
+@frame 1675
+press UP for 6
+@frame 1700
+press UP for 6
+@frame 1725
+press UP for 6
+@frame 1750
+press UP for 6
+@frame 1775
+press UP for 6
+@frame 1850
+@shot 00-menu
+@frame 1900
+press DOWN for 6
+@frame 1925
+press DOWN for 6
+@frame 1950
+press DOWN for 6
+@frame 2000
+@shot 01-after-down
+@frame 2050
+press A for 6
+@frame 2400
+@shot 02-screen
+@frame 2600
+press A for 6
+@frame 3000
+@shot 03-after-select
+@frame 3200
+press A for 6
+@frame 3450
+@shot 04-playing-a
+@frame 3750
+@shot 05-playing-b
+@frame 3950
+@shot 06-end
+@pass

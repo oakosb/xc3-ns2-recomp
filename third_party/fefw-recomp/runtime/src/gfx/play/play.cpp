@@ -889,6 +889,7 @@ void handle_event(const input::Event& e, uint64_t now) {
 // Reads every open pad, merges them (buttons OR, the stick with the larger deflection wins) and publishes the result to the source.
 void poll_pads(uint64_t now) {
     G& st = g();
+    { static bool once = false; if (!once) { once = true; NXLOG_I("play", "poll_pads: first call"); } }
     PadFrame pf;
     input::GamepadInfo infos[8];
     const size_t n = input::gamepad_list(infos, 8);
@@ -919,6 +920,14 @@ void poll_pads(uint64_t now) {
                     static_cast<int>(ps), static_cast<int>(infos[i].kind), static_cast<int>(st.settings.prompts.confirm));
         }
         map_pad(raw, st.settings.pad, &tmp, swap_ab);
+        if (nxrt::config_get_bool("play", "input_log", false)) {
+            static uint64_t last_raw[8] = {}, last_map[8] = {};
+            if (raw.buttons != last_raw[i] || tmp.buttons != last_map[i]) {
+                last_raw[i] = raw.buttons; last_map[i] = tmp.buttons;
+                NXLOG_I("play", "pad %u: sdl buttons 0x%llx raw joystick 0x%x mapped npad 0x%llx", infos[i].id,
+                        static_cast<unsigned long long>(raw.buttons), raw.raw_buttons, static_cast<unsigned long long>(tmp.buttons));
+            }
+        }
         {   // a pressed button or a stick well off centre makes this the pad the prompts follow
             auto off_centre = [](hid::StickValue v) { return static_cast<int64_t>(v.x) * v.x + static_cast<int64_t>(v.y) * v.y > 20000ll * 20000ll; };
             if (tmp.buttons != 0 || off_centre(tmp.left) || off_centre(tmp.right)) {
@@ -969,6 +978,26 @@ void poll_pads(uint64_t now) {
         pf.left = hid::StickValue{};
         pf.right = hid::StickValue{};
     }
+    if (nxrt::config_get_bool("play", "input_log", false)) {
+        static int last_blocks = -1;
+        const int b = (st.overlay && st.overlay->blocks_game()) ? 1 : 0;
+        if (b != last_blocks) { last_blocks = b; NXLOG_I("play", "overlay blocks_game = %d", b); }
+    }
+#if defined(__ANDROID__)
+    {   // debug input injection from the writable run directory: touch press_a to hold the guest A button for a few frames
+        static int hold = 0;
+        static uint64_t next_check = 0;
+        if (now >= next_check) {
+            next_check = now + 100000000ull;
+            const char* wd = std::getenv("XC3_WORKDIR");
+            if (wd && *wd) {
+                const std::string f = std::string(wd) + "/press_a";
+                if (os::file_exists(f.c_str()) && os::file_delete(f.c_str())) { hold = 8; NXLOG_I("play", "debug press_a: injecting A for 8 frames"); }
+            }
+        }
+        if (hold > 0) { pf.buttons |= hid::btn(hid::kBtnA); --hold; }
+    }
+#endif
     st.source_owner->set_pad(pf);
 }
 
@@ -1022,6 +1051,7 @@ void apply_pending_settings(uint64_t now) {
 
 int update_hook(::Ctx*, uint64_t, void*) {
     G& st = g();
+    { static bool once = false; if (!once) { once = true; NXLOG_I("play", "update_hook: first call"); } }
     ft::mark("main.update");
     struct InUpdate {
         InUpdate() { t_in_update = true; }

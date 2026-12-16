@@ -184,6 +184,7 @@ void* thread_trampoline(void* p) {
     Thread::Fn fn = h->fn;
     void* arg = h->arg;
     t_thread_rec = r;
+    install_fault_signals();   // handlers are process-wide; unblock SIGUSR1/SIGUSR2 inherited from the creator
     r->pthread = pthread_self();
     r->tid.store(current_tid(), std::memory_order_release);
     {

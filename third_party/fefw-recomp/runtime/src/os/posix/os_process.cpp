@@ -14,6 +14,9 @@
 #include <sys/random.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
 #endif
@@ -369,13 +372,22 @@ uint64_t image_base() {
     // executables export their symbols), else the first link map entry, which is the executable.
     Dl_info info;
     if (dladdr(reinterpret_cast<void*>(&image_base), &info) && info.dli_fbase) return uint64_t(info.dli_fbase);
+#if !defined(__ANDROID__)
     void* main = dlopen(nullptr, RTLD_NOW);
     struct link_map* lm = nullptr;
     if (main && dlinfo(main, RTLD_DI_LINKMAP, &lm) == 0 && lm) return uint64_t(lm->l_addr);
+#endif
+    // Android: the game code lives in libmain.so, whose dladdr base was returned above. Bionic has no dlinfo/link_map.
     return 0;
 }
 
 std::string executable_path() {
+#if defined(__ANDROID__)
+    // /proc/self/exe is the zygote's /system/bin/app_process64 on Android. The game/runtime code is in libmain.so; its
+    // dladdr path is the meaningful "program" location (directories beside it are on the app's read-only lib dir).
+    Dl_info info;
+    if (dladdr(reinterpret_cast<void*>(&executable_path), &info) && info.dli_fname && *info.dli_fname) return info.dli_fname;
+#endif
     char buf[4096];
     const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
     if (n <= 0) return std::string();
@@ -454,14 +466,20 @@ bool random_bytes(void* out, size_t n) {
 void debug_write(const char* utf8) {
     if (!utf8) return;
     const size_t n = std::strlen(utf8);
+#if defined(__ANDROID__)
+    // ADB logcat is the only console an Android app has; keep the stderr write for adb shell runs as well.
+    __android_log_write(ANDROID_LOG_INFO, "nxrt", utf8);
+#endif
     if (n) ::write(2, utf8, n);
     if (!n || utf8[n - 1] != '\n') ::write(2, "\n", 1);
 }
 
 int message_box(const char* utf8_text, const char* utf8_caption) {
     // No desktop message box from the runtime: the message goes to stderr (the log mirrors it).
-    std::fprintf(stderr, "%s%s%s\n", utf8_caption && *utf8_caption ? utf8_caption : "", utf8_caption && *utf8_caption ? ": " : "", utf8_text ? utf8_text : "");
-    std::fflush(stderr);
+    char line[2048];
+    std::snprintf(line, sizeof line, "%s%s%s", utf8_caption && *utf8_caption ? utf8_caption : "",
+                  utf8_caption && *utf8_caption ? ": " : "", utf8_text ? utf8_text : "");
+    debug_write(line);
     return 1;
 }
 

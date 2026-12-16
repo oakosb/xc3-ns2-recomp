@@ -90,7 +90,7 @@ uint64_t call_original(::Ctx* c, uint64_t fn) {
     return r;
 }
 
-bool from_main(uint64_t lr) { return lr >= 0x7100000000ull && lr < 0x7180000000ull; }
+bool from_main(uint64_t lr) { return lr >= nxrt::mem::kMainBase && lr < nxrt::mem::kMainBase + 0x8000000ull; }
 // main's own data lives at 0x7100...-0x7102...: its 5 ms timer is there and would otherwise log twice per tick. The player's
 // timer events are guest heap objects.
 bool heap_address(uint64_t a) { return a >= 0x2c00000000ull && a < 0x4000000000ull; }
@@ -261,7 +261,7 @@ void wait_timer(::Ctx* c) {   // (TimerEventType*): blocks until the timer fires
     const uint64_t t = A(0), lr = c->x[30];
     const uint64_t fn = fn_wait();
     if (!fn) return;
-    const bool log = g_on && !(t >= 0x7100000000ull && t < 0x7200000000ull) && seen(g_holder_seen, t ^ 2, 20);
+    const bool log = g_on && !(t >= nxrt::mem::kMainBase && t < nxrt::mem::kMainBase + 0x10000000ull) && seen(g_holder_seen, t ^ 2, 20);
     if (log) NXLOG_I(kTag, "timer wait: 0x%llx, lr 0x%llx", t, lr);
     call_original(c, fn);
     if (log) NXLOG_I(kTag, "timer wait: 0x%llx returned", t);
@@ -334,7 +334,7 @@ void frame_buffer(::Ctx* c) {   // (VideoFrame*, void** data, size_t* size): doe
 void sleep_thread(::Ctx* c) {   // (TimeSpan ns): how long the player's pacing sleeps, and from where
     const int64_t ns = static_cast<int64_t>(A(0)), lr = static_cast<int64_t>(c->x[30]);
     const uint64_t fn = fn_sleep();
-    const bool in_player = lr >= 0x7100710000ll && lr < 0x7100730000ll;   // the movie player's own code in main
+    const bool in_player = lr >= nxrt::mem::kMainBase + 0x710000ll && lr < nxrt::mem::kMainBase + 0x730000ll;   // the movie player's own code in main
     if (fn && g_on && in_player && ns >= 1000000 && seen(g_any_seen, 0x3000, 80))
         NXLOG_I(kTag, "SleepThread(%lld ns) at lr 0x%llx", (long long)ns, (unsigned long long)lr);
     if (fn) call_original(c, fn);

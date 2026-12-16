@@ -235,6 +235,9 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
     if (g_to_stderr && (g_stderr_all || li <= static_cast<int>(LogLevel::Warn))) {
         std::fprintf(stderr, "%s\n", line.c_str());
     }
+#if defined(__ANDROID__)
+    if (li <= static_cast<int>(LogLevel::Warn)) os::debug_write(line.c_str());
+#endif
     if (g_sink) g_sink(l, line.c_str(), g_sink_user);
 }
 

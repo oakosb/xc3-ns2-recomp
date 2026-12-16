@@ -48,6 +48,9 @@ pipeline_cache.bin
 pipeline_keys.bin
 shader_order.txt
 
+# ---- game captures: screenshots of the title, movies and gameplay are game imagery and stay local ----
+screenshots/
+**/screenshots/
 # ---- 杂项 ----
 *.bak-*
 *.orig

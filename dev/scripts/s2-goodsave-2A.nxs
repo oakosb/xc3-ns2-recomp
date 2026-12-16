@@ -1,0 +1,26 @@
+# Early save: its title menu is up earlier, so only the first two notices need A.
+@frame 1000
+press A for 8
+@frame 1050
+press A for 8
+@frame 1150
+press DOWN for 8
+@frame 1175
+press DOWN for 8
+@frame 1200
+press A for 8
+@frame 2100
+@shot 01-grid
+@frame 2300
+press A for 8
+@frame 2700
+@shot 02-after-select
+@frame 2900
+press A for 8
+@frame 3150
+@shot 03-playing-a
+@frame 3450
+@shot 04-playing-b
+@frame 3650
+@shot 05-end
+@pass

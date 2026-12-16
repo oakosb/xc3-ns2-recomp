@@ -10,6 +10,7 @@ Both **native Linux (ELF)** and **Windows x86-64 (PE, via llvm-mingw)** build fr
 
 * **Linux native (`build/native/xc3_boot`)**: playable through title screen, FMV cutscenes (A/V synced), prologue (including Chain Attacks), open-world gameplay (**Everblight Plain** / **Millick Meadows**), save/load, and **Future Redeemed** DLC launch.
 * **Windows cross-build (`build/mingw/xc3_boot.exe`)**: compiles and links cleanly with `llvm-mingw`, maps all seven modules, and boots under Wine.
+* **Android ARM64 (PowerVR, experimental)**: boots through title, NEW GAME, the 4K VP9 opening movie and the opening in-engine cutscene with full-colour 3D; see [android/README.md](android/README.md). Needs a PowerVR-aware lift, a full SPIR-V cache and the exposure shader patch there. **Handheld mode** (`NXRT_AM_OPERATION_MODE=handheld`, the 1080p panel) now renders with the game's own dynamic resolution — the console's handheld path — and holds ~9 fps in the opening and ~19-23 fps in the field in this mode; docked is still pinned to the `performance` 960x540 scene (~6-7.5 fps opening/movie, ~17-25 fps menus).
 * **Graphics & Upscaling**:
   * Full Vulkan NVN2 replay including GS stream-out (`VS -> GS -> XFB`) particles, 6-target pipelines, `earlyz_fs = auto`, and `mirror_capture` + `present_ahead`.
   * Built-in **TAAU** (with box-normalized clip rejection & MV-edge ghosting suppression), **FSR 3**, and **DLSS** (NVIDIA).
@@ -33,6 +34,12 @@ Both **native Linux (ELF)** and **Windows x86-64 (PE, via llvm-mingw)** build fr
 ```
 
 `install.sh` checks prerequisites, clones and patches `third_party/nxrecomp` (`0001..0005`), validates your Switch 2 Edition dump, lifts all 7 NSO modules, builds `build/native/xc3_boot`, prepares the Vulkan shader cache, and optionally builds the **Tauri 2 GUI launcher** (`build/xc3-launcher`) + Linux desktop entry.
+
+## Android (experimental)
+
+The ARM64 / PowerVR port lives in `android/`. Build with `./lift.sh --android`, `./android/build_deps.sh`,
+`./build.sh android` and `./android/build_apk.sh`; device data, the required exposure shader patch and the PowerVR
+workarounds are documented in **[android/README.md](android/README.md)**.
 
 ## Manual Commands
 

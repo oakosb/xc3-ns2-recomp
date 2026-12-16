@@ -6,6 +6,7 @@
 #   ./build.sh native       # Linux ELF:   build/native/xc3_boot
 #   ./build.sh mingw        # Windows PE: build/mingw/xc3_boot.exe   (llvm-mingw; start with ./run.sh mingw)
 #   ./build.sh --mingw      # the same
+#   ./build.sh android      # Android arm64: build/android/libmain.so + xc3_boot (see android/README.md)
 #   ./build.sh tests        # build the test executables of the flavour and run them with ctest
 #
 # Options (anywhere in the argument list):
@@ -17,7 +18,8 @@
 #
 # The lifted code (build/lift) is NOT produced here: it is lifted from the game's own ExeFS by nxrecomp
 # (third_party/nxrecomp) and is not part of the repository. This script compiles build/lift/<module>/*.cpp with the flags
-# nxrecomp's own CMake uses for lifted code.
+# nxrecomp's own CMake uses for lifted code. `build.sh android` delegates to android/build.sh and uses a separate lift at
+# Android-safe low bases (build/lift-android, made by ./lift.sh --android); the native/mingw builds are unchanged.
 #
 # The dependency sources (Vulkan-Headers, volk, VMA, imgui, zstd, SDL3) are not downloaded: the pins of the runtime's CMake are
 # pointed at an existing source cache (default build/deps-src; override with NXRT_DEPS_CACHE=<dir> holding <name>-src),
@@ -50,7 +52,7 @@ while [ $# -gt 0 ]; do
     a="$1"
     shift
     case "$a" in
-        native|mingw|--mingw) FLAVOUR="${a#--}" ;;
+        native|mingw|--mingw|android) FLAVOUR="${a#--}" ;;
         tests)                RUN_TESTS=1 ;;
         help|-h|--help)       usage; exit 0 ;;
         --rebuild)            REBUILD=1 ;;
@@ -64,6 +66,15 @@ while [ $# -gt 0 ]; do
 done
 case "$JOBS" in ''|*[!0-9]*) die "--jobs needs a number (got '$JOBS')" ;; esac
 [ "$JOBS" -ge 1 ] || die "--jobs must be at least 1"
+
+if [ "$FLAVOUR" = "android" ]; then
+    android_args=(--jobs "$JOBS")
+    [ "$REBUILD" = 1 ] && android_args+=(--rebuild)
+    [ "$RUNTIME_ONLY" = 1 ] && android_args+=(--runtime-only)
+    [ "$SKIP_LIFT" = 1 ] && android_args+=(--skip-lift)
+    [ "$CONFIG_ONLY" = 1 ] && android_args+=(--config-only)
+    exec bash "$PROJECT/android/build.sh" "${android_args[@]}"
+fi
 
 if [ "$FLAVOUR" = "mingw" ]; then
     RT_BUILD="$BUILD/mingw"

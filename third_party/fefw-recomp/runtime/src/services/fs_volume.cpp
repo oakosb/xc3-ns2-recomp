@@ -588,9 +588,10 @@ uint32_t Volume::commit() {
     if (read_only_) return 0;
     Impl& s = *p_;
     std::lock_guard<std::mutex> lk(s.mu);
+    NXLOG_I("fs", "commit begin %s (tomb %zu)", to_u8(s.root).c_str(), s.tomb.size());
     RootLock lock(to_u8(s.root));
     std::error_code ec;
-    if (s.tomb.empty() && !stdfs::exists(s.work, ec)) return 0;
+    if (s.tomb.empty() && !stdfs::exists(s.work, ec)) { NXLOG_I("fs", "commit %s: nothing to do", to_u8(s.root).c_str()); return 0; }
 
     // Phase 1: flush the changed files, write the change list, make it the decided marker with one rename.
     std::string body = "W " + to_u8(s.work) + "\nR " + to_u8(s.root) + "\n";
@@ -638,7 +639,8 @@ uint32_t Volume::commit() {
             h.close();
         }
     }
-    if (!os::file_move_replace(to_u8(s.journal_file), to_u8(s.marker))) return rc::kGenericFailure;
+    if (!os::file_move_replace(to_u8(s.journal_file), to_u8(s.marker))) { NXLOG_E("fs", "commit %s: marker rename failed", to_u8(s.root).c_str()); return rc::kGenericFailure; }
+    NXLOG_I("fs", "commit %s: decided, %d changes", to_u8(s.root).c_str(), changes);
     if (g_crash_point == 1) return rc::kGenericFailure;   // decided, nothing applied
 
     // Phase 2: apply. A crash in here is repaired by the next recover().

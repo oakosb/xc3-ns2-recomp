@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "hid_shm.h"
+#include "nxrt/atomic_ref.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/game.h"
 #include "nxrt/module.h"
@@ -190,12 +191,12 @@ void ring_push(Ring<T>* r, T value) {
     const uint64_t n = r->entries[r->index].sampling / 2 + 1;
     set_sampling(value, n);
     const uint64_t next = (r->index + 1) % kRingEntries;
-    std::atomic_ref<uint64_t> seq(r->entries[next].sampling);
+    nxrt::atomic_ref<uint64_t> seq(r->entries[next].sampling);
     seq.store(2 * n - 1, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
     r->entries[next].state = value;
     seq.store(2 * n, std::memory_order_release);
-    std::atomic_ref<uint64_t>(r->index).store(next, std::memory_order_release);
+    nxrt::atomic_ref<uint64_t>(r->index).store(next, std::memory_order_release);
     if (r->count < kRingMaxCount) r->count++;
 }
 

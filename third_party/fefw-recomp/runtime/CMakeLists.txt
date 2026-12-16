@@ -44,6 +44,11 @@ else()
     add_compile_options(-Wall -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unknown-pragmas -Wno-cast-function-type
                         -Wno-deprecated-declarations -Wno-invalid-offsetof -fno-strict-aliasing)
     add_compile_definitions(_GNU_SOURCE)
+    if(ANDROID)
+        # The NDK adds -Werror=format-security on top of the project's warning flags; the generic tracing lambda in
+        # tt_core.cpp forwards a runtime format string (safe: its arguments are the matching variadic pack).
+        add_compile_options(-Wno-error=format-security)
+    endif()
 endif()
 
 option(NXRT_BUILD_GFX "Build the graphics shell (SDL3 + Vulkan + NVN front end, src/gfx, cmake/gfx.cmake)" ON)

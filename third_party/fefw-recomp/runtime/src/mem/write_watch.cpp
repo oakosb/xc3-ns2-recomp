@@ -513,8 +513,11 @@ bool in_alias_window(uint64_t start, uint64_t end) {
 Region* region_create(uint64_t addr, uint64_t size) {
     if (!size) return nullptr;
     const uint64_t start = addr & ~(kPage - 1), end = (addr + size + kPage - 1) & ~(kPage - 1);
-    const bool vamm = vamm_watch_on() && in_alias_window(start, end);
-    if (!vamm && (!heap_exists() || start < kHeapBase || end > kHeapBase + heap_reserved())) return nullptr;
+    const bool in_alias = in_alias_window(start, end);
+    const bool vamm = vamm_watch_on() && in_alias;
+    // With vamm_write_watch=0 an alias-window region may still be tracked by page protection (the fallback for hosts whose
+    // userfaultfd/pagemap write watch is unavailable, e.g. Android apps): arm() queries the pages and mprotects them read-only.
+    if (!vamm && !in_alias && (!heap_exists() || start < kHeapBase || end > kHeapBase + heap_reserved())) return nullptr;
     auto r = std::make_unique<Region>();
     r->vamm = vamm;
     r->base = start;

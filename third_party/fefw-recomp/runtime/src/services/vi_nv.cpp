@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/game.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nxrt/services_api.h"
@@ -131,8 +132,11 @@ bool display_from_raw(const ipc::Request& r, uint64_t* id) {
 
 // The docked and handheld resolutions (amctl::docked). The "Default" display always reports 1080p (Switchbrew Display_services).
 void display_size(uint32_t* w, uint32_t* h) {
-    *w = amctl::docked() ? 1920 : 1280;
-    *h = amctl::docked() ? 1080 : 720;
+    // Switch 2 handheld is a 1080p panel; only Switch 1 handheld is 720p. Keep this in step with am::default_resolution.
+    const bool ns2 = nxrt::game::info().platform == nxrt::game::Platform::Switch2;
+    const bool docked = amctl::docked();
+    *w = docked || ns2 ? 1920 : 1280;
+    *h = docked || ns2 ? 1080 : 720;
 }
 
 struct Layer {

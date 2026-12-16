@@ -57,6 +57,9 @@ ThreadRec* thread_rec() {
     // The calling thread's record. A thread made by Thread::start has it from its trampoline; any other thread
     // (the main thread, SDL's and the runtime's std::threads) gets one on demand. One record per thread.
     if (ThreadRec* r = t_thread_rec) return r;
+    // Android app threads start with SIGUSR1 blocked; install the process handlers and unblock the suspend signals before
+    // this foreign thread can be suspended. Safe when called again: install_fault_signals is std::call_once.
+    install_fault_signals();
     (void)t_rec_key;                                 // makes sure the exit hook exists for this thread
     reap_dead_recs();
     auto* r = new ThreadRec();
@@ -226,7 +229,13 @@ uint64_t set_affinity_of(ThreadRec* r, uint64_t mask) {
         return 0;
     }
     const uint64_t prev = r->affinity ? r->affinity : affinity_of(r);   // what was in effect before this call
+    // Bionic has no pthread_{set,get}affinity_np. sched_setaffinity/sched_getaffinity accept a kernel tid, which the
+    // record already carries, and cover the same per-thread CPU mask.
+#if defined(__ANDROID__)
+    if (sched_setaffinity(pid_t(r->tid.load(std::memory_order_relaxed)), sizeof set, &set) != 0) {
+#else
     if (pthread_setaffinity_np(r->pthread, sizeof set, &set) != 0) {
+#endif
         set_error_from_errno(errno);
         return 0;
     }
@@ -237,7 +246,11 @@ uint64_t set_affinity_of(ThreadRec* r, uint64_t mask) {
 uint64_t affinity_of(ThreadRec* r) {
     cpu_set_t set;
     CPU_ZERO(&set);
+#if defined(__ANDROID__)
+    if (sched_getaffinity(pid_t(r->tid.load(std::memory_order_relaxed)), sizeof set, &set) != 0) return 0;
+#else
     if (pthread_getaffinity_np(r->pthread, sizeof set, &set) != 0) return 0;
+#endif
     return mask_of(set);
 }
 

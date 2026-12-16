@@ -84,7 +84,9 @@ static bool uffd_init() {
     probe.end = 0;
     probe.category_mask = PAGE_IS_WRITTEN;
     probe.return_mask = PAGE_IS_WRITTEN;
-    if (ioctl(pm, PAGEMAP_SCAN, &probe) < 0 && (errno == ENOTTY || errno == ENOSYS || errno == EOPNOTSUPP)) {
+    // Android's app policy denies ioctl() on /proc/self/pagemap with EACCES: any probe failure means this backend is
+    // unusable here, not a reason to enable it and discover the denial page by page.
+    if (ioctl(pm, PAGEMAP_SCAN, &probe) < 0) {
         close(pm);
         close(fd);
         g_uffd_state.store(-1, std::memory_order_release);
@@ -284,7 +286,7 @@ static bool range_dirty_mask(uint64_t lo, uint64_t hi, std::vector<uint64_t>& wo
     words.assign(pages / 64 + 1, 0);
     static thread_local std::vector<uint64_t> entries;
     entries.resize(pages);
-    const off_t off = static_cast<off_t>((lo / 4096ull) * 8);
+    const off_t off = static_cast<off_t>((lo / ps) * 8);
     size_t got = 0;
     while (got < pages) {
         const ssize_t n = pread(g_pagemap_fd, entries.data() + got, (pages - got) * sizeof(uint64_t), off + static_cast<off_t>(got * 8));

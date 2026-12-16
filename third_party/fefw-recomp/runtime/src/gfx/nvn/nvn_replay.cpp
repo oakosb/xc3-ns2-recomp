@@ -1038,8 +1038,16 @@ void xfb_end_in_pass() {
         cbufs[i] = cbuf;
         offs[i] = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes + static_cast<VkDeviceSize>(i) * 8;
     }
+    // PowerVR (IMG D-Series) crashes in vkCmdEndRenderingKHR after vkCmdEndTransformFeedbackEXT when a counter buffer is given
+    // (tests, 2026-12): end without counter buffers on Android; the host-side counter contents are then not authoritative, but the
+    // stream-out itself renders. Desktop keeps the counters.
+#if defined(__ANDROID__)
+    (void)cnt; (void)cbufs; (void)offs;
+    vkCmdEndTransformFeedbackEXT(F->cb, 0, 0, nullptr, nullptr);
+#else
     if (cnt) vkCmdEndTransformFeedbackEXT(F->cb, 0, cnt, cbufs, offs);
     else vkCmdEndTransformFeedbackEXT(F->cb, 0, 0, nullptr, nullptr);
+#endif
     g_xfb_began = false;
     g_xfb_have_counter = true;
     g_xfb_slot_written[g_xfb_cur] = true;
@@ -1085,6 +1093,12 @@ bool end_pass(bool to_pass = false, int why = kEpOther) {
     if (g_intel_pass_q_open) {
         vkCmdEndQuery(F->cb, g_intel_occ_pool[g_intel_occ_slot], g_intel_pass_q);
         g_intel_pass_q_open = false;
+    }
+    {
+        static const bool pass_log2 = nxrt::config_get_bool("nvn", "pass_log", false);
+        if (pass_log2)
+            NXLOG_I("nvn.pass", "end %ux%u ncolor=%u depth=%d stencil=%d draws=%u xfb=%d why=%d", P.extent.width, P.extent.height,
+                    P.ncolor, static_cast<int>(P.depth_fmt), P.has_stencil ? 1 : 0, g_pass_draws, g_xfb_began ? 1 : 0, why);
     }
     vkCmdEndRendering(F->cb);
     P.open = false;
@@ -1470,6 +1484,11 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         ri.pDepthAttachment = &depth;
         if (P.has_stencil) ri.pStencilAttachment = &stencil;
     }
+    static const bool pass_log = nxrt::config_get_bool("nvn", "pass_log", false);
+    if (pass_log)
+        NXLOG_I("nvn.pass", "begin %ux%u ncolor=%u last_nonnull=%u depth=%d stencil=%d layers=%u bare=%ux%u xfb=%d color0=%d depth_fmt=%d",
+                extent.width, extent.height, S.ncolor, last, have_depth ? 1 : 0, P.has_stencil ? 1 : 0, ri.layerCount,
+                bare.width, bare.height, g_xfb_active ? 1 : 0, S.ncolor ? static_cast<int>(P.color_fmt[0]) : -1, static_cast<int>(P.depth_fmt));
     (void)last;
     gstamp("pass setup");
     {
@@ -2608,8 +2627,16 @@ void prepare_textures(const ProgLayout& pl) {
                     }
                 }
             }
-            if (r.tex->cpu_dirty.load() || tex_layout(r.tex) != VK_IMAGE_LAYOUT_GENERAL || (tex_scale(r.tex) != 1.0f && !keep)) need_storage.push_back(r.tex);
-            if (!keep) g_storage_unscale.push_back(r.tex);
+            // A display/window texture stays at its scaled size when a shader writes it as a storage image: in handheld
+            // mode XC3's reconstruction network writes 1920x1080 into the 3840x2160 window target, and unscaling the target
+            // to 3840x2160 made the network's 1080p result miss 3/4 of it (black picture). A compute write to the scaled
+            // image writes the same 1920x1080 pixel region the network names; only non-display storage images need 1x
+            // coordinates for imageStore.
+            const bool keep_display = r.tex->is_display;
+            if (r.tex->cpu_dirty.load() || tex_layout(r.tex) != VK_IMAGE_LAYOUT_GENERAL ||
+                (tex_scale(r.tex) != 1.0f && !keep && !keep_display))
+                need_storage.push_back(r.tex);
+            if (!keep && !keep_display) g_storage_unscale.push_back(r.tex);
             if (!keep && d.nvn_stage != kCompute) written_gfx = true;
             continue;
         }
@@ -3681,6 +3708,30 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                 }
                 const TexResolved& r = *rp;
                 ViewRequest vr = make_request(b, r);
+                // [mip-chain feedback] A pass rendering mip level n of a texture while sampling the chain through a view that starts
+                // below n: the mip filter can still fetch level n at weight 0 (undefined while it is the attachment) and 0 * NaN is
+                // NaN. PowerNative found this on Donkey Kong Bananza and the eye adaptation; on PowerVR the same NaN poisons the
+                // exposure (t159) and the composite goes black. Give the draw a view limited to the levels below the attachment;
+                // shaders that pin a level above the attachment are unaffected (their view starts at or above it).
+                if (d.nvn_stage == kFragment && r_ref.tex && (hw_fb_loop || (r_tex != r_ref.tex && g_fb_use.count(r_ref.tex)))) {
+                    for (uint32_t ci = 0; ci < S.ncolor && ci < 8; ++ci) {
+                        Texture* a = S.color_tex[ci].get();
+                        if (!a || !(a == r_ref.tex || shares_image(r_ref.tex, a))) continue;
+                        const uint32_t al = S.color_level[ci];
+                        const uint32_t v_end = vr.base_level + (vr.level_count ? vr.level_count : (tex_levels(r_ref.tex) > vr.base_level ? tex_levels(r_ref.tex) - vr.base_level : 0));
+                        if (al > vr.base_level && al < v_end) {
+                            const uint32_t nl = al - vr.base_level;
+                            if (nl > 0 && (vr.level_count == 0 || nl < vr.level_count)) {
+                                static std::set<std::string> told_mc;
+                                const std::string key = (S.stage[kFragment] ? S.stage[kFragment]->hash : "-") + ":" + std::to_string(r_ref.tex->id) + ":" + std::to_string(al);
+                                if (told_mc.insert(key).second)
+                                    NXLOG_I(kTag, "feedback mip-chain: fs %s samples t%u view levels %u+%u while rendering level %u: view limited to %u levels below",
+                                            S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "-", r_ref.tex->id, vr.base_level, vr.level_count, al, nl);
+                                vr.level_count = nl;
+                            }
+                        }
+                    }
+                }
                 if (d.nvn_stage == kFragment && d.index >= 0 && d.index < 64 && ((g_draw_uint_samplers >> d.index) & 1ull)) {
                     vr.component = 3;   // shader variable was rewritten to usampler by uint_tex_patch
                 }
@@ -5690,8 +5741,13 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 cbufs[i] = cbuf;
                 coffs[i] = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes + static_cast<VkDeviceSize>(i) * 8;
             }
+#if defined(__ANDROID__)
+            (void)cbuf; (void)cbufs; (void)coffs;
+            vkCmdBeginTransformFeedbackEXT(F->cb, 0, 0, nullptr, nullptr);
+#else
             if (g_xfb_have_counter && cbuf) vkCmdBeginTransformFeedbackEXT(F->cb, 0, n, cbufs, coffs);
             else vkCmdBeginTransformFeedbackEXT(F->cb, 0, 0, nullptr, nullptr);
+#endif
             g_xfb_n = n;
             g_xfb_began = true;
         } else if (S.xfb[0].addr) {
@@ -6808,7 +6864,12 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
                                                  : (out_sc > 1.0f ? std::max(1.0f, std::min(out_sc, std::round(out_sc * 1080.0f) / static_cast<float>(dst->b.height))) : 1.0f);
         if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
         const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
-        if (se.width == 0 || se.height == 0 || (se.width != est_w && src_sc < 1.99f)) return false;
+        // A scaled display target (handheld console at 1080p: base 3840x2160, image 1920x1080) receives the guest's 720p
+        // source through this compute upscale. Its imageStore coordinates are 4K and land in the top-left quarter unless the
+        // pass is bypassed. The destination is already at its final extent, so the blit below fills it from whatever source
+        // size the guest picked (the fixed-size upscaler chain at 1080p docked uses a 1920-wide source and matches est_w).
+        const bool scaled_display_dst = dst->is_display && tex_scale(dst) < 1.0f;
+        if (se.width == 0 || se.height == 0 || (se.width != est_w && src_sc < 1.99f && !scaled_display_dst)) return false;
     }
     out_texture_read(src);
     end_pass(true);
@@ -8864,9 +8925,13 @@ void trace_dump_targets() {
     // The snapshot copies were recorded into the submission that just ended: read their buffers back only after the GPU has run it.
     // Without this the mapped memory still holds zeroes or an older frame - what looked like "t50 changes after a draw that does not
     // write it" (HANDOVER 33.6).
+    std::string trace_dir = "work/trace";
+#if defined(__ANDROID__)
+    if (const char* wd = std::getenv("XC3_WORKDIR"); wd && *wd) trace_dir = std::string(wd) + "/trace";
+#endif
     if (!g_trace_snaps.empty() || !g_trace_targets.empty()) {
         std::error_code ec;
-        std::filesystem::create_directories("work/trace", ec);
+        std::filesystem::create_directories(trace_dir, ec);
     }
     if (!g_trace_snaps.empty()) finish();
     for (const TraceSnap& sn : g_trace_snaps) {
@@ -8901,7 +8966,7 @@ void trace_dump_targets() {
         if (!want_ids.empty() && std::find(want_ids.begin(), want_ids.end(), static_cast<int>(t->id)) == want_ids.end()) continue;
         char buf[96];
         std::string stats;
-        const std::string png = std::string("work/trace/") + (numbered ? "trace_f" + std::to_string(frame) : std::string("trace")) + "_t" + std::to_string(t->id) + "_" +
+        const std::string png = trace_dir + "/" + (numbered ? "trace_f" + std::to_string(frame) : std::string("trace")) + "_t" + std::to_string(t->id) + "_" +
                                 (t->fmt ? t->fmt->name : "x") + ".png";
         const bool ok = dump_texture(t.get(), png, &stats);
         NXLOG_I("nvn.trace", "target %s -> %s (frame %lld): %s", tex_desc(t.get(), buf, sizeof buf), ok ? png.c_str() : "(not dumped)",

@@ -12,7 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#ifndef _WIN32
+#if !defined(_WIN32) && (defined(__x86_64__) || defined(__i386__))
 #include <x86intrin.h>
 #endif
 
@@ -35,7 +35,7 @@ uint64_t qpc_tick() {
     return (v / freq) * hz + (v % freq) * hz / freq;     // split so the multiplication cannot overflow
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && (defined(__x86_64__) || defined(__i386__))
 // An invariant TSC - the clocksource this kernel itself uses - makes the tick one rdtsc and a 64x64->128 multiply. The QPC path
 // runs for the first second while the rate is measured against CLOCK_MONOTONIC; the map then takes over one microsecond ahead of
 // the QPC value at that moment, so the tick never goes back. At 60 s the rate is measured again over the longer span and the map
@@ -151,7 +151,7 @@ void tsc_refine(const TscMap* m) {
 
 uint64_t system_tick() {
     if (uint64_t vt; tt::virtual_tick(&vt)) return vt;      // deterministic mode: the virtual clock (test tooling)
-#ifndef _WIN32
+#if !defined(_WIN32) && (defined(__x86_64__) || defined(__i386__))
     if (const TscMap* m = g_tsc_map.load(std::memory_order_acquire)) {
         const uint64_t t = map_tick(m, __rdtsc());
         // 60 s past the first map: measure the rate again over the whole span (once)

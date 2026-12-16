@@ -311,6 +311,7 @@ FaultState& fault_state();
 void fault_info_from_ucontext(int sig, siginfo_t* info, void* uctx, FaultInfo* out);
 void context_from_ucontext(const ucontext_t* uc, ThreadContext* out);
 void install_fault_signals();
+void ensure_suspend_signals_unblocked();   // SIGUSR1/SIGUSR2 are blocked by Android's app threads: unblock per thread
 void suspend_handler(int sig, siginfo_t* info, void* uctx);
 void run_crash_path(const FaultInfo& fi, bool reraise);
 // Guards: whether the calling thread has an armed guarded_run region, and the longjmp back to it.

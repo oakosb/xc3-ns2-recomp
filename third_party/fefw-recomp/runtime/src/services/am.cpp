@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/game.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
@@ -281,8 +282,11 @@ bool parse_resolution(const std::string& text, uint32_t* w, uint32_t* h) {
 }
 
 void default_resolution(bool docked, uint32_t* w, uint32_t* h) {
-    *w = docked ? 1920 : 1280;
-    *h = docked ? 1080 : 720;
+    // Switch 2's handheld panel is 1080p (Switch 1's was 720p); XC3 NS2 sizes its targets from this answer. Giving it
+    // 1280x720 in handheld made the reconstruction target 3840x2160 for a 1920x1080 network output and rendered black.
+    const bool ns2 = nxrt::game::info().platform == nxrt::game::Platform::Switch2;
+    *w = docked || ns2 ? 1920 : 1280;
+    *h = docked || ns2 ? 1080 : 720;
     uint32_t cw = 0, ch = 0;
     if (parse_resolution(nxrt::config_get_str("am", "resolution", ""), &cw, &ch)) {
         *w = cw;

@@ -25,7 +25,12 @@ const game::Info& data_info() {
         g.short_title = "Xenoblade 3";
         g.program_id = 0x010074F013262000ull;
         g.version = "3.0.0";                   // control.nacp DisplayVersion, also required by the upgrade RomFS
-        g.main_base = 0x7100000000ull;
+        g.main_base =
+#if defined(__ANDROID__)
+            0x4000000000ull;              // Android lift base (lift.sh --android / nxrt/memory.h)
+#else
+            0x7100000000ull;
+#endif
         // control.nacp SupportedLanguageFlag 0x190bd (0x70de) in nxrt's Language order:
         // Japanese, French, German, Italian, Spanish, Korean, British English and both Chinese variants.
         // Bits 0, 2, 3, 4, 5, 7, 12, 15, 16: 0x190bd = 1 + 4 + 8 + 16 + 32 + 128 + 1000h + 8000h + 10000h.
@@ -39,6 +44,10 @@ const game::Info& data_info() {
         g.frame_gen_hudless_default = true;    // same family as XC2: HUD is drawn into the window texture after DLSS eval
         g.exe_name = "xc3ns2.exe";
         g.setup_exe_name = "xc3ns2_setup.exe";
+        // Without a host video decoder (the Android build has neither libvpx nor dav1d): let nn::movie::Initialize succeed and fail
+        // the first MediaExtractor::SetUriMedia instead, so the opening movie is skipped and the game moves on. Failing Initialize
+        // itself left the game on its Auto-Saving screen waiting for the movie that never opens.
+        g.movie_fail_at_open = true;
         g.launcher_ini = "xc3ns2_launcher.ini";
         g.game_ini = "xc3ns2.ini";
         g.shader_pack = "shader_cache.xc3ns2shc";

@@ -219,7 +219,13 @@ bool thread_get_context(void* handle, ThreadContext* out) {
     if (r == posix_detail::thread_rec()) {
         // The caller's own registers: a clean sample is not possible from inside; report what the last
         // suspension captured, else only the stack pointer.
+#if defined(__x86_64__)
         if (r->context.uc_mcontext.gregs[0] || r->context.uc_mcontext.gregs[REG_RIP]) {
+#elif defined(__aarch64__)
+        if (r->context.uc_mcontext.pc) {
+#else
+        if (false) {
+#endif
             posix_detail::context_from_ucontext(&r->context, out);
             return true;
         }

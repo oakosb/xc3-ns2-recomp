@@ -28,6 +28,7 @@
 #include <cstring>
 #include <vector>
 
+#include "nxrt/atomic_ref.h"
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
 #include "nxrt/game.h"
@@ -505,13 +506,13 @@ void nvnEventFinalize(NVNevent* event) {
 uint32_t nvnEventGetValue(const NVNevent* event) {
     uint32_t* w = event_word(be::host_of<be::Event>(event));
     if (!w) return 0;
-    return std::atomic_ref<uint32_t>(*w).load(std::memory_order_acquire);
+    return nxrt::atomic_ref<uint32_t>(*w).load(std::memory_order_acquire);
 }
 
 void nvnEventSignal(NVNevent* event, NVNeventSignalMode mode, uint32_t value) {
     uint32_t* w = event_word(be::host_of<be::Event>(event));
     if (!w) return;
-    std::atomic_ref<uint32_t> a(*w);
+    nxrt::atomic_ref<uint32_t> a(*w);
     if (mode == NVN_EVENT_SIGNAL_MODE_ADD) a.fetch_add(value, std::memory_order_release);
     else a.store(value, std::memory_order_release);
 }

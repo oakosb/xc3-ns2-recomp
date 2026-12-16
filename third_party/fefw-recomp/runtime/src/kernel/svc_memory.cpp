@@ -749,7 +749,16 @@ uint16_t page_bits(uint64_t g, uint64_t lo, uint64_t hi) {   // the pages of gra
 bool granule_free(uint64_t g) {   // nothing of the host's (or another window's) in the granule
     os::MemoryInfo mi{};
     if (!os::vm_query(g, &mi)) return false;
-    return mi.state == os::kMemFree && mi.base_address + mi.region_size >= g + kGranule;
+    if (mi.state == os::kMemFree && mi.base_address + mi.region_size >= g + kGranule) return true;
+    // The host query can describe a wholly free granule as several free records (e.g. after a small release or a commit
+    // split); that is not a mapping. Check every page before rejecting it: the movie start's MapPhysicalMemory failed
+    // Android with one such 4 KiB free record at the granule's start (0x2381090000), though no page in it was mapped.
+    if (mi.state != os::kMemFree) return false;
+    for (uint64_t i = 1; i < kGranulePages; ++i) {
+        os::MemoryInfo p{};
+        if (!os::vm_query(g + i * mem::kPage, &p) || p.state != os::kMemFree) return false;
+    }
+    return true;
 }
 GaugeHook gauge_physical_bytes("mem.physical_bytes", [] {   // MapPhysicalMemory pages mapped now
     std::lock_guard lk(g_mu);
@@ -803,6 +812,23 @@ void map_physical_memory(::Ctx* c) {
                             static_cast<unsigned long>(mbi.protect), static_cast<unsigned long>(mbi.type));
                 } else {
                     NXLOG_W(kTag, "MapPhysicalMemory: %llx is not host-free (asked %llx+%llx)", U(busy_page), U(addr), U(size));
+                }
+                for (uint64_t pg = g; pg < g + kGranule; pg += mem::kPage) {
+                    os::MemoryInfo oi{};
+                    const bool oq = os::vm_query(pg, &oi);
+                    const mem::VmInfo vi = mem::vm_query(pg);
+                    NXLOG_W(kTag, "  MapPhysicalMemory dump %llx: os query=%d state=0x%lx base=%llx size=%llx prot=0x%lx | mem %s addr=%llx size=%llx",
+                            U(pg), oq ? 1 : 0, static_cast<unsigned long>(oi.state), U(oi.base_address), U(oi.region_size),
+                            static_cast<unsigned long>(oi.protect), mem_state_name(vi.state), U(vi.addr), U(vi.size));
+                }
+                if (FILE* mf = std::fopen("/proc/self/maps", "r")) {
+                    char line[512];
+                    while (std::fgets(line, sizeof line, mf)) {
+                        unsigned long long a = 0, b = 0;
+                        if (std::sscanf(line, "%llx-%llx", &a, &b) == 2 && b > g && a < g + kGranule)
+                            NXLOG_W(kTag, "  MapPhysicalMemory map %s", line);
+                    }
+                    std::fclose(mf);
                 }
             } else {
                 const mem::VmInfo why = mem::vm_query(busy_page);

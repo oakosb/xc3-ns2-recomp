@@ -11,7 +11,12 @@
 
 namespace nxrt::tt::detail {
 
-constexpr uint64_t kDefaultGameBase = 0x7100000000ull;
+constexpr uint64_t kDefaultGameBase =
+#if defined(__ANDROID__)
+    0x4000000000ull;
+#else
+    0x7100000000ull;
+#endif
 
 // ---- tt_game.cpp (memory helpers; the rest forwards to the game's tt::GameProbes) ----
 uint64_t game_base();

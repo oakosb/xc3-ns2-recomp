@@ -15,10 +15,12 @@
 #endif
 // A function pointer type with the host's C convention: NxrtCdeclFn(int, (void*)) is int (__cdecl*)(void*) on Windows.
 #define NxrtCdeclFn(ret, args) ret (*NXRT_CDECL) args
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #if defined(_MSC_VER) || defined(__clang__) && defined(_WIN32)
 #include <intrin.h>   // __cpuid
 #else
 #include <cpuid.h>    // __get_cpuid
+#endif
 #endif
 
 #include <SDL3/SDL_clipboard.h>
@@ -1462,6 +1464,7 @@ void Overlay::Impl::refresh_counter_text(double now_s) {
 
 namespace {
 
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 // CPUID of leaf `leaf` (the brand string of the system page).
 inline void cpuid(uint32_t leaf, uint32_t out[4]) {
 #if defined(_MSC_VER) || defined(__clang__) && defined(_WIN32)
@@ -1474,6 +1477,7 @@ inline void cpuid(uint32_t leaf, uint32_t out[4]) {
     out[0] = a; out[1] = b; out[2] = c; out[3] = d;
 #endif
 }
+#endif
 
 // A library symbol as a function pointer (a direct cast between a data and a function pointer is not allowed in C++; this goes
 // through a function pointer type first).
@@ -1492,6 +1496,7 @@ constexpr const char* const kAdlNames[] = {"atiadlxx.dll", "libatiadlxx.so", nul
 constexpr const char* const kNvmlNames[] = {"nvml.dll", "libnvidia-ml.so.1", "libnvidia-ml.so", nullptr};
 
 std::string query_cpu_brand_string() {
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
     uint32_t regs[4] = {};
     cpuid(0x80000000u, regs);
     if (regs[0] < 0x80000004u) return "CPU";
@@ -1505,6 +1510,15 @@ std::string query_cpu_brand_string() {
     while (!s.empty() && s.front() == ' ') s.erase(s.begin());
     while (!s.empty() && s.back() == ' ') s.pop_back();
     return s.empty() ? "CPU" : s;
+#else
+    // ARM64 has no CPUID. /proc/cpuinfo has a Hardware/Model line on some Android devices; fall back to the architecture.
+    char vendor[13] = {};
+    char brand[128] = {};
+    os::cpu_info(vendor, brand, sizeof brand);
+    if (brand[0]) return brand;
+    if (vendor[0]) return vendor;
+    return "ARM64";
+#endif
 }
 
 void* NXRT_CDECL adl_alloc_cb(int sz) {

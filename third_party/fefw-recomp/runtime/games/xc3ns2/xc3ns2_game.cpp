@@ -19,6 +19,7 @@
 #include "nxrt/memory.h"
 #include "nxrt/nvn_backend.h"
 #include "nxrt/render_quality.h"
+#include "nxrt/services_api.h"
 #include "play_game.h"
 #include "play_types.h"
 
@@ -567,10 +568,20 @@ void install_render_hooks(uint64_t base, const play::DisplaySettings&, int, int)
         NXLOG_I("xc3ns2", "scene: the game's own dynamic resolution (no pin, render_quality=console), output %dx%d%s, "
                           "unlocked_fps=%d",
                 out_w, out_h, g_uw_active ? " [ultrawide]" : "", unlocked_fps ? 1 : 0);
-    else
+    else {
         NXLOG_I("xc3ns2", "fixed primary scene %ux%u (%s), output %dx%d%s, unlocked_fps=%d",
                 g_render_size.width, g_render_size.height, quality->key, out_w, out_h,
                 g_uw_active ? " [ultrawide]" : "", unlocked_fps ? 1 : 0);
+        // The console's handheld mode runs the game's own dynamic resolution at a 1080p output (~468p internal in XC3 NS2).
+        // Pinning a smaller scene there is not a path the guest has: it keeps rebuilding its targets against the pin (rebuild
+        // stage 1-2-3-1-4 every frame), and the footprint grows until Android's low-memory killer ends the process (measured:
+        // RSS 7 GB and LOW_MEMORY in dumpsys activity exit-info after ~45 s, against 1.7-2 GB in console mode).
+        if (!nxrt::services::amctl::docked())
+            NXLOG_W("xc3ns2", "handheld: a fixed render size (%s) is not the console's handheld path; it keeps the guest rebuilding its "
+                              "targets and the memory footprint grows until the process is killed. Use render_quality=console for "
+                              "handheld",
+                    quality->key);
+    }
 }
 
 const play::GamePlay& xc3_game_play() {

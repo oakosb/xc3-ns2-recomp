@@ -834,7 +834,9 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.extended_dynamic_state3 = x_eds3;
     features_.vertex_input_dynamic_state = x_vids && avids.vertexInputDynamicState;
     features_.dynamic_rendering_unused_attachments = x_drua && adrua.dynamicRenderingUnusedAttachments;
-    features_.transform_feedback = x_tfb && atfb.transformFeedback;
+    // [nvn] transform_feedback = 0 (NXRT_NVN_TRANSFORM_FEEDBACK): skip VK_EXT_transform_feedback (stream-out draws then render
+    // without their GPU-written particle/vertex output). Workaround switch for drivers whose transform feedback crashes.
+    features_.transform_feedback = config_get_bool("nvn", "transform_feedback", true) && x_tfb && atfb.transformFeedback;
     features_.provoking_vertex_last = x_pv && apv.provokingVertexLast == VK_TRUE;
     features_.index_type_uint8 = x_u8 && au8.indexTypeUint8;
     features_.vertex_attribute_divisor = x_vad && avad.vertexAttributeInstanceRateDivisor;

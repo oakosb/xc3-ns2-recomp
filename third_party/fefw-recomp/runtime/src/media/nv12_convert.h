@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if defined(__x86_64__) || defined(__i386__)
 #include <emmintrin.h>
+#endif
 
 namespace nxrt::media {
 
@@ -36,6 +38,7 @@ inline void i420_to_nv12(uint8_t* dst, uint32_t dst_w, uint32_t dst_h,
         const uint8_t* v = pv + static_cast<ptrdiff_t>(r) * sv;
         uint8_t* o = uv + static_cast<size_t>(r) * uv_stride;
         uint32_t x = 0;
+#if defined(__x86_64__) || defined(__i386__)
         for (; x + 16 <= cw; x += 16) {
             const __m128i vu = _mm_loadu_si128(reinterpret_cast<const __m128i*>(u + x));
             const __m128i vv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(v + x));
@@ -44,6 +47,8 @@ inline void i420_to_nv12(uint8_t* dst, uint32_t dst_w, uint32_t dst_h,
             _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 2 * x), lo);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 2 * x + 16), hi);
         }
+#endif
+        // ARM64 (and any other host): the scalar interleave below is the same byte-for-byte result.
         for (; x < cw; ++x) {
             o[2 * x] = u[x];
             o[2 * x + 1] = v[x];

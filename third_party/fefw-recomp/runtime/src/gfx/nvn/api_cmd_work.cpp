@@ -17,6 +17,7 @@
 #include "nxrt/log.h"
 #include "nxrt/kernel.h"
 #include "nxrt/config.h"
+#include "nxrt/memory.h"
 
 namespace nxrt::media {
 bool media_film_range_hit(uint64_t addr, uint64_t size);   // video_codec.cpp: was a film frame read into this range
@@ -110,7 +111,7 @@ void draw_backtrace(int count, int instances) {
         fp = next;
     }
     uint64_t tb = 0, buf = 0;
-    if (nf >= 2 && lrs[1] == 0x710059ccc4ull) {
+    if (nf >= 2 && lrs[1] == nxrt::mem::kMainBase + 0x59ccc4ull) {
         std::memcpy(&tb, reinterpret_cast<const void*>(fps[1] + 0x28), 8);
         if (tb) std::memcpy(&buf, reinterpret_cast<const void*>(tb + 0x148), 8);
     }

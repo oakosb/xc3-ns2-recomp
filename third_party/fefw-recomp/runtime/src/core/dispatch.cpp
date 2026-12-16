@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Function table + HLE thunks. Pattern from smo-recomp runtime/core/hostrt.c (open-addressing hash, hostfn thunks) and
 // SuperMarioWonderRecomp runtime/src/loader.cpp (thunks, logging stub for unknown imports).
+#include "nxrt/atomic_ref.h"
 #include "nxrt/dispatch.h"
 
 #include <algorithm>
@@ -64,7 +65,7 @@ thread_local uint32_t t_fn_epoch = 0;
 
 // Flat table (above): 64 MiB of guest addresses for main, plus a 32 MiB flat table for sdk (0x7500000000, 45,922 functions in XC2 NS2).
 constexpr uint64_t kFlatSpan = 0x4000000;
-constexpr uint64_t kSdkBase = 0x7500000000ull;
+constexpr uint64_t kSdkBase = mem::kSdkBase;
 constexpr uint64_t kSdkSpan = 0x2000000;   // 32 MiB guest code span -> 32 MiB sparse VM (~180 KiB touched)
 std::atomic<uint32_t*> g_sdk_flat{nullptr};
 
@@ -87,13 +88,13 @@ void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
         if (!p || !os::vm_commit(p, kFlatSpan, os::kPageReadWrite)) return;
         nx_fn_flat_host = flat_table_base();
         nx_fn_flat = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(p));
-        std::atomic_ref<uint64_t>(nx_fn_flat_n).store(kFlatSpan / 4, std::memory_order_release);
+        nxrt::atomic_ref<uint64_t>(nx_fn_flat_n).store(kFlatSpan / 4, std::memory_order_release);
     }
     const uintptr_t h = reinterpret_cast<uintptr_t>(fn);
     const uint32_t off = h > nx_fn_flat_host && h - nx_fn_flat_host <= UINT32_MAX ? uint32_t(h - nx_fn_flat_host) : 0;
     const uint64_t i = flat_index(guest_addr);
     if (i < nx_fn_flat_n) {
-        std::atomic_ref<uint32_t>(nx_fn_flat[i]).store(off, std::memory_order_release);
+        nxrt::atomic_ref<uint32_t>(nx_fn_flat[i]).store(off, std::memory_order_release);
         return;
     }
     const uint64_t si = sdk_flat_index(guest_addr);
@@ -105,7 +106,7 @@ void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
             sf = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(p));
             g_sdk_flat.store(sf, std::memory_order_release);
         }
-        std::atomic_ref<uint32_t>(sf[si]).store(off, std::memory_order_release);
+        nxrt::atomic_ref<uint32_t>(sf[si]).store(off, std::memory_order_release);
     }
 }
 std::vector<std::unique_ptr<Table>> g_all_tables;   // owns current + retired tables
@@ -389,8 +390,8 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
         }
     } else {
         const uint64_t i = flat_index(addr);
-        if (i < std::atomic_ref<uint64_t>(nx_fn_flat_n).load(std::memory_order_acquire)) {
-            if (const uint32_t off = std::atomic_ref<uint32_t>(nx_fn_flat[i]).load(std::memory_order_acquire)) {
+        if (i < nxrt::atomic_ref<uint64_t>(nx_fn_flat_n).load(std::memory_order_acquire)) {
+            if (const uint32_t off = nxrt::atomic_ref<uint32_t>(nx_fn_flat[i]).load(std::memory_order_acquire)) {
                 reinterpret_cast<GuestFn>(nx_fn_flat_host + off)(c);
                 return;
             }
@@ -398,7 +399,7 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
         const uint64_t si = sdk_flat_index(addr);
         if (si < kSdkSpan / 4) {
             if (uint32_t* sf = g_sdk_flat.load(std::memory_order_acquire)) {
-                if (const uint32_t off = std::atomic_ref<uint32_t>(sf[si]).load(std::memory_order_acquire)) {
+                if (const uint32_t off = nxrt::atomic_ref<uint32_t>(sf[si]).load(std::memory_order_acquire)) {
                     reinterpret_cast<GuestFn>(nx_fn_flat_host + off)(c);
                     return;
                 }

@@ -24,6 +24,10 @@
 #include "nvn_texup.h"
 #include "tegra_tiling.h"
 
+// Software BCn decoder (iOrange/bcdec, MIT/Unlicense) for GPUs without textureCompressionBC (e.g. PowerVR).
+#define BCDEC_IMPLEMENTATION
+#include "bcdec.h"
+
 namespace nxrt::nvn::be {
 namespace {
 
@@ -289,7 +293,73 @@ std::vector<LevelGeom> level_geometry(const TextureBuilderInfo& b, const TexLayo
     return g;
 }
 
-enum class Mode { Passthrough, Bc7, Rgba8, Bc5 };
+enum class Mode { Passthrough, Bc7, Rgba8, Bc5, Rgba16f };
+
+// ---- software BCn decode (GPU without textureCompressionBC) --------------------------------------------------------------
+enum class BcDec { None, Bc1, Bc2, Bc3, Bc4, Bc5, Bc7 };
+
+bool is_bc6h(VkFormat f) { return f == VK_FORMAT_BC6H_UFLOAT_BLOCK || f == VK_FORMAT_BC6H_SFLOAT_BLOCK; }
+
+BcDec bc_decoder_for(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return BcDec::Bc1;
+        case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC2_SRGB_BLOCK: return BcDec::Bc2;
+        case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: return BcDec::Bc3;
+        case VK_FORMAT_BC4_UNORM_BLOCK: case VK_FORMAT_BC4_SNORM_BLOCK: return BcDec::Bc4;
+        case VK_FORMAT_BC5_UNORM_BLOCK: case VK_FORMAT_BC5_SNORM_BLOCK: return BcDec::Bc5;
+        case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK: return BcDec::Bc7;
+        default: return BcDec::None;
+    }
+}
+
+// Decodes one tight BCn slice (w x h texels; rows of 4x4 blocks) into tight RGBA8 rows (w * 4 bytes).
+void bc_decode_slice(BcDec kind, const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst) {
+    const uint32_t bx = (w + 3) / 4, by = (h + 3) / 4;
+    const uint32_t bs = (kind == BcDec::Bc1 || kind == BcDec::Bc4) ? 8u : 16u;
+    auto decode = [kind](const void* s, void* d, int pitch) {
+        switch (kind) {
+            case BcDec::Bc1: bcdec_bc1(s, d, pitch); break;
+            case BcDec::Bc2: bcdec_bc2(s, d, pitch); break;
+            case BcDec::Bc3: bcdec_bc3(s, d, pitch); break;
+            case BcDec::Bc4: bcdec_bc4(s, d, pitch); break;
+            case BcDec::Bc5: bcdec_bc5(s, d, pitch); break;
+            case BcDec::Bc7: bcdec_bc7(s, d, pitch); break;
+            default: break;
+        }
+    };
+    if ((w & 3u) == 0 && (h & 3u) == 0) {          // whole blocks: decode straight into the tight RGBA8 rows
+        for (uint32_t y = 0; y < by; ++y)
+            for (uint32_t x = 0; x < bx; ++x)
+                decode(src + (static_cast<size_t>(y) * bx + x) * bs, dst + (static_cast<size_t>(y) * 4 * w + x * 4) * 4, static_cast<int>(w * 4));
+        return;
+    }
+    uint8_t block[4 * 4 * 4];
+    for (uint32_t y = 0; y < by; ++y)
+        for (uint32_t x = 0; x < bx; ++x) {
+            decode(src + (static_cast<size_t>(y) * bx + x) * bs, block, 4 * 4);
+            const uint32_t cw = std::min<uint32_t>(4, w - x * 4), ch = std::min<uint32_t>(4, h - y * 4);
+            for (uint32_t r = 0; r < ch; ++r)
+                std::memcpy(dst + (static_cast<size_t>(y * 4 + r) * w + x * 4) * 4, block + r * 16, static_cast<size_t>(cw) * 4);
+        }
+}
+
+// BC6H (HDR RGB) -> RGBA16F: 3 half floats from bcdec, alpha 1.0. Unknown (NaN/inf) values are clamped to finite halves.
+void bc6h_decode_slice(bool is_signed, const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst) {
+    const uint32_t bx = (w + 3) / 4, by = (h + 3) / 4;
+    uint16_t block[4 * 4 * 3];
+    for (uint32_t y = 0; y < by; ++y)
+        for (uint32_t x = 0; x < bx; ++x) {
+            bcdec_bc6h_half(src + (static_cast<size_t>(y) * bx + x) * 16, block, 4 * 3, is_signed ? 1 : 0);
+            const uint32_t cw = std::min<uint32_t>(4, w - x * 4), ch = std::min<uint32_t>(4, h - y * 4);
+            for (uint32_t r = 0; r < ch; ++r)
+                for (uint32_t c = 0; c < cw; ++c) {
+                    const uint16_t* p = block + (r * 4 + c) * 3;
+                    uint16_t* d = reinterpret_cast<uint16_t*>(dst) + (static_cast<size_t>(y * 4 + r) * w + x * 4 + c) * 4;
+                    d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = 0x3C00;   // alpha = 1.0
+                }
+        }
+}
 
 // The output level table of a mode (offsets and sizes in PreparedTexture::data; all layers of a level together).
 void build_level_table(Mode mode, const std::vector<LevelGeom>& geo, uint32_t layers, PreparedTexture& out) {
@@ -316,6 +386,11 @@ void build_level_table(Mode mode, const std::vector<LevelGeom>& geo, uint32_t la
             case Mode::Rgba8:
                 pl.row_blocks = g.w;
                 layer_bytes = static_cast<uint64_t>(g.w) * g.h * 4 * g.d;
+                pl.offset = out.level.empty() ? 0 : out.level.back().offset + out.level.back().size;
+                break;
+            case Mode::Rgba16f:
+                pl.row_blocks = g.w;
+                layer_bytes = static_cast<uint64_t>(g.w) * g.h * 8 * g.d;
                 pl.offset = out.level.empty() ? 0 : out.level.back().offset + out.level.back().size;
                 break;
         }
@@ -576,6 +651,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     if (t.b.samples > 1) return fail("multisample textures are not supported");
     if (t.storage_size < L.storage_size) return fail("storage_size is smaller than the layout needs");
     const FormatInfo& fmt = *L.fmt;
+    const bool sw_bc = fmt.bc && !caps.bc;   // software BCn decode to RGBA8
 
     const std::vector<LevelGeom> geo = level_geometry(t.b, L);
     if (geo.size() != L.levels) return fail("internal: level count mismatch");
@@ -637,7 +713,11 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
             }
         }
     } else if (fmt.bc) {
-        if (!caps.bc) return fail(std::string("BCn format ") + fmt.name + ", and the GPU does not sample BCn");
+        if (!caps.bc) {
+            if (is_bc6h(fmt.vk)) mode = Mode::Rgba16f;
+            else if (bc_decoder_for(fmt.vk) == BcDec::None) return fail(std::string("BCn format ") + fmt.name + ": no software decoder for this BC format");
+            else mode = Mode::Rgba8;
+        }
     } else if (fmt.compressed) {
         return fail(std::string("compressed format ") + fmt.name + " is neither BCn nor ASTC");
     }
@@ -668,6 +748,12 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
             out.block_w = 1;
             out.block_h = 1;
             out.block_bytes = 4;
+            break;
+        case Mode::Rgba16f:
+            out.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            out.block_w = 1;
+            out.block_h = 1;
+            out.block_bytes = 8;
             break;
     }
     out.transcoded = mode != Mode::Passthrough;
@@ -745,7 +831,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
         if (mode == Mode::Bc5) return fail("the BC5 cache entry could not be read");
     }
     // (uncompressed mode: the decode to RGBA8 is short and needs no cache, so a background job does it too)
-    if (caps.cache_only && mode != Mode::Passthrough && !edit_make && !uncompressed) {   // background job: a transcode is a long CPU job on data that may not be final; the render thread does it if it is needed
+    if (caps.cache_only && mode != Mode::Passthrough && !edit_make && !uncompressed && !sw_bc) {   // background job: a transcode is a long CPU job on data that may not be final; the render thread does it if it is needed
         out.error = "no cache entry";
         return false;
     }
@@ -763,6 +849,30 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     std::vector<uint8_t> lin;
     if (!make_linear(L, geo, fmt, src_mem, lin)) return fail("untile failed");
 
+    if (sw_bc) {
+        out.data.assign(static_cast<size_t>(out_total), 0);
+        const BcDec kind = bc_decoder_for(fmt.vk);
+        const bool hdr = is_bc6h(fmt.vk);
+        const bool hdr_signed = fmt.vk == VK_FORMAT_BC6H_SFLOAT_BLOCK;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < geo.size(); ++i) {
+            const LevelGeom& g = geo[i];
+            const PreparedLevel& pl = out.level[i];
+            const uint64_t out_slice = pl.size / L.layers / g.d;
+            const uint64_t in_slice = g.slice / g.d;
+            for (uint32_t layer = 0; layer < L.layers; ++layer)
+                for (uint32_t z = 0; z < g.d; ++z) {
+                    const uint8_t* src = lin.data() + g.lin_off + static_cast<uint64_t>(layer) * g.slice + z * in_slice;
+                    uint8_t* dst = out.data.data() + pl.offset + (static_cast<uint64_t>(layer) * g.d + z) * out_slice;
+                    if (hdr) bc6h_decode_slice(hdr_signed, src, g.w, g.h, dst);
+                    else bc_decode_slice(kind, src, g.w, g.h, dst);
+                }
+            diag_progress();
+        }
+        NXLOG_I(kTag, "texture %u: %s %ux%u, %u levels, %u layers: BCn -> %s (software decode) %.1f ms", t.id, fmt.name,
+                geo[0].w, geo[0].h, L.levels, L.layers, hdr ? "RGBA16F" : "RGBA8", ms_since(t0));
+        return true;
+    }
     if (mode == Mode::Passthrough) {
         // button prompt icons and the like: a host hook may replace the pixels of a small single-level BC7 sRGB texture
         if (fmt.vk == VK_FORMAT_BC7_SRGB_BLOCK && L.levels == 1 && L.layers == 1 && geo[0].d == 1 && geo[0].w <= 128 &&

@@ -15,11 +15,16 @@
 //      disposition so the process dies as it would have.
 // A fault inside a handler (the handler itself crashed) goes straight to step 5 without recursion.
 #include "os_posix.h"
+#include "nxrt/log.h"
 
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <unistd.h>
+
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include <asm/sigcontext.h>   // _aarch64_ctx / ESR_MAGIC / esr_context in uc_mcontext.__reserved
+#endif
 
 #include <atomic>
 #include <cerrno>
@@ -54,6 +59,16 @@ bool guarded_take_jump(void** jmp_out);
 constexpr int kCrashExitCode = 3;
 
 // The fault signals and the suspend signals, installed once for the process.
+// Android app threads start with SIGUSR1 blocked (the runtime's suspend signal), and a blocked signal is never delivered.
+// The handlers are process-wide, the mask is per thread, so every runtime thread calls this after it starts.
+void ensure_suspend_signals_unblocked() {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, kSigSuspend);
+    sigaddset(&set, kSigResume);
+    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+}
+
 void install_fault_signals() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -78,6 +93,7 @@ void install_fault_signals() {
         ss.sa_flags = SA_RESTART;
         sigaction(kSigResume, &ss, nullptr);
     });
+    ensure_suspend_signals_unblocked();
 }
 
 void fault_info_from_ucontext(int sig, siginfo_t* info, void* uctx, FaultInfo* out) {
@@ -94,10 +110,27 @@ void fault_info_from_ucontext(int sig, siginfo_t* info, void* uctx, FaultInfo* o
     }
 #elif defined(__aarch64__)
     out->pc = uint64_t(uc->uc_mcontext.pc);
-    if (sig == SIGSEGV) {
-        // The fault status register's write / instruction-fetch classes.
-        const uint64_t esr = uc->uc_mcontext.fault_address ? uint64_t(uc->uc_mcontext.fault_address) : 0;
-        (void)esr;
+    if (sig == SIGSEGV || sig == SIGBUS) {
+#if defined(__ANDROID__)
+        // Bionic's sigcontext carries the kernel's ESR record in __reserved (record chain: FPSIMD -> ESR -> SVE).
+        // Data abort: EC 0x24/0x25, WnR = bit 6; instruction abort: EC 0x20/0x21.
+        const uint8_t* base = uc->uc_mcontext.__reserved;
+        const size_t end = sizeof(uc->uc_mcontext.__reserved);
+        for (size_t off = 0; off + sizeof(_aarch64_ctx) <= end;) {
+            const auto* h = reinterpret_cast<const _aarch64_ctx*>(base + off);
+            if (h->magic == 0 || h->size < sizeof(_aarch64_ctx) || h->size > end - off) break;
+            if (h->magic == ESR_MAGIC && h->size >= sizeof(esr_context)) {
+                const uint64_t esr = reinterpret_cast<const esr_context*>(h)->esr;
+                const unsigned ec = unsigned((esr >> 26) & 0x3f);
+                out->write = ((esr >> 6) & 1) != 0;
+                out->execute = (ec == 0x20 || ec == 0x21);
+                break;
+            }
+            off += h->size;
+        }
+#else
+        (void)0;   // glibc's aarch64 mcontext has no ESR record; write/execute stay unknown
+#endif
     }
 #endif
     switch (sig) {
@@ -232,6 +265,10 @@ void run_crash_path(const FaultInfo& fi, bool reraise) {
     } else {
         static std::atomic<bool> said{false};
         if (!said.exchange(true, std::memory_order_acq_rel)) {
+            // Android apps have no stderr: put the fault details in the log file (and logcat for warnings) too.
+            NXLOG_E("crash", "unhandled fault 0x%08x at %p (pc %p, write=%d execute=%d)", fi.code, (void*)fi.address,
+                    (void*)fi.pc, fi.write ? 1 : 0, fi.execute ? 1 : 0);
+            nxrt::log_flush();   // keep the buffered Info lines of the crash in the log file
             std::fprintf(stderr, "nxrt: unhandled fault 0x%08x at %p (pc %p)\n", fi.code, (void*)fi.address, (void*)fi.pc);
             std::fflush(stderr);
         }

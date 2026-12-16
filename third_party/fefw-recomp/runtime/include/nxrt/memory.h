@@ -12,13 +12,41 @@
 namespace nxrt::mem {
 
 // ---- address-space layout (documented constants; every value is above what a Windows process with HIGHENTROPYVA off uses) ----
+#if defined(__ANDROID__)
+// Android app processes run in Bionic/ART's 39-bit virtual-address layout. The linker maps the CFI shadow and Scudo/ART
+// arenas at random 0x6e..-0x7f.. addresses before any application code runs, so the desktop module bases 0x7100000000 and
+// up collide in roughly half of the processes (measured on the Pixel 10 Pro). Android therefore has its own lift at bases
+// in the reliably free low part of the 39-bit space (256-292 GiB); see lift.sh --android and xc3/Android note in
+// docs/BUILD_AND_RUN.md. The runtime-owned regions sit below those modules (heap 64-76 GiB, stacks 80-84 GiB, kernel
+// 84-88 GiB, HLE placeholders at 32 GiB, remote region 36-40 GiB) and the 128 GiB alias window at 128-256 GiB.
+constexpr uint64_t kMainBase = 0x4000000000ull;     // main module image (lifted for this base)
+constexpr uint64_t kSdkBase = 0x4400000000ull;      // sdk module
+constexpr uint64_t kSubsdk0Base = 0x4800000000ull;  // nvn / subsdk modules at their own lifted bases
+constexpr uint64_t kSubsdk1Base = 0x4840000000ull;
+constexpr uint64_t kSubsdk2Base = 0x4880000000ull;
+constexpr uint64_t kSubsdk3Base = 0x48C0000000ull;
+constexpr uint64_t kRtldBase = 0x4900000000ull;
+constexpr uint64_t kRemoteBase = 0x0900000000ull;   // Switch 2 remote region (svcGetInfo 29/30): reserved address space
+constexpr uint64_t kHleBase = 0x0800000000ull;      // placeholder addresses for host functions (never mapped): see dispatch.h
+constexpr uint64_t kHeapBase = 0x1000000000ull;     // primary view of the heap section (svcSetHeapSize / nn::os memory heap)
+constexpr uint64_t kStackBase = 0x1400000000ull;    // guest thread stacks handed out by the runtime
+constexpr uint64_t kKernelBase = 0x1500000000ull;   // TLS regions, main-thread stack, kernel-owned memory
+#else
 constexpr uint64_t kMainBase = 0x7100000000ull;     // main module image (the game): its lifted address, identity mapped
-constexpr uint64_t kRemoteBase = 0x7200000000ull;   // Switch 2 remote region (svcGetInfo 29/30): reserved address space
-constexpr uint64_t kRemoteSize = 0x100000000ull;   // 4 GiB
-constexpr uint64_t kHleBase = 0x7400000000ull;      // placeholder addresses for host functions (never mapped): see dispatch.h
-constexpr uint64_t kHleSize = 0x1000000ull;         // 16 bytes per thunk
 constexpr uint64_t kSdkBase = 0x7500000000ull;      // sdk / subsdk modules sit at their own bases from here on
+constexpr uint64_t kSubsdk0Base = 0x7600000000ull;
+constexpr uint64_t kSubsdk1Base = 0x7640000000ull;
+constexpr uint64_t kSubsdk2Base = 0x7680000000ull;
+constexpr uint64_t kSubsdk3Base = 0x76C0000000ull;
+constexpr uint64_t kRtldBase = 0x7700000000ull;
+constexpr uint64_t kRemoteBase = 0x7200000000ull;   // Switch 2 remote region (svcGetInfo 29/30): reserved address space
+constexpr uint64_t kHleBase = 0x7400000000ull;      // placeholder addresses for host functions (never mapped): see dispatch.h
 constexpr uint64_t kHeapBase = 0x7800000000ull;     // primary view of the heap section (svcSetHeapSize / nn::os memory heap)
+constexpr uint64_t kStackBase = 0x7C00000000ull;    // guest thread stacks handed out by the runtime
+constexpr uint64_t kKernelBase = 0x7E00000000ull;   // TLS regions, main-thread stack, kernel-owned memory
+#endif
+constexpr uint64_t kRemoteSize = 0x100000000ull;   // 4 GiB
+constexpr uint64_t kHleSize = 0x1000000ull;         // 16 bytes per thunk
 constexpr uint64_t kHeapMax = 0x300000000ull;       // 12 GiB for the heap view (Switch 2 applications use 8+ GiB)
 // Views of heap pages made on request (pools, shared memory, MapMemory) AND the range VAMM hands out: the retail 3.0.1 sdk's
 // VammManager takes its range from GetInfo(2)/(3) (AliasRegionAddress/Size). The game runs the allocator's setup TWICE -
@@ -27,11 +55,9 @@ constexpr uint64_t kHeapMax = 0x300000000ull;       // 12 GiB for the heap view 
 // 0x6000000000 because 128 GiB from there would run into the main image at 0x7100000000.
 constexpr uint64_t kAliasBase = 0x2000000000ull;
 constexpr uint64_t kAliasSize = 0x2000000000ull;    // 128 GiB: [0x2000000000, 0x4000000000)
-uint64_t alias_base();   // kAliasBase when host-free, else a host-free 128 GiB aligned window in [0x0800000000, kMainBase)
+uint64_t alias_base();   // kAliasBase when host-free, else a host-free 128 GiB window below kMainBase
 void release_alias_guard();   // drop init()'s placeholder guard so alias granules/views can map MEM_FREE host pages
-constexpr uint64_t kStackBase = 0x7C00000000ull;    // guest thread stacks handed out by the runtime
 constexpr uint64_t kStackSize = 0x100000000ull;
-constexpr uint64_t kKernelBase = 0x7E00000000ull;   // TLS regions, main-thread stack, kernel-owned memory
 constexpr uint64_t kKernelSize = 0x100000000ull;
 constexpr uint64_t kPage = 0x1000;
 constexpr uint64_t kAllocGranularity = 0x10000;     // views of a section start at multiples of 64 KiB

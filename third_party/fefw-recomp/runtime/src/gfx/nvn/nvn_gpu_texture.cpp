@@ -260,6 +260,20 @@ bool can_bind_integer_view(VkFormat f) {
     }
 }
 
+bool is_bc_format(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+        case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC2_SRGB_BLOCK:
+        case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK:
+        case VK_FORMAT_BC4_UNORM_BLOCK: case VK_FORMAT_BC4_SNORM_BLOCK:
+        case VK_FORMAT_BC5_UNORM_BLOCK: case VK_FORMAT_BC5_SNORM_BLOCK:
+        case VK_FORMAT_BC6H_UFLOAT_BLOCK: case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+        case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK: return true;
+        default: return false;
+    }
+}
+
 // Same image family: the format itself, its sRGB / UNORM partner, or a raw-bit alias of the same size, on a mutable image.
 bool format_view_ok(const TexGpu& g, VkFormat fmt) {
     if (fmt == g.format) return true;
@@ -280,6 +294,15 @@ VkFormat promoted_view_format(const TexGpu& g, VkFormat f) {
     // name their format in the view; before, they sampled the black dummy.
     if (g.transcoded && f >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) {
         const bool want_srgb = ((f - VK_FORMAT_ASTC_4x4_UNORM_BLOCK) & 1) != 0;
+        const VkFormat partner = srgb_partner(g.format);
+        if (partner == VK_FORMAT_UNDEFINED) return g.format;
+        const bool img_srgb = is_srgb(g.format);
+        return want_srgb == img_srgb ? g.format : partner;
+    }
+    // A BCn view of an image stored as software-decoded RGBA8: the view reads the RGBA8 image, with the sRGB / UNORM
+    // partner the view asks for (PowerVR and other GPUs without textureCompressionBC).
+    if (g.transcoded && is_bc_format(f)) {
+        const bool want_srgb = is_srgb(f);
         const VkFormat partner = srgb_partner(g.format);
         if (partner == VK_FORMAT_UNDEFINED) return g.format;
         const bool img_srgb = is_srgb(g.format);
@@ -620,13 +643,18 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     const gfx::DeviceFeatures& ft = device().features();
     const bool to_bc7 = g->fmt->astc && !ft.astc_ldr;
     if (to_bc7 && !ft.bc) return fail("ASTC is stored as BC7 and the GPU has no BC compression");
+    // GPU without textureCompressionBC (PowerVR): the BCn texture is decoded by the CPU in prepare_texture into an RGBA8 image.
+    const bool sw_bc = g->fmt->bc && !ft.bc;
     const VkFormat bc7_format = g->fmt->srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
     // A disk cache entry that is not BC7 (RGBA8 for a texture BC7 cannot reproduce, BC5 for a two-channel normal map) makes the image in the
     // entry's format; prepare_texture is then told the image's format and delivers the entry's data (docs/S4f.md).
     VkFormat entry = VK_FORMAT_UNDEFINED;
     if (to_bc7 && !texprep::peek_entry_format(t, entry)) entry = cache_entry_format(*t);   // the background job already found the cache entry
-    VkFormat want = to_bc7 ? (entry != VK_FORMAT_UNDEFINED ? entry : bc7_format) : g->fmt->vk;
-    VkFormat alt = to_bc7 ? (entry != VK_FORMAT_UNDEFINED ? bc7_format : VK_FORMAT_UNDEFINED) : g->fmt->vk_fallback;
+    const bool bc6h = sw_bc && (g->fmt->vk == VK_FORMAT_BC6H_UFLOAT_BLOCK || g->fmt->vk == VK_FORMAT_BC6H_SFLOAT_BLOCK);
+    VkFormat want = to_bc7 ? (entry != VK_FORMAT_UNDEFINED ? entry : bc7_format)
+                            : (sw_bc ? (bc6h ? VK_FORMAT_R16G16B16A16_SFLOAT : (g->fmt->srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM)) : g->fmt->vk);
+    VkFormat alt = to_bc7 ? (entry != VK_FORMAT_UNDEFINED ? bc7_format : VK_FORMAT_UNDEFINED)
+                           : (sw_bc ? VK_FORMAT_UNDEFINED : g->fmt->vk_fallback);
     // [nvn] depth_format_d32 = 1|0 (NXRT_NVN_DEPTH_FORMAT_D32, default 0): create the game's D24/D16 depth textures as
     // D32_SFLOAT(_S8_UINT) instead. The cloud sea's rim and shimmer follow a LINEAR sample of a packed D24 depth, and AMD is the
     // vendor where that reads wrong (NVIDIA does not show it, HANDOVER 90); a 32-bit float depth filters exactly. A/B only.
@@ -661,7 +689,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     }
 
     g->format = chosen;
-    g->transcoded = to_bc7;
+    g->transcoded = to_bc7 || sw_bc;
     if (to_bc7 && (chosen == VK_FORMAT_R8G8B8A8_UNORM || chosen == VK_FORMAT_R8G8B8A8_SRGB) && astc_quality() == AstcQuality::Uncompressed) note_uncompressed_image(*t);
     g->mutable_fmt = srgb_partner(chosen) != VK_FORMAT_UNDEFINED || bit_alias_class(chosen);
     g->aspect = aspect_bits(g->fmt);

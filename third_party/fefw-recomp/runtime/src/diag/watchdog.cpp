@@ -417,8 +417,20 @@ void watchdog_start(const WatchdogOptions& opt) {
     const std::string exe = exe_path();
     c.threshold_s = secs;
     c.poll_ms = opt.poll_ms ? opt.poll_ms : 1;
+#if defined(__ANDROID__)
+    // The app's executable is libmain.so in the read-only APK lib directory. Put the freeze report and the "dump_threads"
+    // request file in the writable run directory the Activity sets (XC3_WORKDIR), otherwise the dump request can never arrive.
+    {
+        const char* w = std::getenv("XC3_WORKDIR");
+        std::string dir = (w && *w) ? w : (std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/data/local/tmp");
+        while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+        c.report_path = opt.report_path ? std::string(opt.report_path) : dir + "/xc3_boot_freeze.txt";
+        c.request_path = dir + "/dump_threads";
+    }
+#else
     c.report_path = opt.report_path ? std::string(opt.report_path) : default_report_path(exe);
     c.request_path = exe_dir(exe) + "/dump_threads";
+#endif
     c.on_fire = opt.on_fire;
     c.user = opt.user;
     {

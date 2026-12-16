@@ -522,7 +522,16 @@ struct Renderer::Impl {
         ci.imageArrayLayers = 1;
         ci.imageUsage = usage;
         ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+#if defined(__ANDROID__)
+        // Android's compositor applies the display rotation itself when the swapchain keeps IDENTITY preTransform (the game's
+        // landscape image is in window orientation; SurfaceFlinger turns it for the portrait panel). Taking currentTransform
+        // as preTransform tells the compositor the image is already turned, which showed the game rotated 90 degrees.
+        ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        NXLOG_I(kTag, "swapchain transform: surface currentTransform 0x%x, using IDENTITY (compositor rotates)",
+                static_cast<unsigned>(caps.currentTransform));
+#else
         ci.preTransform = caps.currentTransform;
+#endif
         ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         ci.presentMode = to_vk(active);
         ci.clipped = VK_TRUE;
@@ -776,8 +785,15 @@ bool Renderer::begin_frame(FrameInfo* out) {
             return false;
         }
         if (r == VK_SUBOPTIMAL_KHR) {
-            s.dirty = true;     // finish this frame, rebuild before the next
+#if defined(__ANDROID__)
+            // On Android a landscape window on a portrait panel reports currentTransform ROTATE_90; with IDENTITY preTransform
+            // (the compositor rotates the image) the driver returns SUBOPTIMAL on every acquire. Recreating the swapchain every
+            // frame thrashed 6 images per frame and flooded the log. A real size change sets s.dirty from pixel_size above.
             s.st.out_of_date++;
+#else
+            s.dirty = true;     // finish this frame, rebuild before the next (desktop: the first swapchain can be the pre-realize size)
+            s.st.out_of_date++;
+#endif
         } else if (r != VK_SUCCESS) {
             s.dev->note_device_lost(r, "Renderer::begin_frame(vkAcquireNextImageKHR)");
             NXLOG_E(kTag, "vkAcquireNextImageKHR failed (%d)", static_cast<int>(r));
@@ -965,9 +981,16 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             }
             const VkResult pr = vkQueuePresentKHR(s.dev->queue(), &pi);
             s.st.presents++;
-            if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
+            if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
                 s.dirty = true;
                 s.st.out_of_date++;
+            } else if (pr == VK_SUBOPTIMAL_KHR) {
+#if defined(__ANDROID__)
+                s.st.out_of_date++;   // see begin_frame: normal on Android with IDENTITY preTransform; do not recreate every frame
+#else
+                s.dirty = true;
+                s.st.out_of_date++;
+#endif
             } else if (pr != VK_SUCCESS) {
                 s.dev->note_device_lost(pr, "Renderer::end_frame(vkQueuePresentKHR)");
                 NXLOG_E(kTag, "vkQueuePresentKHR failed (%d)", static_cast<int>(pr));

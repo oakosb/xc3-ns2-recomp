@@ -137,6 +137,10 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     ft::Scope zs(ft::zone_id("pool.import"), 0, static_cast<uint32_t>(g->flags) << 16 | static_cast<uint32_t>(std::min<uint64_t>(size >> 20, 0xffff)));
     nxrt::HitchTimer ht(nxrt::kHpPoolImport);      // the hitch line: an import running beside a slow vkQueueSubmit2 shows here
     gfx::Device& dev = device();
+    if (!dev.features().external_memory_host) {   // never call the absent vkGetMemoryHostPointerPropertiesEXT through a null pointer
+        c.failed = true;
+        return false;
+    }
     const uint64_t start = reinterpret_cast<uint64_t>(g->base) + off;
 
     // Import through a small private view of the same section pages when the range lies in the heap's primary view (see mem::heap_private_view).
@@ -253,10 +257,35 @@ PoolGpu* import_pool(MemoryPool* p) {
     auto* g = new PoolGpu();
     g->flags = p->flags;
     gfx::Device& dev = device();
-    if (!dev.features().external_memory_host || !p->base || !p->size) {
+    if (!p->base || !p->size) {
         g->failed = true;
-        NXLOG_E(kTag, "pool at %p size 0x%llx cannot be imported (%s)", static_cast<void*>(p->base), static_cast<unsigned long long>(p->size),
-                !dev.features().external_memory_host ? "VK_EXT_external_memory_host is missing" : "no storage");
+        NXLOG_E(kTag, "pool at %p size 0x%llx cannot be imported (no storage)", static_cast<void*>(p->base), static_cast<unsigned long long>(p->size));
+        return g;
+    }
+    if (!dev.features().external_memory_host) {
+        // Android / PowerVR (no VK_EXT_external_memory_host): mirror_capture can serve every GPU access from a device-local copy
+        // populated by CPU uploads (cap_ensure_slow / mirror_capture_begin), so a pool only needs a logical PoolGpu, never a host
+        // import. Pools that mirror_capture cannot mirror (virtual, shader-code with copies off) still take the old failure path.
+        if (mirror_capture_on()) {
+            g->base = static_cast<uint8_t*>(p->base);
+            g->size = p->size;
+            g->viewed = false;
+            g->stride = p->size;
+            g->clen = p->size;
+            g->chunks.resize(1);   // placeholder: no host import; device-local mirror chunks live in the Mirror
+            {
+                std::lock_guard<std::mutex> lk(g_live_mu);
+                g_live.insert(g);
+            }
+            g_gauge_pools_live.add(1);
+            static std::atomic<uint32_t> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
+                NXLOG_I(kTag, "pool %p size 0x%llx: no host import; served by its device-local mirror copy",
+                        static_cast<void*>(p->base), static_cast<unsigned long long>(p->size));
+            return g;
+        }
+        g->failed = true;
+        NXLOG_E(kTag, "pool at %p size 0x%llx cannot be imported (VK_EXT_external_memory_host is missing)", static_cast<void*>(p->base), static_cast<unsigned long long>(p->size));
         return g;
     }
     const uint64_t align = std::max<uint64_t>(dev.limits_ext().min_imported_host_alignment, 4096);
@@ -487,7 +516,7 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
         return out;
     }
     const PoolChunk* c = nullptr;
-    if (pg && !pg->failed && off < pg->size) {
+    if (pg && !pg->failed && device().features().external_memory_host && off < pg->size) {
         for (const PoolChunk& s : pg->spans) {
             if (!s.failed && s.buffer && off >= s.off && off < s.off + s.size && size <= s.off + s.size - off) {
                 c = &s;
@@ -912,7 +941,10 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
     const uint64_t b0 = reinterpret_cast<uint64_t>(pg->base);
     const uint64_t ab = mem::alias_base();
     const bool in_alias = b0 >= ab && b0 + pg->size <= ab + mem::kAliasSize;
-    if (!pg->viewed && !(vamm && in_alias)) return nullptr;
+    // Without host imports every pool access has to go through its copy, including pools outside the heap's primary view /
+    // alias window (Android PowerVR fallback).
+    const bool copy_only = !device().features().external_memory_host;
+    if (!pg->viewed && !copy_only && !(vamm && in_alias)) return nullptr;
     const uint64_t budget = mirror_cap_bytes();
     if (budget == 0) return nullptr;
 
@@ -1716,9 +1748,23 @@ void mirror_capture_begin(Frame& f) {
             mem::ww::capture_poll(m.ww, pages);
         } else {   // heap pools: a written page faulted and lost its arm; armed again here before its bytes are read
             mem::ww::take_written(m.ww, pages);
+            if (!pages.empty()) std::sort(pages.begin(), pages.end());
             size_t n = 0;
-            for (uint64_t p : pages)
-                if (any_chunk && arm_timed(m.ww, p, 1)) pages[n++] = p;
+            // One mprotect per contiguous run instead of one per 4 KiB page: XC3's prologue writes ~3200 pages a frame and
+            // re-arming them one by one cost 20-40 ms a frame (hitch "write-watch arming"). Same pages, same regions.
+            for (size_t i = 0; i < pages.size();) {
+                size_t j = i + 1;
+                while (j < pages.size() && pages[j] == pages[j - 1] + 1) ++j;
+                const uint64_t count = j - i;
+                if (any_chunk) {
+                    if (arm_timed(m.ww, pages[i], count)) {
+                        for (size_t k = i; k < j; ++k) pages[n++] = pages[k];
+                    } else {   // a page another view or guard holds: fall back to arming each page that can be
+                        for (size_t k = i; k < j; ++k) if (arm_timed(m.ww, pages[k], 1)) pages[n++] = pages[k];
+                    }
+                }
+                i = j;
+            }
             pages.resize(n);
         }
         if (pages.empty() || !any_chunk) continue;
