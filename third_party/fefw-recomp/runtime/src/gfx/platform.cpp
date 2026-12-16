@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,7 +24,7 @@ constexpr Uint64 kFullscreenWaitMs = 2000;
 
 // All SDL state lives in this file. Everything runs on the thread that created the window.
 bool g_inited = false;
-bool g_quit = false;
+std::atomic<bool> g_quit{false};
 SDL_Window* g_window = nullptr;
 char g_title[192] = {};   // the last title set on the window (window_title()); the overlay's title note reads it back
 
@@ -612,11 +613,11 @@ int pump_events(bool wait, int timeout_ms) {
     return handled;
 }
 
-bool quit_requested() { return g_quit; }
+bool quit_requested() { return g_quit.load(std::memory_order_relaxed); }
 
-void clear_quit() { g_quit = false; }
+void clear_quit() { g_quit.store(false, std::memory_order_relaxed); }
 
-void request_quit() { g_quit = true; }
+void request_quit() { g_quit.store(true, std::memory_order_relaxed); }
 
 uint64_t ticks_ns() { return SDL_GetTicksNS(); }
 

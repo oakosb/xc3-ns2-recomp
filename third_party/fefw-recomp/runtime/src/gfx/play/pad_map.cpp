@@ -70,7 +70,7 @@ uint16_t motor(float amp, double scale) {
 
 }  // namespace
 
-void map_pad(const platform::GamepadRaw& raw, const PadSettings& cfg, hid::NpadInput* out) {
+void map_pad(const platform::GamepadRaw& raw, const PadSettings& cfg, hid::NpadInput* out, bool swap_ab) {
     uint64_t bits = 0;
     // A pressed source adds its remap, or its built-in buttons when it has none (kPadDefault).
     auto press = [&](PadSrc src, uint64_t builtin) {
@@ -83,7 +83,8 @@ void map_pad(const platform::GamepadRaw& raw, const PadSettings& cfg, hid::NpadI
         const uint8_t label = raw.face_label[pos];
         // An out-of-range label has no meaning; fall back to the position.
         const bool by_label = cfg.label_abxy && label < 4;
-        press(static_cast<PadSrc>(pos), hid::btn(by_label ? kLabelBtn[label] : kPosBtn[pos]));
+        const int eff_pos = (!by_label && swap_ab && pos < 2) ? (pos ^ 1) : pos;
+        press(static_cast<PadSrc>(pos), hid::btn(by_label ? kLabelBtn[label] : kPosBtn[eff_pos]));
     }
     for (const ButtonMap& m : kOtherButtons) {
         if (raw.buttons & (1u << m.sdl)) press(m.src, hid::btn(m.btn));

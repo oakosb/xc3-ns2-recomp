@@ -2089,11 +2089,12 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
         }
         ImGui::PopStyleColor();
 
-        const float close_w = px(92.0f);
+        const float close_w = px(104.0f);
         const float lang_w = px(96.0f);
         const float quit_w = px(104.0f);
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
         const float right_x = ImGui::GetWindowContentRegionMax().x;
-        ImGui::SameLine(std::max(px(260.0f), right_x - close_w - lang_w - quit_w - px(18.0f)));
+        ImGui::SameLine(std::max(px(260.0f), right_x - close_w - lang_w - quit_w - 2.0f * gap));
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.46f, 0.14f, 0.16f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.62f, 0.20f, 0.22f, 1.0f));
         if (ImGui::Button(tr("退出游戏", "Quit game"), ImVec2(quit_w, 0.0f))) ImGui::OpenPopup("##quit_confirm");

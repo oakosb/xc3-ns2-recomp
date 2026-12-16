@@ -906,7 +906,19 @@ void poll_pads(uint64_t now) {
         platform::GamepadRaw raw;
         if (!platform::gamepad_poll(infos[i].id, &raw)) continue;
         hid::NpadInput tmp;
-        map_pad(raw, st.settings.pad, &tmp);
+        const PromptStyle ps = st.settings.prompts.style;
+        const bool is_non_switch = ps != PromptStyle::Switch && ps != PromptStyle::Keyboard &&
+                                   (ps == PromptStyle::Xbox || ps == PromptStyle::PlayStation ||
+                                    infos[i].kind != input::PadKind::Switch);
+        const bool swap_ab = is_non_switch && !st.settings.pad.label_abxy &&
+                             st.settings.prompts.confirm == ConfirmButton::South;
+        static int s_last_swap = -1;
+        if (s_last_swap != (swap_ab ? 1 : 0)) {
+            s_last_swap = swap_ab ? 1 : 0;
+            NXLOG_I(kTag, "pad confirm swap -> %s (style=%d, kind=%d, confirm=%d)", swap_ab ? "south" : "east",
+                    static_cast<int>(ps), static_cast<int>(infos[i].kind), static_cast<int>(st.settings.prompts.confirm));
+        }
+        map_pad(raw, st.settings.pad, &tmp, swap_ab);
         {   // a pressed button or a stick well off centre makes this the pad the prompts follow
             auto off_centre = [](hid::StickValue v) { return static_cast<int64_t>(v.x) * v.x + static_cast<int64_t>(v.y) * v.y > 20000ll * 20000ll; };
             if (tmp.buttons != 0 || off_centre(tmp.left) || off_centre(tmp.right)) {
@@ -1047,6 +1059,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
         NXLOG_W(kTag, "the frame-boundary hook runs on another thread than the one that started play mode: SDL events are not pumped");
     }
     if (st.window && on_pump_thread) platform::pump_events();
+    if (st.window && st.quit_on_close && platform::quit_requested()) quit_now("exit requested");
 
     // settings queued by the page
     apply_pending_settings(now);
@@ -1241,6 +1254,7 @@ void keyboard_service() {
     last_ms = t;
     G& st = g();
     if (!st.started) return;
+    if (st.window && st.quit_on_close && platform::quit_requested()) quit_now("exit requested");
     const bool swkbd = st.overlay && st.overlay->keyboard_open();
     if (!swkbd && st.hook_update != 0) return;
     const uint64_t now = now_ns();

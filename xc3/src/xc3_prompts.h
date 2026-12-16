@@ -64,7 +64,9 @@ struct TrackedAtlas {
     uint32_t tex_id = 0;
     int applied_style = -1;
     bool applied_label_abxy = false;
+    int applied_confirm = -1;
     bool saved = false;
+    int fails = 0;
     std::array<std::vector<uint8_t>, 4> orig_blocks{};  // row 0, cols 4..7 = X, Y, A, B
 };
 
@@ -183,9 +185,10 @@ inline Style resolve_style(const nxrt::play::LivePadConfig &pcfg) {
         default: break;               // Auto (4)
     }
     // Auto: match the first connected gamepad (PlayStation -> PlayStation, Switch -> Switch, Xbox/Other -> Xbox).
-    const uint32_t n = nxrt::input::gamepad_count();
-    for (uint32_t i = 0; i < n; ++i) {
-        const nxrt::input::PadKind k = nxrt::input::gamepad_kind_of(i);
+    nxrt::input::GamepadInfo infos[8];
+    const size_t n = nxrt::input::gamepad_list(infos, 8);
+    for (size_t i = 0; i < n; ++i) {
+        const nxrt::input::PadKind k = infos[i].kind;
         if (k == nxrt::input::PadKind::PlayStation) return kStylePlayStation;
         if (k == nxrt::input::PadKind::Switch) return kStyleSwitch;
         if (k == nxrt::input::PadKind::Xbox || k == nxrt::input::PadKind::Other) return kStyleXbox;
@@ -311,17 +314,18 @@ inline std::vector<uint8_t> encode_bc7_mip_chain(const std::vector<uint8_t> &rgb
     return blocks;
 }
 
-inline void apply_atlas(const AtlasSpec &spec, TrackedAtlas &tr, Style style, bool label_abxy) {
+inline bool apply_atlas(const AtlasSpec &spec, TrackedAtlas &tr, Style style, bool label_abxy, int prompt_confirm) {
     if (!tr.saved) {
         for (int k = 0; k < 4; ++k) {
             const uint32_t cx = static_cast<uint32_t>(4 + k) * spec.cell;
             if (!nxrt::gfx::texture_read_bc7_mip_blocks(tr.tex_id, cx, 0, spec.cell, spec.cell, &tr.orig_blocks[k])) {
-                return;
+                return false;
             }
         }
         tr.saved = true;
     }
 
+    const bool south_confirms = (prompt_confirm == 0);
     bool ok = true;
     if (style == kStyleSwitch || (style == kStyleXbox && label_abxy)) {
         // Restore native Switch letters (X, Y, A, B): also matches Xbox when label_abxy=true.
@@ -331,18 +335,22 @@ inline void apply_atlas(const AtlasSpec &spec, TrackedAtlas &tr, Style style, bo
                                                          tr.orig_blocks[k].data(), tr.orig_blocks[k].size());
         }
     } else if (style == kStyleXbox) {
-        // Positional Xbox swap: col4(North X)->Y(1), col5(West Y)->X(0), col6(East A)->B(3), col7(South B)->A(2).
-        constexpr int kSwap[4] = {1, 0, 3, 2};
+        // Xbox glyphs: North(X)->Y(1), West(Y)->X(0); East(A/Confirm) & South(B/Cancel) follow ConfirmButton.
+        constexpr int kSwapEast[4]  = {1, 0, 3, 2};  // East confirms: A->B, B->A
+        constexpr int kSwapSouth[4] = {1, 0, 2, 3};  // South confirms: A->A, B->B
+        const int *swap = south_confirms ? kSwapSouth : kSwapEast;
         for (int k = 0; k < 4 && ok; ++k) {
             const uint32_t cx = static_cast<uint32_t>(4 + k) * spec.cell;
-            const auto &src = tr.orig_blocks[kSwap[k]];
+            const auto &src = tr.orig_blocks[swap[k]];
             ok = nxrt::gfx::texture_write_bc7_mip_blocks(tr.tex_id, cx, 0, spec.cell, spec.cell, src.data(), src.size());
         }
     } else {
-        // PlayStation glyphs: positional [Triangle, Square, Circle, Cross], or label-matched [Square, Triangle, Cross, Circle].
-        constexpr PsGlyph kPos[4] = {kPsTriangle, kPsSquare, kPsCircle, kPsCross};
-        constexpr PsGlyph kLab[4] = {kPsSquare, kPsTriangle, kPsCross, kPsCircle};
-        const PsGlyph *map = label_abxy ? kLab : kPos;
+        // PlayStation glyphs: East confirms [Triangle, Square, Circle, Cross], South confirms [Triangle, Square, Cross, Circle],
+        // or label-matched [Square, Triangle, Cross, Circle].
+        constexpr PsGlyph kPosEast[4]  = {kPsTriangle, kPsSquare, kPsCircle, kPsCross};
+        constexpr PsGlyph kPosSouth[4] = {kPsTriangle, kPsSquare, kPsCross, kPsCircle};
+        constexpr PsGlyph kLab[4]      = {kPsSquare, kPsTriangle, kPsCross, kPsCircle};
+        const PsGlyph *map = label_abxy ? kLab : (south_confirms ? kPosSouth : kPosEast);
         for (int k = 0; k < 4 && ok; ++k) {
             const uint32_t cx = static_cast<uint32_t>(4 + k) * spec.cell;
             const std::vector<uint8_t> rgba = render_ps_cell(spec.cell, map[k], spec.warm_glow);
@@ -354,9 +362,11 @@ inline void apply_atlas(const AtlasSpec &spec, TrackedAtlas &tr, Style style, bo
     if (ok) {
         tr.applied_style = static_cast<int>(style);
         tr.applied_label_abxy = label_abxy;
-        NXLOG_I(kTag, "patched %s (tex %u) -> %s%s", spec.name, tr.tex_id, style_name(style),
-                label_abxy ? " (label_abxy)" : "");
+        tr.applied_confirm = prompt_confirm;
+        NXLOG_I(kTag, "patched %s (tex %u) -> %s%s (confirm=%s)", spec.name, tr.tex_id, style_name(style),
+                label_abxy ? " (label_abxy)" : "", south_confirms ? "south" : "east");
     }
+    return ok;
 }
 
 }  // namespace detail
@@ -375,17 +385,17 @@ inline void start_watcher() {
             const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
             const detail::Style style = detail::resolve_style(pcfg);
             const bool label_abxy = pcfg.label_abxy;
+            const int prompt_confirm = pcfg.prompt_confirm;
             if (static_cast<int>(style) != last_logged_style) {
                 last_logged_style = static_cast<int>(style);
-                NXLOG_I(detail::kTag, "active prompt style -> %s (req=%d, label_abxy=%d)",
-                        detail::style_name(style), pcfg.prompt_style, label_abxy ? 1 : 0);
+                NXLOG_I(detail::kTag, "active prompt style -> %s (req=%d, label_abxy=%d, confirm=%d)",
+                        detail::style_name(style), pcfg.prompt_style, label_abxy ? 1 : 0, prompt_confirm);
             }
-            // Only scan the NVN texture registry until each atlas is found (every 1 s); once tracked,
-            // never hold the texture registry lock during gameplay or cutscenes.
+            // Scan once a second for newly loaded button atlases (the game can free and reload UI textures under a new id).
             const bool do_scan = (tick % 4u == 0u);
             for (size_t i = 0; i < 2; ++i) {
                 const auto &spec = detail::kAtlases[i];
-                if (tracked[i].empty() && do_scan) {
+                if (do_scan) {
                     const std::vector<uint32_t> found = nxrt::gfx::texture_find_by_hash(
                         detail::kNvnFormatBptcUnorm, spec.width, spec.height, spec.prefix_hash, 4096, &seen_ids[i]);
                     for (uint32_t id : found) {
@@ -396,15 +406,29 @@ inline void start_watcher() {
                         NXLOG_I(detail::kTag, "tracked %s as live texture %u (%ux%u)", spec.name, id, spec.width, spec.height);
                     }
                 }
-                for (auto &tr : tracked[i]) {
-                    if (tr.applied_style == static_cast<int>(style) && tr.applied_label_abxy == label_abxy) continue;
+                for (size_t j = 0; j < tracked[i].size();) {
+                    auto &tr = tracked[i][j];
+                    if (tr.applied_style == static_cast<int>(style) && tr.applied_label_abxy == label_abxy &&
+                        tr.applied_confirm == prompt_confirm) {
+                        ++j;
+                        continue;
+                    }
                     // Avoid writing untouched Switch blocks on initial discovery when Switch is selected.
                     if (tr.applied_style == -1 && style == detail::kStyleSwitch) {
                         tr.applied_style = static_cast<int>(style);
                         tr.applied_label_abxy = label_abxy;
+                        tr.applied_confirm = prompt_confirm;
+                        ++j;
                         continue;
                     }
-                    detail::apply_atlas(spec, tr, style, label_abxy);
+                    if (detail::apply_atlas(spec, tr, style, label_abxy, prompt_confirm)) {
+                        tr.fails = 0;
+                        ++j;
+                    } else if (++tr.fails >= 3) {
+                        tracked[i].erase(tracked[i].begin() + static_cast<ptrdiff_t>(j));
+                    } else {
+                        ++j;
+                    }
                 }
             }
         }

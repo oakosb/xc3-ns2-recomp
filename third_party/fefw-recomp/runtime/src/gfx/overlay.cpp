@@ -776,6 +776,10 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
             "C:\\Windows\\Fonts\\msyh.ttc",
             "C:\\Windows\\Fonts\\Deng.ttf",
             "C:\\Windows\\Fonts\\simhei.ttf",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/TTF/NotoSansCJK-Regular.ttc",
         };
         for (const char* path : kCjkFonts) {
             if (std::filesystem::exists(path, ec) && !ec) {
@@ -803,6 +807,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
         if (const std::filesystem::path ex = exe_dir_for_fonts(); !ex.empty()) {
             bundled.push_back(ex / "fonts" / kBundledFont);
             bundled.push_back(ex / "assets" / "fonts" / kBundledFont);
+            bundled.push_back(ex / ".." / ".." / "third_party" / "fefw-recomp" / "runtime" / "assets" / "fonts" / kBundledFont);
         }
         bundled.push_back(std::filesystem::current_path(ec) / "assets" / "fonts" / kBundledFont);
         if (!font_loaded) {
