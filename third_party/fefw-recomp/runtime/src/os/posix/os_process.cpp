@@ -76,6 +76,7 @@ uint64_t status_value(const std::string& text, const char* key) {
     // ExitThread ends the calling thread; a join on it returns from then on. The code is kept in the thread's
     // record (the trampoline's cleanup publishes the exit) for whoever asks for it.
     if (posix_detail::ThreadRec* r = posix_detail::current_thread_rec()) r->ret = code;
+    if (sigjmp_buf* jb = posix_detail::current_thread_exit_jmp()) siglongjmp(*jb, 1);
     pthread_exit(reinterpret_cast<void*>(uintptr_t(code)));
 }
 

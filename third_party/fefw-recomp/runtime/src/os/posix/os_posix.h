@@ -5,6 +5,7 @@
 #include "nxrt/os.h"
 
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <time.h>
 #include <ucontext.h>
@@ -190,6 +191,7 @@ void thread_exit_cleanup(void* p);
 extern thread_local ThreadRec* t_thread_rec;   // the trampoline's record (null on a thread not made by Thread::start)
 ThreadRec* thread_rec();                       // the calling thread's record (created on demand)
 ThreadRec* current_thread_rec();               // the record set by the trampoline, or null on a foreign thread
+sigjmp_buf*& current_thread_exit_jmp();        // thread_trampoline's exit jump buffer (avoids pthread_exit forced unwind)
 ThreadRec* thread_rec_ref(uint32_t tid);       // a reference to the record of a live thread, or null
 ThreadRec* thread_rec_ref_by_handle(void* handle);
 // The live thread handles (for wait_any: a thread handle waits on the thread's exit signal).

@@ -139,6 +139,10 @@ ThreadRec* thread_rec_ref_by_handle(void* handle) {
     return h ? h->rec : nullptr;
 }
 
+thread_local sigjmp_buf* t_exit_jmp = nullptr;
+
+sigjmp_buf*& current_thread_exit_jmp() { return t_exit_jmp; }
+
 // ---- the trampoline -----------------------------------------------------------------------------------------------
 
 // The thread of Thread::start. The handle block carries the start parameters and the gate.
@@ -202,11 +206,18 @@ void* thread_trampoline(void* p) {
     else if (r->ideal >= 0) set_affinity_of(r, 1ull << r->ideal);
     if (r->has_priority) set_priority_of(r, r->priority);
     r->started.store(true, std::memory_order_release);
-    // The exit bookkeeping runs whether the function returns or the thread exits from inside it.
+    // The exit bookkeeping runs whether the function returns or the thread calls exit_thread() from inside it.
+    // Jumping back here with siglongjmp instead of calling pthread_exit avoids glibc's _Unwind_ForcedUnwind
+    // colliding with zig's static libunwind (which jumped to 0x0 on guest svcExitThread).
     pthread_cleanup_push(thread_exit_cleanup, h);
-    uint32_t ret = 0;
-    if (fn) ret = fn(arg);
-    r->ret = ret;
+    sigjmp_buf exit_jb;
+    t_exit_jmp = &exit_jb;
+    if (sigsetjmp(exit_jb, 0) == 0) {
+        uint32_t ret = 0;
+        if (fn) ret = fn(arg);
+        r->ret = ret;
+    }
+    t_exit_jmp = nullptr;
     pthread_cleanup_pop(1);
     return nullptr;
 }
