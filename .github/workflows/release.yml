@@ -820,20 +820,44 @@ jobs:
 
           ### What is new in this release
 
-          - **Cutscenes play.** The Windows build had no VP9 or Vorbis decoder at all, so every film drew a blank
-            (green) frame with no audio. Both are now built for Windows with the same compiler as the runtime and
-            shipped inside the package. `nxrt.log` reports `av1=1 vp9=1 vorbis=1`.
-          - **Setup prepares the pipelines.** Set up now ends with a `prepare` step that compiles the paired shader
-            programs once, for your GPU, instead of leaving that cost to your first launch. It writes
-            `shader_cache/prepare.state`, which is tied to your GPU and driver, and no game data is recorded.
-          - **All add-on shaders are indexed.** Setup read only the base game's archive, so ~6,900 shaders were
-            missing and the game compiled them mid-play. Every `bf3.ard` / `bf3_dlcNN.ard` is read now.
+          A performance, rendering and stability pass over the ~60 commits since v0.2.2.
+
+          **Performance**
+          - **Less work per draw:** the replay's lean fast paths (lean draws, pushed uniforms, held-result memos) plus a command-buffer
+            lock that is a spin lock instead of a mutex; pipelines build off the render thread.
+          - **Faster host paths:** the system tick comes from the TSC, `/proc/self/status` replaces `smaps_rollup` for RSS (the periodic
+            two-second stall is gone), the starvation guard stops re-opening `/proc` every poll, and the CPU core list is built once.
+          - **GPU:** dynamic-rendering local read keeps colour-feedback barriers inside the pass, in-pass occlusion queries, zero-copy
+            Intel feedback/storage reads, a 10x10 shared-memory TAAU tile cache, and direct RGBA8 LDR TAAU output.
+
+          **Rendering**
+          - **Particles and effects:** the particle simulator's switch fallthrough is repaired, geometry outputs reset on every emit,
+            flat attributes come from the last vertex as NVN does, and the XFB counters report the console's stream.
+          - **Terminal effects:** skybox feedback loop, divisor>1 instancing, TAAU LDR/mask handling, 3D render targets, 2D-of-3D views,
+            and Intel ANV smoke flicker.
+          - **Colour:** `FMin`/`FMax`/`FClamp` keep NVIDIA's NaN behaviour, and the SDR swapchain can use the console's sRGB encode.
+
+          **Stability and diagnostics**
+          - **Device loss:** a first-Vulkan-failure tracker, a host-memory section in every dump, per-draw GPU markers, and a clean exit
+            (report file first) instead of stalling at 0 fps. A stale pushed descriptor that could hang the Intel driver is fixed by
+            leaving that optimisation off.
+          - **Intel `igc64` crash:** a pipeline that faults is recorded and dumped, shaders the driver cannot compile are refused, and
+            geometry programs stay out of fast linking.
+          - **Memory:** the Switch 2 footprint limit is 48 GB (16 tripped at about 12 GB of real use), and the write-watch capture cap no
+            longer drops bursts over 16 MiB. Thread exit no longer trips zig's libunwind.
+          - **Textures:** a leaked image reference when a finalized texture shares a live one is fixed, layered compressed copies keep
+            their last block column, and first-visit preparation evicts less.
+          - **Android:** PowerVR/handheld bring-up (experimental, same scope as before).
+          - **`install.sh`:** bootstraps the pinned `nxrecomp` tree from its published tarball, because the old upstream clone no longer
+            exists.
 
           ### Scope, honestly
 
-          The prologue is what we can point at: it boots, the film plays, and it reaches gameplay. Beyond that this
-          is a work in progress - later areas, battles and the rest of the story have had far less testing. If
-          something breaks, the launcher's `setup.log` and the install's `nxrt.log` are what make a report useful.
+          The prologue and the first open areas are what we can point at: it boots, films play, and it reaches gameplay,
+          menus and field traversal. Later areas, battles and the rest of the story have had far less testing. The Windows
+          package is built by CI but was not re-tested this cycle; the previous package was functional and nothing here is
+          platform-specific by design. If something breaks, the launcher's `setup.log` and the install's `nxrt.log` are what
+          make a report useful.
 
           ### Known issue: Intel GPUs crash mid-cutscene
 
@@ -858,6 +882,6 @@ jobs:
           # "read dist/runtime: is a directory" (run 47968356209).
           mapfile -t ASSETS < <(find dist -maxdepth 1 -type f ! -name SHA256SUMS.txt | sort)
           gh release create "$TAG" "${ASSETS[@]}" dist/SHA256SUMS.txt \
-            --title "XC3 NS2 $TAG" \
+            --title "XC3 NS2 $TAG — Performance, Rendering & Stability" \
             --notes-file release-notes.md \
             $PRERELEASE_FLAG
