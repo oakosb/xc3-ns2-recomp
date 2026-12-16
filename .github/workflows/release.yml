@@ -810,71 +810,35 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
           cat > release-notes.md <<'EOF'
-          ## Xenoblade Chronicles 3 NS2 — Portable Release
+          ## Xenoblade Chronicles 3 NS2
 
-          ### Windows
-          Download **`xc3-ns2-windows-x64.zip`**, unzip anywhere, run **`xc3-launcher.exe`**, select your legal Nintendo Switch 2 Edition dump (or `.nup`), and click **Set up**. Everything needed to lift, compile, link `xc3_boot.exe`, and translate shaders is bundled inside `app/` — no Visual Studio, Python, Zig, or .NET installation required.
+          **Windows:** unzip `xc3-ns2-windows-x64.zip`, run `xc3-launcher.exe`, select your legal dump, click **Set up**.
+          **Linux:** `chmod +x` the AppImage and run it, select your dump, click **Set up**. Installs and saves live in
+          `~/.local/share/xc3-ns2-recomp`.
 
-          ### Linux
-          Download **`xc3-launcher_*_amd64.AppImage`**, mark it executable (`chmod +x`), run it, select your legal Nintendo Switch 2 Edition dump (or `.nup`), and click **Set up**. Everything needed to lift, compile, link native Linux `xc3_boot`, and translate shaders is bundled inside the AppImage — no Wine/Proton, Python, Zig, LLVM, or .NET installation required. Installs and saves live in `~/.local/share/xc3-ns2-recomp` by default (configurable in Settings).
+          Everything needed to lift, compile and translate shaders ships inside the package. No game files are included.
 
-          ### What is new in this release
+          ### What is new in 0.2.3
 
-          A performance, rendering and stability pass over the ~60 commits since v0.2.2.
+          **Performance** — replay fast paths and a spin-lock command buffer; pipelines build off the render thread; TSC system
+          tick, O(1) RSS, cheaper scheduler polls; colour-feedback barriers stay inside the pass, in-pass occlusion queries,
+          zero-copy Intel feedback reads, TAAU shared-memory tiles.
 
-          **Performance**
-          - **Less work per draw:** the replay's lean fast paths (lean draws, pushed uniforms, held-result memos) plus a command-buffer
-            lock that is a spin lock instead of a mutex; pipelines build off the render thread.
-          - **Faster host paths:** the system tick comes from the TSC, `/proc/self/status` replaces `smaps_rollup` for RSS (the periodic
-            two-second stall is gone), the starvation guard stops re-opening `/proc` every poll, and the CPU core list is built once.
-          - **GPU:** dynamic-rendering local read keeps colour-feedback barriers inside the pass, in-pass occlusion queries, zero-copy
-            Intel feedback/storage reads, a 10x10 shared-memory TAAU tile cache, and direct RGBA8 LDR TAAU output.
+          **Rendering** — particle simulator switch fallthrough, geometry-output reset on every emit, flat attributes from the
+          last vertex, console XFB counters; skybox feedback, divisor>1 instancing, TAAU LDR/mask, 3D render targets, Intel ANV
+          smoke flicker; NVIDIA NaN min/max, console sRGB encode for SDR.
 
-          **Rendering**
-          - **Particles and effects:** the particle simulator's switch fallthrough is repaired, geometry outputs reset on every emit,
-            flat attributes come from the last vertex as NVN does, and the XFB counters report the console's stream.
-          - **Terminal effects:** skybox feedback loop, divisor>1 instancing, TAAU LDR/mask handling, 3D render targets, 2D-of-3D views,
-            and Intel ANV smoke flicker.
-          - **Colour:** `FMin`/`FMax`/`FClamp` keep NVIDIA's NaN behaviour, and the SDR swapchain can use the console's sRGB encode.
+          **Stability** — device-loss reports and a clean exit, plus a stale-descriptor hang fix on Intel; pipeline-fault capture
+          and shader refusal for the Intel `igc64` compiler; 48 GB memory ceiling, write-watch burst fix, thread-exit unwind;
+          texture-lifetime and layered-copy fixes; Android PowerVR bring-up.
 
-          **Stability and diagnostics**
-          - **Device loss:** a first-Vulkan-failure tracker, a host-memory section in every dump, per-draw GPU markers, and a clean exit
-            (report file first) instead of stalling at 0 fps. A stale pushed descriptor that could hang the Intel driver is fixed by
-            leaving that optimisation off.
-          - **Intel `igc64` crash:** a pipeline that faults is recorded and dumped, shaders the driver cannot compile are refused, and
-            geometry programs stay out of fast linking.
-          - **Memory:** the Switch 2 footprint limit is 48 GB (16 tripped at about 12 GB of real use), and the write-watch capture cap no
-            longer drops bursts over 16 MiB. Thread exit no longer trips zig's libunwind.
-          - **Textures:** a leaked image reference when a finalized texture shares a live one is fixed, layered compressed copies keep
-            their last block column, and first-visit preparation evicts less.
-          - **Android:** PowerVR/handheld bring-up (experimental, same scope as before).
-          - **`install.sh`:** bootstraps the pinned `nxrecomp` tree from its published tarball, because the old upstream clone no longer
-            exists.
+          **Setup** — `install.sh` (and the launcher's Set up) bootstrap the pinned `nxrecomp` tarball, since the old upstream
+          clone is gone.
 
-          ### Scope, honestly
+          ### Scope
 
-          The prologue and the first open areas are what we can point at: it boots, and it reaches gameplay, menus and
-          field traversal. Later areas, battles and the rest of the story have had far less testing. The Windows
-          package is built by CI but was not re-tested this cycle; the previous package was functional and nothing here is
-          platform-specific by design. If something breaks, the launcher's `setup.log` and the install's `nxrt.log` are what
-          make a report useful.
-
-          ### Known issue: Intel GPUs crash mid-cutscene
-
-          On Intel integrated graphics the game can die with `HOST EXCEPTION 0xC0000005` inside `igc64.dll` (Intel's
-          shader compiler) a few minutes in, usually during a cutscene, with the frame rate still at 60. Add
-
-          ```
-          [nvn]
-          gpl = 0
-          ```
-
-          under `[nvn]` in `nxrt.ini` beside `xc3_boot.exe` and it stops. This is left off-by-default only for that one
-          workaround: it costs some pipeline reuse, so it is not something to enable unless you see the crash. Whether
-          Arc (Alchemist/Battlemage) is affected is unknown - they use a different compiler generation.
-
-          > **Note:** Per GPL-3.0 and project invariants, releases ship **only** the launcher, generic runtime libraries, and build tools — no game files, NSOs, RomFS, lifted C++, shader caches, or `xc3_boot` binaries are included.
-
+          Prologue and the first open areas are tested on Linux; the Windows package is built by CI but was not re-tested this
+          cycle. Later areas, battles and the rest of the story have had less testing — `nxrt.log` is what makes a report useful.
           EOF
 
           # Only the top-level files are release assets. dist also holds the unpacked win-runtime intermediate
