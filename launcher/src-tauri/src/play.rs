@@ -381,7 +381,7 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
         cmd.current_dir(&dir);
         // the upscaler DLLs ship next to the launcher (upscalers/fsr, upscalers/streamline), which need not be the run folder
         // (on Linux as xc3_boot.exe sees it under Wine: Z:/...)
-        if cfg!(windows) {
+        if cfg!(windows) || is_native_linux {
             cmd.env("NXRT_LAUNCHER_DIR", &launcher_dir);
         } else {
             cmd.env("NXRT_LAUNCHER_DIR", crate::dump::game_path(&launcher_dir));

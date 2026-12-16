@@ -102,15 +102,31 @@ fn payload_python(payload: &Path) -> Option<PathBuf> {
     linux.is_file().then_some(linux)
 }
 
+/// Bundled read-only payload inside a standalone Linux AppImage (`$APPDIR/usr/share/xc3-ns2/app`).
+#[cfg(target_os = "linux")]
+fn appimage_payload_dir() -> Option<PathBuf> {
+    let appdir = PathBuf::from(std::env::var_os("APPDIR")?);
+    let cand = appdir.join("usr").join("share").join("xc3-ns2").join("app");
+    payload_python(&cand).is_some().then_some(cand)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn appimage_payload_dir() -> Option<PathBuf> {
+    None
+}
+
 /// The folder holding the package's payload (tools/python, runtime/, engine/, xc3/, third_party/): <install root>/app once
-/// the install has been migrated, the install root itself for an install from before that, and the checkout in a checkout.
+/// the install has been migrated, the bundled AppImage payload on Linux, the install root itself for an install from before that,
+/// and the checkout in a checkout.
 pub(crate) fn payload_root(root: &Path) -> PathBuf {
     let app = app_dir(root);
     if payload_python(&app).is_some() {
-        app
-    } else {
-        root.to_path_buf()
+        return app;
     }
+    if let Some(bundled) = appimage_payload_dir() {
+        return bundled;
+    }
+    root.to_path_buf()
 }
 
 /// The release package's folder, when the launcher runs in one: the tools it carries are what makes the package
@@ -404,6 +420,17 @@ fn repo_of(cfg: &Config) -> Option<PathBuf> {
 fn game_dir_of(cfg: &Config, repo: &Path) -> PathBuf {
     if cfg.game_dir.trim().is_empty() {
         if package_tools().is_some() {
+            // Standalone Linux AppImage: default to a persistent writable XDG data directory so running from
+            // ~/Downloads or /usr/local/bin never clutters that folder or fails with EACCES, and AppImage updates
+            // keep existing builds, saves, and shader caches intact.
+            if appimage_payload_dir().is_some() {
+                if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                    return PathBuf::from(xdg).join("xc3-ns2-recomp");
+                }
+                if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                    return PathBuf::from(home).join(".local").join("share").join("xc3-ns2-recomp");
+                }
+            }
             return exe_dir();
         }
         repo.join("build").join(if cfg!(windows) { "run-mingw" } else { "run-native" })

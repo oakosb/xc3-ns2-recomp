@@ -283,8 +283,254 @@ jobs:
           name: win-runtime
           path: win-runtime-stage
 
+  build-linux-runtime:
+    name: Linux Runtime Libs & Shader Harness (zig x86_64-linux-gnu.2.35)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install build tools & SDL3 Linux headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build curl xz-utils git unzip nasm pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev \
+            libdbus-1-dev libudev-dev libasound2-dev libpulse-dev \
+            libpipewire-0.3-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev
+
+      - name: Install Zig 0.14.0 (compiler for runtime + bundled tool)
+        run: |
+          set -euo pipefail
+          curl -sSL --fail --retry 3 \
+            https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz \
+            -o /tmp/zig-linux.tar.xz
+          sudo mkdir -p /opt/zig /opt/zig-wrappers
+          sudo tar -xJf /tmp/zig-linux.tar.xz --strip-components=1 -C /opt/zig
+          rm -f /tmp/zig-linux.tar.xz
+          # Wrap zig cc/c++ targeting glibc 2.35 so the prebuilt runtime libs and user-lifted C++ share the exact
+          # same compiler, libc++, and glibc ABI across Ubuntu 22.04+, Arch, Fedora, Debian 12+, and SteamOS.
+          printf '#!/bin/sh\nexec /opt/zig/zig cc -target x86_64-linux-gnu.2.35 "$@"\n' | sudo tee /opt/zig-wrappers/zig-cc >/dev/null
+          printf '#!/bin/sh\nexec /opt/zig/zig c++ -target x86_64-linux-gnu.2.35 "$@"\n' | sudo tee /opt/zig-wrappers/zig-cxx >/dev/null
+          printf '#!/bin/sh\nexec /opt/zig/zig ar "$@"\n' | sudo tee /opt/zig-wrappers/zig-ar >/dev/null
+          printf '#!/bin/sh\nexec /opt/zig/zig ranlib "$@"\n' | sudo tee /opt/zig-wrappers/zig-ranlib >/dev/null
+          sudo chmod +x /opt/zig-wrappers/zig-*
+          /opt/zig/zig version
+
+      - name: Bootstrap & patch nxrecomp
+        run: |
+          set -euo pipefail
+          mkdir -p third_party/nxrecomp
+          curl -sSL --fail --retry 3 \
+            https://github.com/weile10000/xc2-ns2-recomp/releases/download/v0.1.0/nxrecomp-e7a5a54-xc2.tar.gz \
+            -o /tmp/nxrecomp.tar.gz
+          tar -xzf /tmp/nxrecomp.tar.gz -C third_party/nxrecomp --strip-components=1
+          rm -f /tmp/nxrecomp.tar.gz
+          for p in tools/lifter/patches/*.patch; do
+            if patch -d third_party/nxrecomp -p1 --forward --dry-run < "$p" >/dev/null 2>&1; then
+              echo "Applying $p"
+              patch -d third_party/nxrecomp -p1 --forward < "$p"
+            else
+              echo "Already applied (skipping): $p"
+            fi
+          done
+          mkdir -p third_party/nxrecomp/recomp/games/xc3ns2
+          cp -f xc3/recomp/xc3ns2/config.py third_party/nxrecomp/recomp/games/xc3ns2/config.py
+
+      - name: Fetch pinned dependency sources
+        run: |
+          set -euo pipefail
+          DEPS="$PWD/build/deps-src"
+          mkdir -p "$DEPS"
+          fetch() {
+            local dir="$DEPS/$1" url="$2"
+            if [ -d "$dir" ]; then echo "$1: already present"; return 0; fi
+            local tmp; tmp="$(mktemp -d)"
+            curl -sSL --fail --retry 3 "$url" -o "$tmp/pkg"
+            mkdir -p "$tmp/x"
+            case "$url" in
+              *.zip) unzip -q "$tmp/pkg" -d "$tmp/x" ;;
+              *)     tar -xf "$tmp/pkg" -C "$tmp/x" ;;
+            esac
+            local root="$tmp/x"
+            if [ "$(ls -A "$root" | wc -l)" -eq 1 ] && [ -d "$root"/*/ ]; then root="$(ls -d "$root"/*/)"; fi
+            mv "$root" "$dir"
+            rm -rf "$tmp"
+            echo "$1: fetched"
+          }
+          fetch sdl3-src             https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz
+          fetch vulkan_headers-src   https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
+          fetch volk-src             https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
+          fetch vma-src              https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/archive/refs/tags/v3.4.0.zip
+          fetch imgui-src            https://github.com/ocornut/imgui/archive/refs/tags/v1.92.9b.zip
+          fetch zstd-src             https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+
+      - name: Build native Linux runtime libraries & XC3 entry objects
+        run: |
+          set -euo pipefail
+          REPO="$PWD"
+          RUNTIME="$REPO/third_party/fefw-recomp/runtime"
+          RT_BUILD="$REPO/build/linux-rt"
+          DEPS_CACHE="$REPO/build/deps-src"
+          CC_WRAP="/opt/zig-wrappers/zig-cc"
+          CXX_WRAP="/opt/zig-wrappers/zig-cxx"
+          AR_WRAP="/opt/zig-wrappers/zig-ar"
+          RANLIB_WRAP="/opt/zig-wrappers/zig-ranlib"
+
+          # ---- media codecs (libvpx, libogg, libvorbis), built statically with zig cc ----
+          CODEC_PREFIX="$REPO/build/codec-linux"
+          CODEC_SRC="$REPO/build/codec-src"
+          mkdir -p "$CODEC_PREFIX" "$CODEC_SRC"
+
+          if [ ! -d "$CODEC_SRC/libvpx" ]; then
+            git clone --quiet --depth 1 --branch v1.15.0 https://chromium.googlesource.com/webm/libvpx "$CODEC_SRC/libvpx"
+          fi
+          mkdir -p "$CODEC_SRC/libvpx-build"
+          (
+            cd "$CODEC_SRC/libvpx-build"
+            export CC="$CC_WRAP" CXX="$CXX_WRAP" AR="$AR_WRAP" RANLIB="$RANLIB_WRAP" AS=nasm
+            "$CODEC_SRC/libvpx/configure" --target=x86_64-linux-gcc --as=nasm \
+              --disable-vp9-encoder --enable-vp9-decoder --disable-vp8-encoder \
+              --disable-examples --disable-tools --disable-docs --disable-unit-tests \
+              --enable-static --disable-shared --prefix="$CODEC_PREFIX" >/dev/null
+            make -j"$(nproc)" >/dev/null
+            make install >/dev/null
+          )
+
+          if [ ! -d "$CODEC_SRC/ogg" ]; then
+            git clone --quiet --depth 1 --branch v1.3.5 https://github.com/xiph/ogg.git "$CODEC_SRC/ogg"
+            git clone --quiet --depth 1 --branch v1.3.7 https://github.com/xiph/vorbis.git "$CODEC_SRC/vorbis"
+          fi
+          cmake -S "$CODEC_SRC/ogg" -B "$CODEC_SRC/ogg-build" -G Ninja \
+            -DCMAKE_C_COMPILER="$CC_WRAP" -DCMAKE_AR="$AR_WRAP" -DCMAKE_RANLIB="$RANLIB_WRAP" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+            -DCMAKE_INSTALL_PREFIX="$CODEC_PREFIX" >/dev/null
+          cmake --build "$CODEC_SRC/ogg-build" --target install -j"$(nproc)" >/dev/null
+
+          cmake -S "$CODEC_SRC/vorbis" -B "$CODEC_SRC/vorbis-build" -G Ninja \
+            -DCMAKE_C_COMPILER="$CC_WRAP" -DCMAKE_AR="$AR_WRAP" -DCMAKE_RANLIB="$RANLIB_WRAP" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+            -DOGG_INCLUDE_DIR="$CODEC_PREFIX/include" -DOGG_LIBRARY="$CODEC_PREFIX/lib/libogg.a" \
+            -DCMAKE_INSTALL_PREFIX="$CODEC_PREFIX" >/dev/null
+          cmake --build "$CODEC_SRC/vorbis-build" --target install -j"$(nproc)" >/dev/null
+
+          export PKG_CONFIG_PATH="$CODEC_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          cmake -S "$RUNTIME" -B "$RT_BUILD" -G Ninja \
+            -DCMAKE_C_COMPILER="$CC_WRAP" \
+            -DCMAKE_CXX_COMPILER="$CXX_WRAP" \
+            -DCMAKE_AR="$AR_WRAP" \
+            -DCMAKE_RANLIB="$RANLIB_WRAP" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNXRT_ASTC2BC7=OFF \
+            -DNXRT_SYSTEM_SDL3=OFF \
+            -DNXRT_LIBVPX_ROOT="$CODEC_PREFIX" \
+            -DNXRT_VORBIS_ROOT="$CODEC_PREFIX" \
+            -DNXRECOMP_DIR="$REPO/third_party/nxrecomp" \
+            "-DNXRT_GAMES=xc3ns2;fefw" \
+            -DNXRT_TEST_GAME=fefw \
+            -DFETCHCONTENT_BASE_DIR="$DEPS_CACHE" \
+            -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+            -DFETCHCONTENT_SOURCE_DIR_SDL3="$DEPS_CACHE/sdl3-src" \
+            -DFETCHCONTENT_SOURCE_DIR_VULKAN_HEADERS="$DEPS_CACHE/vulkan_headers-src" \
+            -DFETCHCONTENT_SOURCE_DIR_VOLK="$DEPS_CACHE/volk-src" \
+            -DFETCHCONTENT_SOURCE_DIR_VMA="$DEPS_CACHE/vma-src" \
+            -DFETCHCONTENT_SOURCE_DIR_IMGUI="$DEPS_CACHE/imgui-src" \
+            -DFETCHCONTENT_SOURCE_DIR_ZSTD="$DEPS_CACHE/zstd-src"
+
+          for tgt in nxrt_os nxrt nxrt_gfx nxrt_game_xc3ns2_data nxrt_game_xc3ns2_core nxrt_game_xc3ns2; do
+            cmake --build "$RT_BUILD" --target "$tgt" -j"$(nproc)"
+          done
+
+          for flag in NXRT_HAVE_LIBVPX=1 NXRT_HAVE_VORBIS=1; do
+            if ! grep -q "$flag" "$RT_BUILD/build.ninja"; then
+              echo "Linux runtime was built without $flag; the media codecs did not link" >&2
+              exit 1
+            fi
+          done
+          echo "Linux codecs linked into the runtime: libvpx + libvorbis"
+
+          INCS=(
+            -I"$REPO/third_party/nxrecomp/recomp/include"
+            -I"$RUNTIME/include"
+            -I"$RUNTIME/games"
+            -I"$REPO/xc3/src"
+            -I"$DEPS_CACHE/volk-src"
+            -I"$DEPS_CACHE/vulkan_headers-src/include"
+            -I"$DEPS_CACHE/vma-src/include"
+            -I"$DEPS_CACHE/imgui-src"
+            -I"$DEPS_CACHE/sdl3-src/include"
+          )
+          for src in "$REPO/xc3/src/xc3_boot.cpp" "$REPO/xc3/src/sdk_opus.cpp" "$REPO/xc3/src/sdk_audio.cpp"; do
+            o="$RT_BUILD/$(basename "${src%.cpp}").o"
+            "$CXX_WRAP" -std=c++20 -O2 -w -fno-strict-aliasing \
+              -DVMA_STATIC_VULKAN_FUNCTIONS=0 -DVMA_DYNAMIC_VULKAN_FUNCTIONS=1 \
+              "${INCS[@]}" -c "$src" -o "$o"
+          done
+
+          STAGE="$REPO/linux-runtime-stage"
+          mkdir -p "$STAGE/runtime/include/nxrecomp" "$STAGE/nxrecomp"
+          cp "$RT_BUILD/xc3_boot.o" "$RT_BUILD/sdk_opus.o" "$RT_BUILD/sdk_audio.o" "$STAGE/runtime/"
+          SDL3_LIB="$(find "$RT_BUILD" "$DEPS_CACHE" -name libSDL3.a -print -quit 2>/dev/null)"
+          if [ -z "$SDL3_LIB" ]; then echo "libSDL3.a not found: SDL3 did not build" >&2; exit 1; fi
+          cp "$SDL3_LIB" "$STAGE/runtime/"
+          cp "$RT_BUILD/games/xc3ns2/libnxrt_game_xc3ns2.a" \
+             "$RT_BUILD/games/xc3ns2/libnxrt_game_xc3ns2_core.a" \
+             "$RT_BUILD/games/xc3ns2/libnxrt_game_xc3ns2_data.a" \
+             "$RT_BUILD/libnxrt_gfx.a" \
+             "$RT_BUILD/libnxrt_imgui.a" \
+             "$RT_BUILD/libnxrt_volk.a" \
+             "$RT_BUILD/libnxrt_tiling.a" \
+             "$RT_BUILD/libnxrt_astc2bc7.a" \
+             "$RT_BUILD/libnxrt_zstd.a" \
+             "$RT_BUILD/third_party/dav1d/libnxrt_dav1d.a" \
+             "$RT_BUILD/libnxrt.a" \
+             "$RT_BUILD/libnxrt_os.a" \
+             "$STAGE/runtime/"
+          cp "$CODEC_PREFIX/lib/libvpx.a" "$CODEC_PREFIX/lib/libvorbis.a" "$CODEC_PREFIX/lib/libogg.a" "$STAGE/runtime/"
+          cp -r "$REPO/third_party/nxrecomp/recomp/include/nxrecomp/"* "$STAGE/runtime/include/nxrecomp/"
+          cp -r "$REPO/third_party/nxrecomp/recomp/nxrecomp" "$STAGE/nxrecomp/"
+          cp -r "$REPO/third_party/nxrecomp/recomp/games" "$STAGE/nxrecomp/"
+          printf '{"commit":"%s","built_at":"%s"}\n' "${GITHUB_SHA}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STAGE/runtime/manifest.json"
+
+      - name: Build self-contained Linux spirv_harness
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          curl -sSL --fail --retry 3 \
+            https://git.ryujinx.app/projects/Ryubing/archive/a82350bb774f70fcbd41c9987bf67a3775409963.tar.gz \
+            -o "$tmp/ryubing.tar.gz"
+          tar -xzf "$tmp/ryubing.tar.gz" -C "$tmp"
+          dst="third_party/fefw-recomp/tools/shaders/third_party/ryubing"
+          mkdir -p "$dst/src"
+          for p in Ryujinx.Common Spv.Generator Ryujinx.Graphics.Shader; do
+            cp -a "$tmp/ryubing/src/$p" "$dst/src/$p"
+          done
+          for f in Directory.Build.props Directory.Packages.props global.json nuget.config LICENSE.txt; do
+            cp -f "$tmp/ryubing/$f" "$dst/$f"
+          done
+          rm -rf "$tmp"
+          dotnet publish third_party/fefw-recomp/tools/shaders/harness/SpirvHarness.csproj \
+            -c Release -r linux-x64 --self-contained true \
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+            -o spirv-harness-out
+          mkdir -p linux-runtime-stage/spirv_harness
+          cp spirv-harness-out/spirv_harness linux-runtime-stage/spirv_harness/spirv_harness
+          chmod +x linux-runtime-stage/spirv_harness/spirv_harness
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-runtime
+          path: linux-runtime-stage
+
   build-linux:
-    name: Linux AppImage (x86_64)
+    name: Linux Standalone AppImage (x86_64)
+    needs: [build-linux-runtime]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -343,13 +589,65 @@ jobs:
           npm ci
           npm run tauri build -- --bundles appimage
 
-      - name: Collect Linux artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-runtime
+          path: linux-runtime-stage
+
+      - name: Bundle self-contained setup payload into AppImage
         run: |
+          set -euo pipefail
+          APPDIR="$(find launcher/src-tauri/target/release/bundle/appimage -maxdepth 1 -type d -name '*.AppDir' | head -n 1)"
+          if [ -z "$APPDIR" ]; then echo "AppDir not found after tauri build" >&2; exit 1; fi
+          APP="$APPDIR/usr/share/xc3-ns2/app"
+          mkdir -p "$APP/engine" "$APP/runtime" "$APP/xc3/recomp/xc3ns2" "$APP/xc3/sites" \
+                   "$APP/tools/python" "$APP/tools/zig" "$APP/tools/spirv_harness" \
+                   "$APP/tools/shader-cache" "$APP/fonts"
+
+          # 1. Setup engine, XC3 config & hook sites, shader cache tools, fonts
+          cp tools/setup/xc3_setup.py "$APP/engine/xc3_setup.py"
+          cp xc3/recomp/xc3ns2/config.py "$APP/xc3/recomp/xc3ns2/config.py"
+          cp xc3/sites/sites-*.txt "$APP/xc3/sites/"
+          cp tools/shader/cache/*.py "$APP/tools/shader-cache/"
+          cp third_party/fefw-recomp/runtime/assets/fonts/DejaVuSans.ttf "$APP/fonts/"
+          cp third_party/fefw-recomp/runtime/assets/fonts/SourceHanSansSC-Regular.otf "$APP/fonts/"
+
+          # 2. Prebuilt Linux runtime libs + XC3 entry objs + headers
+          cp -r linux-runtime-stage/runtime/* "$APP/runtime/"
+
+          # 3. Self-contained Linux spirv_harness
+          cp linux-runtime-stage/spirv_harness/spirv_harness "$APP/tools/spirv_harness/spirv_harness"
+          chmod +x "$APP/tools/spirv_harness/spirv_harness"
+
+          # 4. Relocatable standalone Python 3.12 + capstone, lz4, zstandard + patched nxrecomp
+          curl -sSL --fail --retry 3 \
+            https://github.com/astral-sh/python-build-standalone/releases/download/20250115/cpython-3.12.8+20250115-x86_64-unknown-linux-gnu-install_only.tar.gz \
+            -o /tmp/python-standalone.tar.gz
+          tar -xzf /tmp/python-standalone.tar.gz --strip-components=1 -C "$APP/tools/python"
+          rm -f /tmp/python-standalone.tar.gz
+          "$APP/tools/python/bin/python3" -m pip install --no-cache-dir capstone lz4 zstandard
+          SITE="$("$APP/tools/python/bin/python3" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          cp -r linux-runtime-stage/nxrecomp/nxrecomp "$SITE/nxrecomp"
+          cp -r linux-runtime-stage/nxrecomp/games "$SITE/games"
+
+          # 5. Bundled Zig 0.14.0 (C++ compiler & linker for lifted code)
+          curl -sSL --fail --retry 3 \
+            https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz \
+            -o /tmp/zig-linux.tar.xz
+          tar -xJf /tmp/zig-linux.tar.xz --strip-components=1 -C "$APP/tools/zig"
+          rm -f /tmp/zig-linux.tar.xz
+
+          # 6. Repack AppDir into a standalone AppImage with appimagetool
+          curl -sSL --fail --retry 3 \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
+            -o /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+          VER="$(python3 -c "import json;print(json.load(open('launcher/src-tauri/tauri.conf.json'))['version'])")"
           mkdir -p release-assets
-          # Only the AppImage: the bare binary beside it was the same executable Tauri had just packed, so
-          # publishing both gave every Linux user two assets for one job.
-          cp launcher/src-tauri/target/release/bundle/appimage/*.AppImage release-assets/
-          chmod +x release-assets/*
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool --no-appstream \
+            "$APPDIR" "release-assets/xc3-launcher_${VER}_amd64.AppImage"
+          chmod +x release-assets/*.AppImage
+          ls -lh release-assets/
 
       - uses: actions/upload-artifact@v4
         with:
@@ -518,7 +816,7 @@ jobs:
           Download **`xc3-ns2-windows-x64.zip`**, unzip anywhere, run **`xc3-launcher.exe`**, select your legal Nintendo Switch 2 Edition dump (or `.nup`), and click **Set up**. Everything needed to lift, compile, link `xc3_boot.exe`, and translate shaders is bundled inside `app/` — no Visual Studio, Python, Zig, or .NET installation required.
 
           ### Linux
-          Download **`xc3-launcher_*_amd64.AppImage`** (or clone and run `./install.sh --launcher`).
+          Download **`xc3-launcher_*_amd64.AppImage`**, mark it executable (`chmod +x`), run it, select your legal Nintendo Switch 2 Edition dump (or `.nup`), and click **Set up**. Everything needed to lift, compile, link native Linux `xc3_boot`, and translate shaders is bundled inside the AppImage — no Wine/Proton, Python, Zig, LLVM, or .NET installation required. Installs and saves live in `~/.local/share/xc3-ns2-recomp` by default (configurable in Settings).
 
           ### What is new in this release
 

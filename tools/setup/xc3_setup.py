@@ -58,7 +58,11 @@ RUNTIME_LIBS = [
     "libnxrt.a",
     "libnxrt_os.a",
 ]
-BOOT_OBJS = ["xc3_boot.obj", "sdk_opus.obj", "sdk_audio.obj"]
+BOOT_OBJS = (
+    ["xc3_boot.obj", "sdk_opus.obj", "sdk_audio.obj"]
+    if os.name == "nt"
+    else ["xc3_boot.o", "sdk_opus.o", "sdk_audio.o"]
+)
 
 # The media codecs, built for Windows with llvm-mingw and shipped inside the package.
 #
@@ -550,7 +554,8 @@ def main() -> int:
     def step_link():
         obj_root.mkdir(parents=True, exist_ok=True)
         inc_dir = rt_dir / "include"
-        target_flags = ["-target", "x86_64-windows-gnu"] if os.name == "nt" else []
+        target_flags = ["-target", "x86_64-windows-gnu"] if os.name == "nt" else ["-target", "x86_64-linux-gnu.2.35"]
+        obj_ext = ".obj" if os.name == "nt" else ".o"
         compile_flags = [
             str(zig), "c++", *target_flags,
             "-std=c++20", "-O2", "-w", "-fno-strict-aliasing",
@@ -573,7 +578,7 @@ def main() -> int:
             to_build: list[tuple[Path, Path]] = []
             objs: list[Path] = []
             for cpp in cpps:
-                obj = mod_obj / (cpp.stem + ".obj")
+                obj = mod_obj / (cpp.stem + obj_ext)
                 objs.append(obj)
                 if not obj.is_file() or obj.stat().st_mtime < cpp.stat().st_mtime:
                     to_build.append((cpp, obj))
@@ -620,7 +625,7 @@ def main() -> int:
             boot_objs = [rt_dir / o for o in BOOT_OBJS]
             rt_libs = [rt_dir / l for l in RUNTIME_LIBS]
             codec_libs = [rt_dir / l for l in CODEC_LIBS if (rt_dir / l).is_file()]
-            link_cmd = [str(zig), "c++", *target_flags, "-static", "-o", str(exe_out)]
+            link_cmd = [str(zig), "c++", *target_flags] + (["-static"] if os.name == "nt" else []) + ["-o", str(exe_out)]
             link_cmd += [str(p) for p in boot_objs]
             if os.name == "nt":
                 # zig's linker rejects -Wl,--disable-high-entropy-va; the bit is cleared in the header after the
@@ -634,14 +639,14 @@ def main() -> int:
                 link_cmd += ["-Wl,-z,stack-size=67108864", "-Wl,--export-dynamic"]
             link_cmd += [str(p) for p in lifted_libs]
             link_cmd += [str(p) for p in rt_libs]
+            # The media codecs travel with the package (see CODEC_LIBS): the runtime is compiled against them so
+            # libnxrt.a carries the vpx/vorbis calls, and these archives supply those symbols at link time.
+            link_cmd += [str(p) for p in codec_libs]
             if os.name == "nt":
-                # The media codecs travel with the package (see CODEC_LIBS): the runtime is compiled against them so
-                # libnxrt.a carries the vpx/vorbis calls, and these archives supply those symbols at link time. They
-                # are mingw-built on purpose - vcpkg's x64-windows-static archives are MSVC and will not link here.
-                link_cmd += [str(p) for p in codec_libs]
                 link_cmd += WIN_SYS_LIBS
             else:
-                link_cmd += ["-lSDL3", "-lvulkan", "-lvpx", "-lvorbis", "-logg", "-lpthread", "-ldl", "-lm"]
+                # SDL3 and codecs are linked statically above; volk and SDL3 dlopen Vulkan/Wayland/X11/audio at runtime.
+                link_cmd += ["-lpthread", "-ldl", "-lm"]
 
             res = subprocess.run(link_cmd, capture_output=True, text=True)
             if res.returncode != 0:
@@ -649,6 +654,8 @@ def main() -> int:
                 raise RuntimeError(f"link failed (rc={res.returncode}):\n{tail}")
             if os.name == "nt" and exe_out.is_file():
                 clear_high_entropy_va(exe_out)
+            elif os.name != "nt" and exe_out.is_file():
+                os.chmod(exe_out, 0o755)
         return f"built {exe_out.name}"
 
     # ---- 5. shaders ---------------------------------------------------------------------------------------------
@@ -759,6 +766,14 @@ def main() -> int:
         if dlc and dlc.is_dir():
             updates["aoc"] = {"dir": str(dlc).replace("\\", "/")}
         if not args.dry_run:
+            # Copy bundled overlay/shared fonts next to xc3_boot so CJK & UI symbols render on any Linux/Windows host.
+            bundled_fonts = repo / "fonts"
+            if bundled_fonts.is_dir():
+                dst_fonts = install / "fonts"
+                dst_fonts.mkdir(parents=True, exist_ok=True)
+                for font in bundled_fonts.iterdir():
+                    if font.is_file() and not (dst_fonts / font.name).is_file():
+                        shutil.copy2(font, dst_fonts / font.name)
             update_ini(ini_path, updates)
             fp = compute_package_fingerprint(repo, mcpu)
             (install / "setup" / MANIFEST_FILE).write_text(
