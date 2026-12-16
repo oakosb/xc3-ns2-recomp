@@ -242,6 +242,37 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 | `runtime/src/gfx/nvn/nvn_prewarm.cpp` | 2026-12-10 | `[nvn] prewarm_threads = 0` queued the boot keys, let draws promote them, and started no worker to build them: the game then drew nothing at all (a whole session at 59.8 fps with draws deferred 0, built ahead 0, taken 0, black screen). It is now clamped to one worker with a warning. The prewarm worker also calls `gpl_warm_parts`, so every recorded key has all four parts ready. |
 | `runtime/src/gfx/nvn/nvn_replay.cpp` | 2026-12-10 | `[nvn] replay_stats` gained two diagnostics, collected only while its 1-in-16 sampling is on so nothing is paid in normal play: the cost of each op code (`RsOpScope`, per-op TSC pair, `CallCommands` excluded because it recurses into `run_list` and would count the frame twice), and `build_set` split into the binding loop against the cache lookup plus write. Measured on an Iris Xe at XC3 Captocorn Peak: 1,455 DrawElements at 4.41 us each and 232 DrawArrays at 3.20 us are 7.2 of the 8.28 ms of op time, while 5,340 BindBuffers cost 0.09 ms - so the cost is the per-draw path, not the command count. `build_set` is an even split, 1.28 ms resolving bindings against 1.34 ms lookup plus write. |
 
+## Upstream lineage: `metrist38/fefw-recomp` (attribution)
+
+This directory descends from `Goldoire/fefw-recomp`; a sibling line of the same engine lives at
+`metrist38/fefw-recomp` (see [UPSTREAM.md](UPSTREAM.md)). The table above records *this fork's* changes. This
+section records the opposite direction — work from the upstream line that is present in the tree — because two
+things made that provenance invisible:
+
+1. the working tree was re-imported from `xc2-ns2-recomp` as a **single root commit** (`4ae11a9`, 2026-12-07)
+   with no parent, so `git log` cannot say when pre-import code arrived; and
+2. the fork base named above the table (`6f1d964`) belongs to the previous repository history and is not
+   reachable here — the `Reproduce` commands below are historical, not runnable in this checkout.
+
+The designs below are from the shared engine lineage and have no row of their own. The upstream commit that
+introduced each is given **for comparison**, not as a claim about when the local copy arrived (it may predate or
+postdate it). Where the local copy diverges, the divergence is stated.
+
+| Design | Local evidence | Upstream commit for comparison | Status here |
+|---|---|---|---|
+| `TlCounts<N, Tag>` per-thread call counters (replacing one shared atomic per guest call) | `runtime/include/nxrt/tl_counts.h` (header already credits `metrist38/fefw-recomp`); used by `src/core/nxmodule.cpp`, `src/kernel/svc.cpp` | `056c1c6`, `e7a2c85`, `30044f6` (2026-11-13) | present, same design; `src/core/hooks.cpp` still uses two shared atomics per site call |
+| Direct-mapped layout cache in front of `prog_layout`'s mutex + `std::map` | `src/gfx/nvn/nvn_replay.cpp:5296` (`pl_cache`, 64 slots, generation-tagged) | `916068c` (2026-11-13) | present, same design, 64 slots against upstream's 256 |
+| `[nvn] lean_draws` per-draw fast paths (bound-slot masks, no-copy texture resolve, remembered format check) | `src/gfx/nvn/nvn_replay.cpp`, `src/gfx/nvn/nvn_gpu_texture.cpp`, `runtime/docs/CONFIG.md` | `0e10804`, `11f6727` | present; two parts are this fork's own (`out_masks`, `feedback_fast`) |
+| `[nvn] push_uniforms` / `ubo_only_rebind` (set 0 as push descriptors; uniform-only draws keep their sets) | `src/gfx/nvn/nvn_pipeline.{cpp,h}`, `src/gfx/nvn/nvn_replay.cpp` | `2252115`, `0e10804` | present, same design |
+| `[nvn] out_memo` held-compute-result memo | `src/gfx/nvn/nvn_replay.cpp` | `0c04e18` (`out_memo_dirty`) | present in the older form; the changed-slot list is not |
+| `[nvn] gfx_ssbo_readonly` — SPIR-V reflection decides whether a graphics storage buffer is a GPU write | `src/gfx/nvn/nvn_shaders.{cpp,h}`, `src/gfx/nvn/nvn_replay.cpp` | `ebdb5a1` | present; since 2026-12-16 the scan also follows `OpPhi`/`OpSelect`/`OpCopyMemory` and treats pointers passed to a call conservatively |
+
+**Rule for new ports.** A port taken from the upstream line carries a `// Ported from metrist38/fefw-recomp
+<hash> (GPL-3.0-or-later)` comment at the code it changes, and a dated entry here naming the upstream hash and
+the local files — a row in the table above for a single-file change, the chronological list at the end for a
+batch. `docs/upstream-port-audit-2026-12-16.md` (repository root) is the current triage of what is worth taking
+and what is not.
+
 ## Reproduce
 
 ```sh
@@ -523,3 +554,137 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
   - `runtime/src/gfx/play/{pad_map.h,pad_map.cpp,play.cpp}`: wire `[prompts] confirm` (`ConfirmButton::South` vs `ConfirmButton::East`) into `poll_pads()` / `map_pad()` so non-Switch pads swap South/East (A/B, Cross/Circle) when "South confirms" is selected while keeping West/North positional.
   - `runtime/src/gfx/overlay.cpp`, `runtime/src/gfx/play/play_ui.cpp`: add Linux `NotoSansCJK-Regular.ttc` and checkout `SourceHanSansSC-Regular.otf` font fallback paths so CJK/symbol glyphs (`中文 / EN`, `● Applies live`) render on Linux, and widen/align the F1 menu `Close (F1)` header button so it does not clip.
   - `runtime/src/os/posix/{os_posix.h,os_thread_life.cpp,os_process.cpp}`: unwind `os::exit_thread()` back to `thread_trampoline` via `sigsetjmp`/`siglongjmp` instead of `pthread_exit()`, avoiding glibc `_Unwind_ForcedUnwind` jumping to `0x0` when linked with `zig c++`'s static `libunwind`.
+
+- **2026-12-16 (upstream ports, wave 1 — texture lifetime, layered copies, iGPU defaults, per-call overhead):**
+  Every item below is a port from `metrist38/fefw-recomp` (GPL-3.0-or-later), taken after the triage in
+  `docs/upstream-port-audit-2026-12-16.md`; the code carries the same hash in a comment at the changed site.
+  - `runtime/src/gfx/nvn/{nvn_core.h,nvn_gpu_texture.cpp,nvn_gpu.cpp,nvn_gpu_internal.h}`: `83538ad`, "give back a live texture's image from finalized textures". A texture the game finalized whose texture-pool entry stays registered drew through a *live* texture's image by taking a counted reference after its own release had run, so nothing ever gave it back and the image outlived the live texture for as long as the stale entry did (upstream issue #174: sets of 8192x8192 shadow maps, ~7 GB on an 8 GB card, then device lost). Such a texture is now a *borrower*: `TexGpu::owners` counts unreleased holders, `TexGpu::borrowers` holds the rest, `tex_release()` gives the image back on release, and the last owner's release also drops every borrower (whose pool entry then reads the dummy or the next live texture on the storage). `Texture::released` marks a texture whose release ran.
+  - `runtime/src/gfx/nvn/nvn_gpu_texture.cpp`: `95e127b`, "partial block copies for compressed texture arrays". A partial compressed mip of a layered texture was copied as one multi-layer region, and some drivers lose the final block column when they do; upload and readback now split such a level into one region per layer (`pl.size / layers`, `lv.linear_slice_size`). `b1bd900` in the same file: `download_texture()` returned the GPU image's bytes for images the GPU never wrote (a full `finish()` plus readback per call) and could describe a copy past the buffer for a guest storage smaller than the layout. It now skips images with `gpu_written == false`, checks `levels`, `tiled_size` and `layers`, and keeps the CPU storage's bytes.
+  - `runtime/src/gfx/nvn/nvn_replay.cpp`, `runtime/docs/CONFIG.md`: `5dfc016`, `[nvn] compute_shadows = auto`. On unified memory (integrated GPU or CPU device) the pool mirror is already off (`nvn_mirror_cap.h` returns 0), so every dispatch binding took the shadow path: up to 16 MiB copied in and out per dispatch for a copy between two views of the same system RAM. `auto` was tried as the default and reverted the same day on measurement: `true` is the default (see "Reverted on measurement" below).
+  - `runtime/src/gfx/nvn/nvn_gpu_pool.cpp`: `0ac03d1` (`nvn_vendor_policy.h`), host-import memory type. A pool import took the *lowest* bit of `VkMemoryHostPointerPropertiesEXT::memoryTypeBits`, which can be a `DEVICE_UNCACHED` (AMD) type or one without `HOST_CACHED`; the type is now scored (host-visible + coherent + cached best, AMD's device-coherent/uncached pair penalised, protected avoided) and the choice is logged once.
+  - `runtime/src/gfx/nvn/{nvn_cmd.h,api_cmd_work.cpp,api_cmdbuf.cpp,api_dlss.cpp}`: `1105d68`, `CmdLock`. The command buffer's lock was a `std::mutex` (upstream measured 3.9 % of the main thread for an upstream line that takes it on every recorded command); it is now a one-exchange spin lock that yields after 64 spins. The 11 sites that actually take it (`api_cmdbuf.cpp`, `api_dlss.cpp`) are converted; the 39 `std::unique_lock<CmdLock>` declarations in `api_cmd_work.cpp` are the same type passed to `begin_record`, which is lock-free in this fork, so recorded commands never took that lock here. The window's own `std::mutex` is untouched.
+  - `runtime/src/gfx/vk_device.cpp`: `9a02cd1` / `676819f` / `ff5d0b1` (`video_alloc_stats.h`), `preferredLargeHeapBlockSize`. VMA's 256 MiB default blocks stranded 1-5 GiB of dead free space in blocks shared with long-lived allocations; the allocator now asks for 32 / 64 / 128 MiB by the largest device-local heap (4.5 GiB and 12.5 GiB thresholds) and logs the choice.
+  - `runtime/src/gfx/nvn/nvn_gpu.cpp`: `6bea9fd`, off-thread `defer_destroy`. The serial a deferred destroy waits for was taken when the render thread drained the queue, not when the caller enqueued, so an off-thread caller (`~MemoryPool`, `~Texture`, GPL workers) could free an object a still-queued submission referenced; an off-thread caller now captures `g->reserved` at enqueue and `drain_pending_destroy()` keeps the later of the two.
+  - `runtime/src/gfx/extras/framegen.cpp`, `runtime/src/gfx/nvn/nvn_framegen.cpp`: `f6cb60e`, frame-generation rings. Both frame-generation paths kept two depth/motion or HUD-less slots while `[gfx] frames_in_flight` allows three, so a third in-flight frame could have its inputs overwritten while the GPU still read them; both rings are three slots now and advance modulo the count.
+  - `runtime/src/gfx/vk_renderer.cpp`, `runtime/include/nxrt/gfx.h`: `16da634`, present counting. `RendererStats::presents` counted every `vkQueuePresentKHR` call, so a window showing nothing ("60 fps but black") still reported a full frame rate; it now counts `VK_SUCCESS` and `VK_SUBOPTIMAL_KHR` only, `presents_failed` keeps the rest, and the first successful present logs the swapchain format and mode once.
+  - `runtime/src/diag/log.cpp`, `runtime/docs/CONFIG.md`: `ab56dd1` / `efc9a79`, `[log] repeat_limit`. At most 30 Info/Debug/Trace lines from one call site (one format string) in 10 s; the rest are counted and named in one line when the site logs again after the window. Errors, warnings and the config dump are never held back. `0` disables it; the tests run with 0.
+  - Verified by building `build/native` (libraries, demo, game modules and the `xc3ns2` module) with no new warnings; no game run and no runtime test suite was executed for these changes.
+
+- **2026-12-16 (upstream ports, wave 2 — clocks, audio, teardown, texture prep; and what the measurements ruled out):**
+  Same porting contract as the wave-1 block above: each item carries `metrist38/fefw-recomp` + hash in a comment at the
+  changed site.
+  - `runtime/src/services/time.cpp`: `b66e698`, `ContinuousAdjustmentTimePoint` now publishes a constant correction
+    (`diff_scale` 0, `shift_amount` 0, `lower` = `upper` = epoch + internal + test - tick0) instead of `multiplier` 1 and a
+    `SystemClockContext`; the SDK's shared-memory reader therefore matches `steady_total_ns()` instead of adding the raw host
+    counter (wrong in-game time and date). `684660b` in the same file: the local and network clock contexts are rewritten when
+    the host clock moves more than 500 ms against the steady clock (a clock set, an NTP step, or a suspend, where the
+    performance counter stands still) - a thread started at the first hand-out of the shared memory checks once a second, is
+    deterministic-mode safe, and is joined by `time_reset()`. `mu()`/`raw_state()` are now never destroyed so that thread can
+    still be running while the process exits.
+  - `runtime/src/services/audren/Server/AudioRenderSystem.h`, `runtime/src/services/audio.cpp`: `45c9c80`, voices are dropped
+    only when the guest asked for it **and** the previous command list was still waiting for the processor
+    (`MayDropVoices`). The per-frame drop state is reset with or without a performance manager (it used to latch after one
+    slow frame and let every later frame drop voices, which muted dialogue in busy cutscenes). The periodic `audren-use` line
+    separates `dropped voices` from `starved voices` (started, already played, nothing left queued), and `OpenAudioRenderer`
+    now says whether the game asked for voice dropping.
+  - `runtime/src/core/runtime.cpp`: `bf6f3c0`, `shutdown()` tears down the workers `init()` started (watchdog, memory guard,
+    starvation guard, samplers, test tooling) whenever an init was attempted, not only when it succeeded; the end-of-run
+    summary is still logged only for a successful bring-up.
+  - `runtime/src/gfx/nvn/nvn_texprep.cpp`: `523706b`, a finished result a texture on screen shows a stand-in for is never
+    evicted for the background budget (`[nvn] tex_prep_keep_promised`, default true), and a job that is skipped over budget
+    clears its request so a later bind can ask again; `tex_prep_mb` default 512 -> 1024 (upstream's measurement: a 4K first
+    visit evicted 3623 results, 1243 of which were then prepared on the render thread, 3.4 s in one frame).
+    `runtime/src/gfx/nvn/nvn_texdata.cpp`: `standin_full_px` default 256 -> 64, so a stand-in is a cheap solid block instead
+    of up to 5-10 s of transcoding landing in one frame.
+  - Not taken, on measurement (numbers in `docs/upstream-port-audit-2026-12-16.md` §7): the fixed-function alpha test
+    (`a19248d`) - the game never enables it in a full field/menu rotation run (0 non-ALWAYS states); the incremental
+    `GraphicsKey` (`c06cb6a`) - `nvn.rstats` puts key+lookup at 0.29 us/draw, below the 0.5 us/draw threshold; tracked
+    dispatch barriers (`d4e3410`/`10e0b76`) and scoped memory barriers (`e8c6f3c`) - the measured scene issues **1 dispatch
+    per frame** against ~150 memory barriers and 1600 draws, so the dispatch path is not where the barriers go.
+  - Reverted on measurement: `5dfc016`'s "compute shadows off on unified memory". Tried and measured on the Iris Xe with
+    `dev/scripts/rotate-long.nxs` (3300-frame window, two runs per side): copies on 22.61/22.64 ms mean, off 22.88 ms. The
+    default stays `true`; the reason is in the comment in `nvn_replay.cpp` (`compute_shadows_on`). A new dev route,
+    `dev/scripts/rotate-long.nxs`, exists because the 550-frame route first suggested a 12 % difference that did not reproduce.
+
+- **2026-12-16 (a real device loss: first-failure tracker, GPU markers, memory in dumps, and a clean stop):**
+  Prompted by an observed hang, not a hunch. With `[memory] limit_gb = 16` (the old default) the game was
+  fast-travelling and stalled: `i915 0000:00:02.0: [drm] GPU HANG: ecode 12:1:87d5fffc, in xc3_boot`, context
+  reset, then `VK_ERROR_DEVICE_LOST` at `nvn wait_serial(vkWaitSemaphores)`. The report showed a footprint of
+  7.67 GB against the 16 GB limit, so the cap was not involved; the runtime then sat at 0 fps for 19 s and kept
+  waiting on a submission that could never signal.
+  - `runtime/src/diag/gpu_diag.cpp` (new), `runtime/include/nxrt/diag.h`, `runtime/src/gfx/{vk_device.cpp,vk_renderer.cpp}`,
+    `runtime/src/gfx/nvn/nvn_gpu_pool.cpp`: the first unexpected Vulkan result **and** the first device loss are
+    kept (separately, so an earlier out-of-memory cannot mask a later loss) with result, call site, thread and
+    time, logged once and emitted as a `GPU failures` section of every freeze, crash and device-lost dump.
+    Ported from metrist38/fefw-recomp `6801ad0` (`gpu_diag.cpp`), without its Windows-only parts (pagefile/frame
+    counters, Toolhelp thread walk).
+  - `runtime/src/diag/memguard.cpp`: a `host memory` section (footprint, peak, working set, private commit, limit)
+    is registered for every dump, and the memory-limit report also names the first Vulkan failure. Ported from
+    metrist38/fefw-recomp `12c357c`.
+  - `runtime/src/gfx/{vk_device.cpp,nvn/nvn_replay.cpp}`, `runtime/include/nxrt/gfx.h`: `[nvn] draw_markers`
+    (default on then; off since the markers-off entry below) writes one 4-byte `VK_AMD_buffer_marker` before each draw, dispatch and blit, naming its
+    `[nvn] draw_ring` entry, and the device-lost report decodes the last marker the GPU wrote: `GPU
+    progress: the last marker the GPU wrote is N; the CPU recorded M draws after it`, then the marked entry and the next four. ANV and
+    RADV offer the extension as well as NVIDIA, which is what makes this usable on this machine where
+    `VK_NV_device_diagnostic_checkpoints` is absent. Ported from metrist38/fefw-recomp `6801ad0` / `05ee95e`.
+  - `runtime/src/gfx/vk_device.cpp`: `[gfx] exit_on_device_lost` (default true). A lost device is not recoverable
+    and the guest's wait never signals, so the first loss now writes the report, flushes the log and ends the
+    process with code 4 instead of stalling at 0 fps. **Neither upstream line does this** - it is this fork's own
+    behaviour, measured against the stall above; `false` keeps the process alive for a debugger.
+- **2026-12-16 (the location-load GPU hang: a stale pushed descriptor in `lean_draws`):**
+  The hang reproduced instantly when loading a save at one location, and the new per-draw GPU marker named it: frame 1836,
+  fragment shader `bd48b99981854049`, vertex shader `41cdeb5662bca6fd`, 6/9/3/6/18 indexed vertices, with 4,353 draws recorded
+  after the marker while the GPU sat on it. The shader pair is ordinary (17 implicit texture samples, no loops, `spirv-val`
+  clean), so the draw's state was the suspect. Bisect:
+  - `[nvn] skip_shaders = bd48b99981854049` → no hang (that draw is skipped);
+  - `[nvn] int_tex_as_float = 1` → still hangs; `[nvn] earlyz = 0` → still hangs;
+  - **`[nvn] lean_draws = 0` → no hang**; `[nvn] fb_memo = 0` / `[nvn] out_memo = 0` → still hangs;
+  - **`[nvn] push_uniforms = 0` → no hang**, and forcing `push_set0()` to always push the whole set → no hang.
+  So the culprit is `lean_draws`' delta push: reusing the previous push of the same pipeline layout and pushing only the bindings
+  that differ left a stale set-0 descriptor after that location's load, and the Intel driver hung decoding it
+  (`i915 … GPU HANG: ecode 12:1:85dffffb`, context reset, then `VK_ERROR_DEVICE_LOST`). Which invalidation the cache misses is
+  still open; the write bookkeeping (`g_pushed0`) is reset at submission start, on a layout change in `bind_sets`, and when
+  `begin_draw` finds no bound pipeline, so the hole is somewhere else in that state machine.
+  - `runtime/src/gfx/nvn/nvn_replay.cpp`, `runtime/docs/CONFIG.md`: new `[nvn] lean_push_delta`, **default false**. A full push
+    costs about 20 `vkCmdPushDescriptorSetKHR` commands a frame, which is not worth a driver hang; the delta path stays in the
+    code, off, until the missing invalidation is found. Verified with two full `dev/scripts/rotate.nxs` runs at
+    `[memory] limit_gb = 16`: both ended `pass` with no device loss.
+- **2026-12-16 (wave 3, first item: the reserved sampler for texel-fetch handles):**
+  - `runtime/src/gfx/nvn/{nvn_gpu_texture.cpp,nvn_gpu_internal.h,nvn_replay.cpp}`, `runtime/docs/CONFIG.md`: `ba21f5b`, `[nvn] reserved_sampler`
+    (default on). Sampler id 0 is in the driver's reserved range, so the game never registers it; its texel-fetch handles
+    (`nvnDeviceGetTexelFetchHandle`) carry it, and some shaders sample those handles with filtering anyway. On the console that read uses the
+    driver's descriptor 0 (linear); here the binding got no sampler, or the nearest dummy, so a smooth gradient read that way came out as
+    blocks. Such a binding now gets a linear, clamped, single-level sampler (`reserved_sampler()`); integer and depth textures keep the nearest
+    dummy, and texelFetch reads are unaffected. Not yet observed in a run: the game session was in use when it was built.
+- **2026-12-16 (wave 3, diagnostics: no false freeze report at boot, and stale reports cleared):**
+  - `runtime/src/diag/watchdog.cpp`, `runtime/docs/CONFIG.md`: `[diag] watchdog_boot_seconds` (default 60) suppresses the freeze report
+    while no frame has been presented and the run is younger than the window - the first load, pipeline build and shader-cache open
+    cannot be a frozen window. `[diag] watchdog_clear_s` (default 10) deletes the freeze report after that much continuous frame progress
+    following a fire, so a recovered hitch is not left on disk as evidence for a later, unrelated report. Ported from
+    metrist38/fefw-recomp `5c95d8b` and `ebd8bcb`.
+- **2026-12-16 (audit leftovers: staged colour formats, guarded pages, pointer provenance):**
+  - `runtime/src/gfx/nvn/nvn_gpu_texture.cpp`: `4320645`, the sRGB `EXTENDED_USAGE` check. When a colour image wants storage
+    usage through its UNORM partner, the sRGB image itself is now checked as well (`STORAGE_BIT | EXTENDED_USAGE_BIT`): Intel
+    7th-10th gen drivers accept the UNORM partner but refuse the sRGB combination (-11), which dropped every sRGB render target
+    there. Intel 12th gen and newer accept it, so nothing changes on this machine.
+  - `runtime/src/mem/write_watch.cpp`: `fb8155a`, `region_destroy` releases a page that is armed *or* guarded. A guarded page that
+    had lost its armed bit would otherwise keep its `PROT_NONE` protection in the heap after the region was deleted, with no owner
+    left to take the fault. No such page is reachable through the current `guard ⊆ prot` invariant, so this is hardening, not a
+    demonstrated crash.
+  - `runtime/src/gfx/nvn/nvn_shaders.cpp`: `ebdb5a1`, pointer provenance for `DescriptorBinding::written`. A pointer that travels
+    through `OpPhi`, `OpSelect` or `OpCopyMemory` now still roots to its variable, and a pointer passed to an `OpFunctionCall` is
+    treated conservatively as possibly written. Before, a storage buffer written only through such a pointer was classified
+    read-only and could be served from a stale device-local copy. The function-call rule is deliberately broader than upstream's
+    (it can only make the classification more conservative, never less), so a few read-only SSBOs may lose the `gfx_ssbo_readonly`
+    fast path.
+  - Not taken: `0a216d4` (a BC5 texture whose cache entry is gone fails black). Checked before porting: no run in this tree ever
+    logged `the image is BC5 but its cache entry is gone`, and `work/bc7_cache` is not even populated here, so the path is unproven
+    on this title. Left documented rather than ported blind.
+  - Verified with a `dev/scripts/rotate.nxs` run at `[memory] limit_gb = 16`: `pass`, no device loss, mean 20.35 ms in the
+    900..1850-present window.
+
+- **2026-12-16 (GPU markers off by default):** `[nvn] draw_markers` now defaults to `false`. It is the diagnostic that named the hung
+  draw in the device-loss hunt, but it costs a GPU marker command inside every render pass, and a visual corruption report (half-drawn,
+  dark, flickering) arrived with it in the build under test. Ten screenshots across the rotation show no dark or half-drawn frame, so
+  whether the markers are the cause is unconfirmed; keeping a per-draw diagnostic off during play is the safe default either way, and
+  `[nvn] draw_markers = 1` restores it for a hang hunt.

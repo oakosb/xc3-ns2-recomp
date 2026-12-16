@@ -938,7 +938,9 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     // solid BC7 blocks taken from a small level (decoded once per layer) instead of being encoded, so it costs about 1 ms, not 50-150.
     size_t solid_src = geo.size();
     if (provisional && geo[0].d == 1 && geo.size() > 1) {
-        static const uint32_t solid_max = static_cast<uint32_t>(std::max<int64_t>(16, config_get_int("nvn", "standin_full_px", 256)));
+        // 64 (was 256): at 256 one first visit could put 5 to 10 s of transcoding into a single frame.
+        // Ported from metrist38/fefw-recomp 523706b (GPL-3.0-or-later).
+        static const uint32_t solid_max = static_cast<uint32_t>(std::max<int64_t>(16, config_get_int("nvn", "standin_full_px", 64)));
         for (size_t i = 0; i < geo.size(); ++i)
             if (std::max(geo[i].w, geo[i].h) <= solid_max) { solid_src = i; break; }
         if (solid_src == 0 || solid_src >= geo.size()) solid_src = geo.size();

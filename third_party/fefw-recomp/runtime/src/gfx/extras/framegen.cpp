@@ -79,7 +79,12 @@ struct State {
     bool on = false;
     int32_t rect[4] = {};
     VkExtent2D bb = {};
-    Pair pair[2];
+    // One slot per frame that can be in flight, plus the one being recorded: with two slots a frame whose depth and motion the GPU
+    // had not finished reading could have them overwritten by the next one. [gfx] frames_in_flight is 1..3, so the count is 3 by
+    // default and 4 when it is 3 (the extra pair of images is only allocated if that slot is actually used).
+    // Ported from metrist38/fefw-recomp f6cb60e (GPL-3.0-or-later).
+    static constexpr uint32_t kMaxSlots = 4;
+    Pair pair[kMaxSlots];
     uint32_t cur = 0;
     std::vector<std::pair<uint32_t, gfx::Image>> retired;
     uint64_t t0 = 0;
@@ -265,9 +270,15 @@ sl::Resource resource(const gfx::Image& i) {
 }
 
 // The frame's depth and motion into the next pair of our images, flipped to the backbuffer's orientation when asked. Null: not made.
+// 3 slots, or 4 when [gfx] frames_in_flight asks for the deepest queue (a slot per in-flight frame plus the one being recorded).
+uint32_t ring_slots() {
+    static const uint32_t n = std::clamp<int64_t>(nxrt::config_get_int("gfx", "frames_in_flight", 2), 1, 3) >= 3 ? 4u : 3u;
+    return n;
+}
+
 Pair* copy_inputs(State& s, VkCommandBuffer cb, const FramegenInputs& in) {
     Pair& p = s.pair[s.cur];
-    s.cur ^= 1u;
+    s.cur = (s.cur + 1u) % ring_slots();
     const bool fresh = !p.depth.image || p.depth.extent.width != in.size.width || p.depth.extent.height != in.size.height;
     if (!ensure(s, p.depth, in.size, VK_FORMAT_R32_SFLOAT, "framegen depth") || !ensure(s, p.motion, in.size, VK_FORMAT_R16G16_SFLOAT, "framegen motion")) return nullptr;
     if (fresh) p.init = false;
@@ -411,8 +422,8 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
         ++s.n_extra_inputs;
         return;
     }
-    if (!copy_inputs(s, cb, in)) return;
-    Pair& p = s.pair[s.cur ^ 1u];
+    Pair* p = copy_inputs(s, cb, in);
+    if (!p) return;
     const int32_t w = static_cast<int32_t>(in.size.width), h = static_cast<int32_t>(in.size.height);
 
 
@@ -446,7 +457,7 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
         NXLOG_E(kTag, "slSetConstants failed (%d)", static_cast<int>(r));
         return;
     }
-    sl::Resource dep = resource(p.depth), mv = resource(p.motion);
+    sl::Resource dep = resource(p->depth), mv = resource(p->motion);
     const sl::Extent ext{0, 0, in.size.width, in.size.height};
     sl::ResourceTag tags[2] = {sl::ResourceTag(&dep, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &ext),
                                sl::ResourceTag(&mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &ext)};

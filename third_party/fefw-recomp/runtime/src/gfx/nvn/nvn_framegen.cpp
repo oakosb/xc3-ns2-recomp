@@ -4,6 +4,8 @@
 
 #include "extras/framegen.h"
 #include "nvn_hudless.h"
+#include <algorithm>
+
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
 #include "nxrt/game.h"
@@ -14,9 +16,17 @@ namespace {
 
 constexpr const char* kTag = "framegen";
 
+uint32_t ring_slots() {
+    static const uint32_t n = std::clamp<int64_t>(nxrt::config_get_int("gfx", "frames_in_flight", 2), 1, 3) >= 3 ? 4u : 3u;
+    return n;
+}
+
 struct State {
     bool after_eval = false;
-    TrackedImage bb[2];
+    // A slot per in-flight frame plus the one being recorded: 3 by default, 4 when [gfx] frames_in_flight is 3 (the images are
+    // made on use, so an unused slot costs nothing). Ported from metrist38/fefw-recomp f6cb60e (GPL-3.0-or-later).
+    static constexpr uint32_t kMaxSlots = 4;
+    TrackedImage bb[kMaxSlots];
     uint32_t cur = 0;
     uint64_t frames = 0, captured = 0, whole = 0;
 };
@@ -53,7 +63,7 @@ void fg_hudless_present(Texture* presented, Frame& f, VkExtent2D bb, VkFormat bb
     }
     ++s.captured;
     TrackedImage& b = s.bb[s.cur];
-    s.cur ^= 1u;
+    s.cur = (s.cur + 1u) % ring_slots();
     if (!b.ensure(bb, bb_format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                   "framegen hudless"))
         return;

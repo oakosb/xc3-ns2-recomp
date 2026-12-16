@@ -393,6 +393,7 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
     std::vector<Chain> chains;   // access chains (block members of built-in blocks: builtins_used_*)
     std::unordered_set<uint32_t> referenced;  // ids some instruction takes as an operand (approximation, see below)
     std::unordered_map<uint32_t, uint32_t> ptr_root;   // pointer id -> the id it is built from (access chain base, copy source)
+    std::unordered_map<uint32_t, std::vector<uint32_t>> alt_roots;   // phi/select pointer -> every candidate root
     std::unordered_set<uint32_t> written_ptrs;         // pointers some store or atomic writes through
     std::unordered_map<uint32_t, uint32_t> loaded_from;   // OpLoad result -> the pointer it was loaded from (storage images)
     std::vector<uint32_t> written_images;                 // image values OpImageWrite writes to
@@ -409,6 +410,10 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         if (!(op <= 7 || op == 10 || op == 11 || op == 14 || op == 15 || op == 16 || op == 17 || (op >= 19 && op <= 40) ||
               (op >= 43 && op <= 52) || op == 59 || (op >= 71 && op <= 75) || op == 103))
             for (size_t k = 0; k < n; k++) referenced.insert(w[k]);
+        auto is_pointer_type = [&types](uint32_t t) {
+            auto it = types.find(t);
+            return it != types.end() && it->second.op == OpTypePointer;
+        };
         switch (op) {
         // Writes, for DescriptorBinding::written ([nvn] gfx_ssbo_readonly). Numeric opcodes: this file's enum only
         // carries the ones the reflection otherwise needs.
@@ -420,6 +425,46 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
             break;
         case 83:   // OpCopyObject: type, result, operand
             if (n >= 3) ptr_root[w[1]] = w[2];
+            break;
+        // A pointer that travels through a phi node, a select, or a memory copy still names the same variable: without these the write
+        // scan stopped at one hop and a storage buffer written only through such a pointer was classified read-only, so it was served
+        // from a stale device-local copy. Ported from metrist38/fefw-recomp ebdb5a1 (GPL-3.0-or-later); function arguments are treated
+        // conservatively below (any pointer passed to a call counts as possibly written).
+        case 245:  // OpPhi: type, result, then (value, parent) pairs
+            if (n >= 4 && is_pointer_type(w[0])) {
+                std::vector<uint32_t> roots;
+                for (size_t k = 2; k + 1 < n; k += 2) {
+                    auto it = ptr_root.find(w[k]);
+                    roots.push_back(it != ptr_root.end() ? it->second : w[k]);   // a variable is its own root
+                }
+                if (!roots.empty()) {
+                    ptr_root[w[1]] = roots.front();
+                    if (roots.size() > 1) alt_roots[w[1]] = std::move(roots);
+                }
+            }
+            break;
+        case 169:  // OpSelect: type, result, condition, object 1, object 2
+            if (n >= 5 && is_pointer_type(w[0])) {
+                std::vector<uint32_t> roots;
+                for (uint32_t v : {w[3], w[4]}) {
+                    auto it = ptr_root.find(v);
+                    roots.push_back(it != ptr_root.end() ? it->second : v);
+                }
+                ptr_root[w[1]] = roots.front();
+                alt_roots[w[1]] = std::move(roots);
+            }
+            break;
+        case 63:   // OpCopyMemory: target, source, [memory access]
+        case 64:   // OpCopyMemorySized: target, source, size, [memory access]
+            if (n >= 1) written_ptrs.insert(w[0]);
+            break;
+        case 57:   // OpFunctionCall: type, result, function, arguments...
+            // A pointer argument is usually an access chain (has a root) or a plain variable (has none): count both. A non-pointer
+            // argument can only add an SSA id to the set, which matches no variable.
+            for (size_t k = 3; k < n; ++k) {
+                auto it = ptr_root.find(w[k]);
+                written_ptrs.insert(it != ptr_root.end() ? it->second : w[k]);
+            }
             break;
         // Storage images ([gfx] render_scale: an image only read keeps its scale): the image value an OpImageWrite takes is an
         // OpLoad of the image variable; image atomics go through OpImageTexelPointer, whose image operand is the variable itself.
@@ -538,13 +583,20 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
     for (uint32_t img : written_images)
         if (auto it = loaded_from.find(img); it != loaded_from.end()) written_ptrs.insert(it->second);
     std::unordered_set<uint32_t> written_vars;
-    for (uint32_t p : written_ptrs) {
-        for (int hop = 0; hop < 64; ++hop) {   // follow access chains and copies down to the variable
+    for (uint32_t start : written_ptrs) {
+        std::vector<uint32_t> work{start};
+        std::unordered_set<uint32_t> seen;   // also stops a self-map and cycles
+        while (!work.empty()) {
+            const uint32_t p = work.back();
+            work.pop_back();
+            if (!seen.insert(p).second) continue;
+            auto alt = alt_roots.find(p);   // a phi/select may write through any of its candidates
+            if (alt != alt_roots.end())
+                for (uint32_t r : alt->second) work.push_back(r);
             auto it = ptr_root.find(p);
-            if (it == ptr_root.end()) break;
-            p = it->second;
+            if (it == ptr_root.end() || it->second == p) written_vars.insert(p);   // the variable itself
+            else work.push_back(it->second);                                        // follow the chain
         }
-        written_vars.insert(p);
     }
     for (const Var& v : vars) {
         const Type* ptr = type(v.ptr_type);

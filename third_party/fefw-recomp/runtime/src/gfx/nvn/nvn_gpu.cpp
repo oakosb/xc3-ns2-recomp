@@ -129,7 +129,9 @@ struct Gpu {
 
     // deferred destruction
     std::mutex dmu;
-    std::vector<std::function<void()>> pending_destroy;   // from any thread, assigned a serial by the render thread
+    // From any thread. An off-thread caller captures g->reserved so a submission that already references the resource stays
+    // safe; the render thread leaves 0 and gets the current serial. Ported from metrist38/fefw-recomp 6bea9fd (GPL-3.0-or-later).
+    std::vector<Deferred> pending_destroy;
     std::deque<Deferred> deferred;                        // render thread
 
     PresentPass present;
@@ -166,13 +168,13 @@ uint64_t read_completed() {
 }
 
 void drain_pending_destroy() {
-    std::vector<std::function<void()>> pend;
+    std::vector<Deferred> pend;
     {
         std::lock_guard<std::mutex> lk(g->dmu);
         pend.swap(g->pending_destroy);
     }
-    const uint64_t s = g->recording ? g->recording : g->submitted;
-    for (auto& fn : pend) g->deferred.push_back({s, std::move(fn)});
+    const uint64_t cur = g->recording ? g->recording : g->submitted;
+    for (auto& d : pend) g->deferred.push_back({std::max(cur, d.serial), std::move(d.fn)});
 }
 
 void retire(int64_t budget_ns = 0) {
@@ -675,8 +677,12 @@ void defer_destroy(std::function<void()> fn) {
         fn();
         return;
     }
+    // Off-thread callers (~MemoryPool, ~Texture, GPL workers) may run while submissions that reference the resource are still
+    // queued ahead of g->submitted: capture g->reserved so retire() waits until every already-queued submission has completed.
+    // Ported from metrist38/fefw-recomp 6bea9fd (GPL-3.0-or-later).
+    const uint64_t min_serial = on_render_thread() ? 0 : g->reserved.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lk(g->dmu);
-    g->pending_destroy.push_back(std::move(fn));
+    g->pending_destroy.push_back({min_serial, std::move(fn)});
     g_gauge_deferred.add(1);
 }
 
@@ -1419,11 +1425,9 @@ void release_texture_gpu(Texture* t) {
         if (g->stop) return;
         g->queue.push_back([keep] {
             Texture* x = keep.get();
-            if (!x->destroyed.load() || !x->gpu) return;   // initialized again meanwhile, or never got an image
-            TexGpu* img = x->gpu;
-            x->gpu = nullptr;
-            pool_texture_remade(x);
-            destroy_texture_gpu(img);
+            // Released (or never got an image): give the image back, and with it every borrower of it. Ported from
+            // metrist38/fefw-recomp 83538ad (GPL-3.0-or-later).
+            if (x->destroyed.load()) tex_release(x);
         });
         g_gauge_render_queue.add(1);
     }

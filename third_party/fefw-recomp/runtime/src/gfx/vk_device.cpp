@@ -241,6 +241,13 @@ struct Device::Impl {
     std::mutex cp_mu;
     std::unordered_map<std::string, std::unique_ptr<char[]>> cp_intern;
 
+    // GPU progress markers: one host-visible buffer, permanently mapped, 4 bytes written by the GPU before each draw. Created on
+    // first use (the feature is opt-out), destroyed with the device.
+    VkBuffer marker_buf = VK_NULL_HANDLE;
+    VmaAllocation marker_alloc = VK_NULL_HANDLE;
+    uint32_t* marker_map = nullptr;
+    bool marker_failed = false;
+
     // image-format cache
     struct Key {
         VkFormat format; VkImageType type; VkImageTiling tiling; VkImageUsageFlags usage; VkImageCreateFlags flags;
@@ -315,6 +322,17 @@ VmaTotalStatistics vma_totals(VmaAllocator a, VmaStatsCache& c) {
         c.valid = true;
     }
     return c.st;
+}
+
+// VMA's preferred block size for heaps over 1 GiB, by the largest device-local heap. VMA's 256 MiB default stranded 1-5 GiB of dead
+// free space in blocks shared with long-lived allocations on 10-16 GiB cards; 0 keeps VMA's default. VMA has one setting for every
+// heap over 1 GiB, so system-memory heaps get the same blocks. Ported from metrist38/fefw-recomp 9a02cd1 / 676819f / ff5d0b1
+// (video_alloc_stats.h, GPL-3.0-or-later).
+uint64_t vma_preferred_block_size(uint64_t video_heap_bytes) {
+    if (video_heap_bytes == 0) return 0;
+    if (video_heap_bytes <= (4608ull << 20)) return 32ull << 20;    // <= 4.5 GiB (4 GB cards)
+    if (video_heap_bytes <= (12800ull << 20)) return 64ull << 20;   // <= 12.5 GiB (6-12 GB cards, Steam Deck)
+    return 128ull << 20;                                             // larger cards
 }
 
 // The device-local heap with the most memory (the one the budget gauges describe).
@@ -760,6 +778,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     add_ext(VK_EXT_DEVICE_FAULT_EXTENSION_NAME, &adf);
     features_.device_diagnostic_checkpoints = has_dext(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (features_.device_diagnostic_checkpoints) dev_exts.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+    // VK_AMD_buffer_marker: Intel's ANV and RADV offer it too, which is what makes a per-draw marker usable on this machine (the NV
+    // checkpoints above are NVIDIA-only). Ported from metrist38/fefw-recomp 6801ad0/05ee95e (GPL-3.0-or-later).
+    features_.buffer_markers = has_dext(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+    if (features_.buffer_markers) dev_exts.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
     features_.external_memory_host = has_dext(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (features_.external_memory_host) dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     features_.memory_budget = has_dext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -952,8 +974,26 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     aci.instance = instance_;
     aci.vulkanApiVersion = VK_API_VERSION_1_3;
     aci.pVulkanFunctions = &vf;
+    {
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(physical_, &mp);
+        uint64_t video_heap = 0;
+        for (uint32_t h = 0; h < mp.memoryHeapCount; ++h)
+            if (mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) video_heap = std::max(video_heap, mp.memoryHeaps[h].size);
+        aci.preferredLargeHeapBlockSize = vma_preferred_block_size(video_heap);
+        if (aci.preferredLargeHeapBlockSize)
+            NXLOG_I(kTag, "video memory allocator: preferred block size %llu MiB in every heap over 1 GiB (video memory heap %.2f GiB)",
+                    static_cast<unsigned long long>(aci.preferredLargeHeapBlockSize >> 20), static_cast<double>(video_heap) / (1024.0 * 1024.0 * 1024.0));
+    }
     r = vmaCreateAllocator(&aci, &vma_);
-    if (r != VK_SUCCESS) return fail("vmaCreateAllocator failed (" + std::to_string(r) + ")");
+    if (r != VK_SUCCESS) {
+        diag_note_vk_failure(static_cast<int>(r), "vmaCreateAllocator");
+        return fail("vmaCreateAllocator failed (" + std::to_string(r) + ")");
+    }
+    // The first unexpected Vulkan result and the first device loss become a section of every freeze/crash dump (gpu_diag.cpp).
+    // Ported from metrist38/fefw-recomp 6801ad0 (GPL-3.0-or-later).
+    static std::once_flag gpu_report_once;
+    std::call_once(gpu_report_once, [] { diag_add_report(diag_vk_failure_report); });
     register_vma_gauges(vma_, props_.deviceType);
 
     VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -973,7 +1013,15 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
 }
 
 Device::~Device() {
-    if (device_) vkDeviceWaitIdle(device_);
+    // A queued submission may still write the GPU marker buffer: idle first, and do not touch VMA at all after a loss.
+    const bool lost = impl_ && impl_->device_lost.load(std::memory_order_acquire);
+    if (device_ && !lost) vkDeviceWaitIdle(device_);
+    if (impl_ && impl_->marker_buf != VK_NULL_HANDLE) {
+        if (!lost) vmaDestroyBuffer(vma_, impl_->marker_buf, impl_->marker_alloc);
+        impl_->marker_buf = VK_NULL_HANDLE;
+        impl_->marker_alloc = VK_NULL_HANDLE;
+        impl_->marker_map = nullptr;
+    }
     if (impl_) {
         if (impl_->once_fence) { vkDestroyFence(device_, impl_->once_fence, nullptr); vk_gauge_fences().sub(1); }
         if (impl_->once_pool) { vkDestroyCommandPool(device_, impl_->once_pool, nullptr); vk_gauge_command_pools().sub(1); }
@@ -1132,6 +1180,7 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     VkImage handle = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;
     VkResult r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
+    if (r != VK_SUCCESS) diag_note_vk_failure(static_cast<int>(r), d.name ? d.name : "vmaCreateImage");
     if (r != VK_SUCCESS) {
         if (why) *why = "vmaCreateImage failed (" + std::to_string(r) + ")";
         return r;
@@ -1203,6 +1252,7 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
     VmaAllocationInfo info = {};
     Buffer b;
     VkResult r = vmaCreateBuffer(vma_, &bi, &ai, &b.buffer, &b.allocation, &info);
+    if (r != VK_SUCCESS) diag_note_vk_failure(static_cast<int>(r), name ? name : "vmaCreateBuffer");
     if (r != VK_SUCCESS) return r;
     vk_gauge_buffers().add(1);
     if (use == MemoryUse::Upload || use == MemoryUse::Readback) {      // S34: where host-visible buffers live (device-local host-visible = resizable BAR, else system memory)
@@ -1296,9 +1346,41 @@ bool Device::device_lost() const {
     return impl_ && impl_->device_lost.load(std::memory_order_acquire);
 }
 
+void Device::write_marker(VkCommandBuffer cb, uint32_t value) {
+    if (!impl_ || !features_.buffer_markers || !cb || impl_->marker_failed) return;
+    if (impl_->device_lost.load(std::memory_order_acquire)) return;
+    if (impl_->marker_buf == VK_NULL_HANDLE) {
+        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = 256;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo ai = {};
+        ai.usage = VMA_MEMORY_USAGE_AUTO;
+        ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocationInfo info{};
+        if (vmaCreateBuffer(vma_, &bi, &ai, &impl_->marker_buf, &impl_->marker_alloc, &info) != VK_SUCCESS || !info.pMappedData) {
+            impl_->marker_failed = true;
+            NXLOG_W(kTag, "GPU markers: no host-visible 256-byte buffer, markers are off");
+            return;
+        }
+        impl_->marker_map = static_cast<uint32_t*>(info.pMappedData);
+        impl_->marker_map[0] = 0;
+    }
+    vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, impl_->marker_buf, 0, value);
+}
+
+uint32_t Device::marker_value() const {
+    if (!impl_ || !impl_->marker_map) return 0;
+    // The mapping stays readable after a loss, but a non-coherent allocation needs an invalidate to see the GPU's write.
+    if (!impl_->device_lost.load(std::memory_order_acquire))
+        vmaInvalidateAllocation(vma_, impl_->marker_alloc, 0, sizeof(uint32_t));
+    return impl_->marker_map[0];
+}
+
 bool Device::note_device_lost(VkResult r, const char* where) {
     if (!impl_) return r == VK_ERROR_DEVICE_LOST;
     if (r != VK_ERROR_DEVICE_LOST) return impl_->device_lost.load(std::memory_order_acquire);
+    diag_note_vk_failure(static_cast<int>(r), where ? where : "note_device_lost");
     if (!impl_->device_lost.exchange(true, std::memory_order_acq_rel)) {
         const std::string why = query_device_fault();
         const std::string cps = query_checkpoints();
@@ -1321,8 +1403,6 @@ bool Device::note_device_lost(VkResult r, const char* where) {
             if (eol > pos) NXLOG_E(kTag, "devicelost: %.*s", static_cast<int>(eol - pos), snap.data() + pos);
             pos = eol + 1;
         }
-        log_flush();
-
         std::string path = crash_report_path();
         const std::string suf = "_crash.txt";
         if (path.size() >= suf.size() && path.compare(path.size() - suf.size(), suf.size(), suf) == 0) {
@@ -1331,6 +1411,22 @@ bool Device::note_device_lost(VkResult r, const char* where) {
                 std::fwrite(snap.data(), 1, snap.size(), fp);
                 std::fclose(fp);
             }
+        }
+        log_flush();
+
+        // A lost device does not come back: every later allocation and wait fails, and a guest waiting on a submission that will
+        // never signal spins at 0 fps (measured 2026-12-16 after an i915 GPU hang: the process sat for 19 s, then reported and
+        // kept waiting). End the run *after* the report file above is written, so the artifact the docs promise exists. A headless
+        // device is a test (tests/gfx calls note_device_lost and then asserts the deferred-destroy state): never exit for it.
+        // [gfx] exit_on_device_lost = false keeps the process alive for a debugger. Not ported from upstream: neither line ends the
+        // run on a loss.
+        static const bool exit_on_lost = config_get_bool("gfx", "exit_on_device_lost", true);
+        if (exit_on_lost && !headless()) {
+            NXLOG_E(kTag, "the Vulkan device is lost and cannot be recovered: %s written, stopping the run ([gfx] exit_on_device_lost = false keeps it alive)",
+                    path.empty() ? "no report file" : path.c_str());
+            log_flush();
+            std::fflush(nullptr);
+            os::terminate_process(4);
         }
     }
     return true;

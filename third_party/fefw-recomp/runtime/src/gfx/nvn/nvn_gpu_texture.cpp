@@ -86,6 +86,11 @@ struct TexGpu {
     VkImageView last_req_view = VK_NULL_HANDLE;
     bool last_req_valid = false;
     int refs = 1;                                      // texture objects over the same storage share one image (render thread)
+    // Of those, the ones not yet released (tex_release) and the released ones that took the image afterwards to be drawn through it.
+    // A borrower holds the image only while an owner does: the last owner's release takes it from every borrower (render thread).
+    // Ported from metrist38/fefw-recomp 83538ad (GPL-3.0-or-later).
+    int owners = 1;
+    std::vector<Ref<Texture>> borrowers;
     struct SparseState* sparse = nullptr;               // a sparse-residency image (a big texture of a virtual pool), else null
     // CPU-streamed textures (tex_ensure_current): uploads for CPU writes that came at most kStreamGap presents apart, in a row
     uint32_t cpu_streak = 0, cpu_upload_at = 0;
@@ -717,10 +722,19 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         // sRGB formats have no storage support. The console's image stores write the raw bits (no sRGB encode), which is what a UNORM view
         // of the same image does: storage usage is then allowed through EXTENDED_USAGE when the UNORM partner can be stored to.
         const VkFormat unorm = is_srgb(chosen) ? srgb_partner(chosen) : VK_FORMAT_UNDEFINED;
-        if (!(usage & VK_IMAGE_USAGE_STORAGE_BIT) && unorm != VK_FORMAT_UNDEFINED && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
-            device().image_supported(make_desc(s, unorm, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags))) {
+        const bool unorm_ok = unorm != VK_FORMAT_UNDEFINED && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+                              device().image_supported(make_desc(s, unorm, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags));
+        // The sRGB image itself (storage usage through EXTENDED_USAGE) must pass as well: Intel 7th-10th gen drivers accept the UNORM
+        // partner with storage but refuse this combination (-11), which dropped every sRGB render target. Ported from
+        // metrist38/fefw-recomp 4320645 (GPL-3.0-or-later).
+        const bool srgb_ok = !unorm_ok || device().image_supported(make_desc(s, chosen, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT));
+        if (!(usage & VK_IMAGE_USAGE_STORAGE_BIT) && unorm_ok && srgb_ok) {
             flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
+        if (!(usage & VK_IMAGE_USAGE_STORAGE_BIT) && unorm_ok && !srgb_ok) {
+            static int told = 0;
+            if (told++ < 20) NXLOG_W(kTag, "texture %u (%s): the sRGB format refuses STORAGE + EXTENDED_USAGE, so storage usage is not added", t->id, t->fmt ? t->fmt->name : "?");
         }
         if ((t->b.flags & NVN_TEXTURE_FLAGS_IMAGE) && !(usage & VK_IMAGE_USAGE_STORAGE_BIT))
             NXLOG_W(kTag, "texture %u (%s, image flag set): the GPU refuses storage usage with the other usages (flags 0x%x, usage 0x%x)", t->id, t->fmt ? t->fmt->name : "?",
@@ -770,6 +784,15 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
             // object); what the image holds is as current for this object as for the one it was made for
             t->gpu = ag;
             ++ag->refs;
+            if (t->released) {
+                // a borrower nothing else holds any more goes (its destructor gives the reference back): a long-lived owner must not
+                // collect them. Ported from metrist38/fefw-recomp 83538ad (GPL-3.0-or-later).
+                auto& b = ag->borrowers;
+                b.erase(std::remove_if(b.begin(), b.end(), [](const Ref<Texture>& r) { return r->refs.load(std::memory_order_relaxed) == 1; }), b.end());
+                b.push_back(Ref<Texture>::share(t));
+            } else {
+                ++ag->owners;
+            }
             if (ag->uploaded || ag->gpu_written) t->cpu_dirty.store(false);
             static int logged = 0;
             if (logged++ < 20) NXLOG_I(kTag, "texture %u shares the image of texture %u (the same storage)", t->id, alias->id);
@@ -1304,6 +1327,7 @@ int dummy_index(VkImageViewType type) {
 struct Shared {
     std::map<uint64_t, std::vector<std::pair<SamplerInfo, VkSampler>>> samplers;
     VkSampler dummy_sampler = VK_NULL_HANDLE;
+    VkSampler reserved_sampler = VK_NULL_HANDLE;   // sampler id 0 of a texel-fetch handle (reserved_sampler())
     Dummy color[6];
     Dummy sint[6], uint[6];
     Dummy depth[6];
@@ -2188,11 +2212,19 @@ void tex_ensure_current(Texture* t, Frame& f) {
     regions.reserve(prep.level.size());
     for (uint32_t i = 0; i < prep.level.size(); ++i) {
         const PreparedLevel& pl = prep.level[i];
-        VkBufferImageCopy r = {};
-        r.bufferOffset = st.offset + pl.offset;
-        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, g->layers};
-        r.imageExtent = {pl.width, pl.height, pl.depth};
-        regions.push_back(r);
+        // Split partial compressed blocks across layers: some drivers lose the final block column when a partial mip of a
+        // layered compressed texture is copied as one multi-layer region. Ported from metrist38/fefw-recomp 95e127b
+        // (GPL-3.0-or-later).
+        const bool split = prep.layers > 1 && (pl.width % prep.block_w || pl.height % prep.block_h);
+        const uint32_t copies = split ? prep.layers : 1;
+        const uint64_t layer_bytes = prep.layers ? pl.size / prep.layers : 0;
+        for (uint32_t layer = 0; layer < copies; ++layer) {
+            VkBufferImageCopy r = {};
+            r.bufferOffset = st.offset + pl.offset + static_cast<uint64_t>(layer) * layer_bytes;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, layer, split ? 1u : g->layers};
+            r.imageExtent = {pl.width, pl.height, pl.depth};
+            regions.push_back(r);
+        }
     }
     copy_regions_to_image(f, *g, st.buffer, regions);
     {   // what the copy was given, for the texdump history line
@@ -2547,6 +2579,23 @@ VkImageView dummy_storage_view(VkImageViewType type, VkFormat format) {
     return d.view;
 }
 
+// Sampler id 0 is in the driver's reserved range, so the game never registers it. Its texel-fetch handles
+// (nvnDeviceGetTexelFetchHandle: sampler id 0) are still sampled with filtering by some shaders: the console reads them through the
+// driver's descriptor 0 and gets linear filtering, while a nearest sampler here draws blocky texels. Linear, clamped, one level.
+// Integer and depth textures keep the nearest dummy (the caller checks). Ported from metrist38/fefw-recomp ba21f5b (GPL-3.0-or-later).
+VkSampler reserved_sampler() {
+    if (g_sh.reserved_sampler == VK_NULL_HANDLE) {
+        VkSamplerCreateInfo ci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        ci.magFilter = ci.minFilter = VK_FILTER_LINEAR;
+        ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        if (vkCreateSampler(vkdev(), &ci, nullptr, &g_sh.reserved_sampler) != VK_SUCCESS) g_sh.reserved_sampler = VK_NULL_HANDLE;
+        else vk_gauge_samplers().add(1);
+    }
+    return g_sh.reserved_sampler ? g_sh.reserved_sampler : dummy_sampler();
+}
+
 VkSampler dummy_sampler() {
     if (g_sh.dummy_sampler == VK_NULL_HANDLE) {
         VkSamplerCreateInfo ci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -2619,6 +2668,30 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
     return v;
 }
 
+// A finalized texture gives up its image. Normally that is the end of it; when other live textures still hold the same image (they
+// share it because they share storage), the image stays for them. The last owner's release also lets go of every *borrower* - a
+// finalized texture whose pool entry stays registered and that is drawn through the live texture's image - or that image outlives
+// its owners for as long as the stale entry does (#174: sets of 8192 x 8192 shadow maps piled up until video memory ran out).
+// Ported from metrist38/fefw-recomp 83538ad (GPL-3.0-or-later).
+void tex_release(Texture* t) {
+    t->released = true;
+    TexGpu* img = t->gpu;
+    if (!img) return;
+    t->gpu = nullptr;
+    pool_texture_remade(t);
+    // Bookkeeping first: destroy_texture_gpu may run tex_destroy synchronously when the back end is down, and img must not be
+    // touched after that. The switches are the same either way.
+    const bool last_owner = --img->owners <= 0;
+    std::vector<Ref<Texture>> borrowers;
+    if (last_owner) borrowers.swap(img->borrowers);
+    destroy_texture_gpu(img);   // t's reference to the image
+    for (const Ref<Texture>& b : borrowers) {
+        b->gpu = nullptr;
+        pool_texture_remade(b.get());
+        destroy_texture_gpu(img);   // the borrower's reference
+    }
+}
+
 void tex_destroy(TexGpu* g) {
     if (!g) return;
     if (--g->refs > 0) return;   // another texture object over the same storage still uses the image
@@ -2627,6 +2700,7 @@ void tex_destroy(TexGpu* g) {
         if (!g_live_set.erase(g)) return;   // already destroyed by tex_shutdown
     }
     g_gauge_textures_live.sub(1);
+    for (const Ref<Texture>& b : g->borrowers) b->gpu = nullptr;   // still listed only at shutdown
     for (auto& kv : g->views) { vkDestroyImageView(vkdev(), kv.second, nullptr); vk_gauge_image_views().sub(1); }
     g->views.clear();
     if (g->img) g_live_images.fetch_sub(1);
@@ -2669,6 +2743,7 @@ void tex_shutdown() {
     g_sh.samplers.clear();
     for (SamplerLast& l : g_sampler_last) l = SamplerLast();
     if (g_sh.dummy_sampler != VK_NULL_HANDLE) { vkDestroySampler(vkdev(), g_sh.dummy_sampler, nullptr); vk_gauge_samplers().sub(1); }
+    if (g_sh.reserved_sampler != VK_NULL_HANDLE) { vkDestroySampler(vkdev(), g_sh.reserved_sampler, nullptr); vk_gauge_samplers().sub(1); }
     for (auto& kv : g_sh.storage) {
         if (kv.second.view != VK_NULL_HANDLE) { vkDestroyImageView(vkdev(), kv.second.view, nullptr); vk_gauge_image_views().sub(1); }
         device().destroy_image(kv.second.img);
@@ -2988,12 +3063,15 @@ void texture_bound(Texture* t) { texprep::on_bound(t); }
 void texture_registered(Texture* t) { texprep::on_registered(t); }
 
 // Copies every level of a render target back into the game's storage (block-linear, tiled with tegra::tile). Only when the GPU
-// image holds the newest data: it exists, it was written by the GPU (or uploaded) and the CPU did not write since. Pitch-linear,
-// transcoded, depth and format-fallback textures are not read back.
+// image holds the newest data: it exists, the GPU wrote to it, and the CPU did not write since. Pitch-linear, transcoded, depth
+// and format-fallback textures are not read back. The GPU-wrote half is the fix from metrist38/fefw-recomp b1bd900
+// (GPL-3.0-or-later): an image that was only ever uploaded holds nothing the CPU storage does not already have, and reading it
+// back cost a full device sync for nothing.
 bool download_texture(Texture* t) {
     if (!t || !active() || !t->mem || !t->fmt || !t->block_linear) return false;
     TexGpu* g = t->gpu;
     if (!g || g->failed || g->depth || g->transcoded || g->sparse || g->format != t->fmt->vk) return false;
+    if (!g->gpu_written) return false;   // the CPU storage is the newest copy: nothing to read back
     if (g->scale != 1.0f) {
         static int logged = 0;
         if (logged++ < 10) NXLOG_W(kTag, "texture %u: a scaled render target is not read back into game memory", t->id);
@@ -3002,7 +3080,9 @@ bool download_texture(Texture* t) {
     if (t->cpu_dirty.load()) return false;
     if (!(g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || g->layout == VK_IMAGE_LAYOUT_UNDEFINED) return false;
     const TexLayout L = compute_texture_layout(t->b);
-    if (!L.valid || !L.block_linear) return false;
+    if (!L.valid || !L.block_linear || L.layout.levels.size() < L.levels) return false;
+    if (t->storage_size && t->storage_size < L.layout.tiled_size) return false;   // the guest gave less than the layout needs
+    if (g->layers != L.desc.layers) return false;
     const uint64_t size = L.layout.linear_size;
 
     finish();   // earlier submissions must be done before the copy reads the image
@@ -3015,11 +3095,18 @@ bool download_texture(Texture* t) {
         std::vector<VkBufferImageCopy> regions;
         for (uint32_t l = 0; l < L.levels; ++l) {
             const tegra::LevelLayout& lv = L.layout.levels[l];
-            VkBufferImageCopy r = {};
-            r.bufferOffset = lv.linear_offset;
-            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, g->layers};
-            r.imageExtent = {lv.width, lv.height, lv.depth};
-            regions.push_back(r);
+            // Split partial compressed blocks across layers: some drivers lose the final block column when a partial mip of a
+            // layered compressed texture is copied as one multi-layer region. Ported from metrist38/fefw-recomp 95e127b
+            // (GPL-3.0-or-later).
+            const bool split = g->layers > 1 && (lv.width % L.desc.block_w || lv.height % L.desc.block_h);
+            const uint32_t copies = split ? g->layers : 1;
+            for (uint32_t layer = 0; layer < copies; ++layer) {
+                VkBufferImageCopy r = {};
+                r.bufferOffset = lv.linear_offset + static_cast<uint64_t>(layer) * lv.linear_slice_size;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, layer, split ? 1u : g->layers};
+                r.imageExtent = {lv.width, lv.height, lv.depth};
+                regions.push_back(r);
+            }
         }
         vkCmdCopyImageToBuffer(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, static_cast<uint32_t>(regions.size()),
                                regions.data());

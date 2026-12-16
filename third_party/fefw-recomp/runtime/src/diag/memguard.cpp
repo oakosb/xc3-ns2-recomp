@@ -40,6 +40,7 @@ std::condition_variable g_cv;
 bool g_stop = false;          // guarded by g_mu
 std::thread g_thread;         // guarded by g_ctl
 std::atomic<uint64_t> g_peak{0};
+std::atomic<uint64_t> g_limit_bytes{0};   // the ceiling in force (for the dump section)
 std::atomic<bool> g_tripped{false};
 std::atomic<uint64_t (*)()> g_discount{nullptr};
 
@@ -76,6 +77,7 @@ void write_limit_report(uint64_t footprint, uint64_t limit) {
     std::snprintf(b, sizeof b, "  presented frames: %llu\n", static_cast<unsigned long long>(diag_frame_count()));
     text += b;
     text += frame_times_summary(30.0);
+    text += diag_vk_failure_report();
 
     const std::string path = crash_report_path();
     auto write = [&path](const std::string& t) {
@@ -197,6 +199,22 @@ double memguard_limit_gb(const char* env_text) {
     return (gb > 0.0 && std::isfinite(gb)) ? gb : 8.0;
 }
 
+// Host memory at the moment of a dump: what the limit counts, the working set, and the limit itself. Without it a freeze dump cannot
+// tell an out-of-memory stop from a deadlock, and a device-lost dump cannot say how close the process was to the ceiling.
+// Ported from metrist38/fefw-recomp 12c357c (GPL-3.0-or-later).
+std::string memory_report_text() {
+    os::ProcessMemory pm{};
+    os::process_memory_info(&pm);
+    const double gb = static_cast<double>(memguard_footprint_host()) / kBytesPerGb;
+    const uint64_t peak = g_peak.load();
+    char b[512];
+    std::snprintf(b, sizeof b, "host memory\n  footprint %.2f GB (peak %.2f GB), working set %.2f GB (peak %.2f GB), private commit %.2f GB, limit %.1f GB\n",
+                  gb, static_cast<double>(peak) / kBytesPerGb, static_cast<double>(pm.working_set) / kBytesPerGb,
+                  static_cast<double>(pm.peak_working_set) / kBytesPerGb, static_cast<double>(pm.private_bytes) / kBytesPerGb,
+                  static_cast<double>(g_limit_bytes.load()) / kBytesPerGb);
+    return b;
+}
+
 void memguard_start(const MemGuardOptions& opt) {
     std::lock_guard<std::mutex> ctl(g_ctl);
     if (g_thread.joinable()) return;  // already running: ignored
@@ -212,6 +230,8 @@ void memguard_start(const MemGuardOptions& opt) {
     // 48 leaves room for the guest heap plus Vulkan on this generation of hardware. Lower it ([memory] limit_gb) on
     // a small-RAM machine if the host starts paging - the point of the guard is to stop a runaway, not to ration a
     // machine that has memory to spare.
+    static std::once_flag report_once;
+    std::call_once(report_once, [] { diag_add_report(memory_report_text); });
     Settings s{};
     s.limit = opt.limit_bytes ? opt.limit_bytes : gb_to_bytes(memguard_limit_gb(config_get_str("memory", "limit_gb", game::info().platform == game::Platform::Switch2 ? "48" : "16").c_str()));
     const int64_t poll = config_get_int("memory", "poll_ms", 250);
@@ -223,6 +243,7 @@ void memguard_start(const MemGuardOptions& opt) {
         std::lock_guard<std::mutex> lk(g_mu);
         g_stop = false;
     }
+    g_limit_bytes.store(s.limit);
     g_peak.store(0);
     g_tripped.store(false);
     g_thread = std::thread(guard_loop, s);

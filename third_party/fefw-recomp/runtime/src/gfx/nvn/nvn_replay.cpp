@@ -1744,6 +1744,7 @@ struct TexResolved {
     const SamplerInfo* smp_ptr = nullptr;
     VkSampler vk_sampler = VK_NULL_HANDLE;
     bool has_sampler = false;
+    bool sid0 = false;    // the handle's sampler id is 0: a texel-fetch handle (gets reserved_sampler when sampled with filtering)
 };
 
 // Render-thread lock-free snapshots of the active TexturePool and SamplerPool:
@@ -1981,7 +1982,7 @@ ResMemo* memo_for(const BindingDesc& d) {
 TexResolved resolve_texture_raw(const BindingDesc& d);
 TexResolved resolve_image_raw(const BindingDesc& d);
 bool same_resolved(const TexResolved& a, const TexResolved& b) {
-    if (a.tex != b.tex || a.has_view != b.has_view || a.has_sampler != b.has_sampler) return false;
+    if (a.tex != b.tex || a.has_view != b.has_view || a.has_sampler != b.has_sampler || a.sid0 != b.sid0) return false;
     if (a.has_sampler && a.smp_ptr != b.smp_ptr && (!a.smp_ptr || !b.smp_ptr || !(*a.smp_ptr == *b.smp_ptr))) return false;
     if (!a.has_view) return true;
     const TextureViewInfo& x = a.view; const TextureViewInfo& y = b.view;
@@ -2033,6 +2034,11 @@ const TexResolved& resolve_image_ref(const BindingDesc& d, TexResolved& tmp) {
     return m->i;
 }
 
+bool reserved_sampler_on() {
+    static const bool on = nxrt::config_get_bool("nvn", "reserved_sampler", true);
+    return on;
+}
+
 TexResolved resolve_texture_raw(const BindingDesc& d) {
     ++g_rs.res_tex;
     TexResolved r;
@@ -2048,6 +2054,7 @@ TexResolved resolve_texture_raw(const BindingDesc& d) {
         if (idx >= 0 && idx < 16) handle = S.img[d.nvn_stage][idx];
     }
     const uint32_t tid = handle_texture_id(handle), sid = handle_sampler_id(handle);
+    r.sid0 = (sid == 0);   // a texel-fetch handle: the driver's reserved descriptor 0, which the game never registers
     if (S.tpool) {
         if (g_tpool_snap.active_pool() != S.tpool.get()) g_tpool_snap.sync(S.tpool.get());
         const auto& te = g_tpool_snap.active_entries();
@@ -2891,6 +2898,16 @@ uint64_t g_sh_direct = 0, g_sh_direct_filled = 0, g_sh_bytes_fill = 0, g_sh_byte
 constexpr VkDeviceSize kShadowMax = 16ull << 20;
 
 bool compute_shadows_on() {
+    // [nvn] compute_shadows (default true): each storage or texel buffer range a dispatch binds (up to 16 MiB) is served from
+    // device-local memory, because pools are host memory reached over PCIe.
+    //
+    // Upstream turns this off on unified memory (metrist38/fefw-recomp 5dfc016), on the reasoning that the copies only move bytes
+    // within the same RAM there. Measured here on 2026-12-16 (Intel Iris Xe, ADL GT2, Mesa 26.3.1, `dev/scripts/rotate-long.nxs`,
+    // 3300-frame window, two runs per side): copies on 22.61 / 22.64 ms mean, copies off 22.88 ms - so the copies are slightly better
+    // even on unified memory, and the default stays on. (A first, 550-frame window suggested a 12 % difference in the other
+    // direction; it did not reproduce at length, which is why the long route exists.) The likely reason the copies still pay: the
+    // pool buffers are VK_EXT_external_memory_host imports, and a compute shader reads those more slowly than a buffer VMA placed in
+    // the device-local heap, even when both are the same physical RAM. The upstream auto rule is not ported; `false` is kept for A/B.
     static const bool on = nxrt::config_get_bool("nvn", "compute_shadows", true);
     return on;
 }
@@ -3816,6 +3833,13 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             }
                             ii.sampler = sampler_for(s);
                         }
+                    } else if (r.sid0 && reserved_sampler_on() && vr.component != 2 && vr.component != 3 &&
+                               !(tex_aspect(r.tex) & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) &&
+                               !vk_format_is_integer(tex_vk_format(r.tex))) {
+                        // [nvn] reserved_sampler (default on): a texel-fetch handle (sampler id 0, in the driver's reserved range) that a
+                        // shader samples with filtering gets the linear reserved sampler, as the console's descriptor 0 does; integer and
+                        // depth textures keep the nearest dummy. Ported from metrist38/fefw-recomp ba21f5b (GPL-3.0-or-later).
+                        ii.sampler = reserved_sampler();
                     }
                     if (r.tex == g_su_tex && g_su_view) {            // the upscaled scene replaces the small one for this draw (S14)
                         ii.imageView = g_su_view;
@@ -4186,7 +4210,14 @@ void push_set0(VkPipelineBindPoint bp, const ProgLayout& pl, const VkWriteDescri
         vkCmdPushDescriptorSetKHR(F->cb, bp, pl.layout, 0, count, writes);
         return;
     }
-    const bool same_state = ps.cb == F->cb && ps.layout == pl.layout && ps.count == count;
+    // [nvn] lean_push_delta (default off): reuse the previous push of the same layout and push only the bindings that differ.
+    // NOT SAFE as written - on 2026-12-16 this produced a stale set-0 descriptor after a location load and the Intel driver hung the
+    // GPU (i915 ecode 12:1:85dffffb; the marker named the draw, and [nvn] lean_draws = 0 or [nvn] push_uniforms = 0 both avoided the
+    // hang while forcing full pushes here did too). Which invalidation is missed is still open; until it is found the delta stays off,
+    // because a full push costs ~20 vkCmdPushDescriptorSetKHR a frame. Same-state is also required for the `changed` bookkeeping below
+    // to mean anything.
+    static const bool lean_push_delta = nxrt::config_get_bool("nvn", "lean_push_delta", false);
+    const bool same_state = lean_push_delta && ps.cb == F->cb && ps.layout == pl.layout && ps.count == count;
     VkWriteDescriptorSet changed[32];
     uint32_t nchg = 0;
     for (uint32_t i = 0; i < count; ++i) {
@@ -6203,6 +6234,78 @@ inline RingDraw& draw_ring_alloc() {
 inline void draw_ring_commit() {
     g_ring_total.store(g_ring_total.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 }
+// One 4-byte write from the GPU before each draw, when the device has VK_AMD_buffer_marker ([nvn] draw_markers, default off: it is a
+// diagnostic for naming a hung draw and costs a GPU command inside every render pass; turn it on when chasing a hang). The
+// marker names this ring entry; after a hang the value read back is the last entry the GPU got to, where the ring alone only says
+// what the CPU submitted. Ported from metrist38/fefw-recomp 6801ad0 / 05ee95e (GPL-3.0-or-later).
+std::atomic<uint32_t> g_mark_seq{0};
+// The marker history: every marked draw, keyed by its marker value. The printable ring is 32 long, but the CPU keeps recording while
+// the GPU is stuck (measured: 6 s between the freeze and the loss, thousands of draws), so a lookup in the ring alone finds nothing.
+// This covers `kMarkHistory` draws (~40 frames at 1,600 draws a frame); the report also prints how far the CPU ran ahead.
+// Written by the render thread, read by the watchdog thread when it writes a freeze/device-lost report: each entry is published with
+// a seqlock (odd while being written), so a report cannot name a half-overwritten entry.
+constexpr size_t kMarkHistory = 65536;
+struct MarkEntry {
+    std::atomic<uint32_t> seq{0};
+    uint32_t mark = 0;
+    uint8_t kind = 0;      // RingDraw::Kind
+    bool indexed = false;
+    long long frame = 0;
+    const ShaderInfo* sa = nullptr;
+    const ShaderInfo* sb = nullptr;
+    uint32_t x = 0, y = 0, z = 0;
+};
+MarkEntry g_mark_hist[kMarkHistory];
+struct MarkSnap {
+    uint32_t mark = 0;
+    uint8_t kind = 0;
+    bool indexed = false;
+    long long frame = 0;
+    const ShaderInfo* sa = nullptr;
+    const ShaderInfo* sb = nullptr;
+    uint32_t x = 0, y = 0, z = 0;
+};
+bool mark_read(uint32_t mark, MarkSnap* out) {
+    const MarkEntry& e = g_mark_hist[mark & (kMarkHistory - 1)];
+    for (int tries = 0; tries < 8; ++tries) {
+        const uint32_t s1 = e.seq.load(std::memory_order_acquire);
+        if (s1 & 1u) continue;   // being written
+        if (e.mark != mark) return false;
+        out->mark = e.mark;
+        out->kind = e.kind;
+        out->indexed = e.indexed;
+        out->frame = e.frame;
+        out->sa = e.sa;
+        out->sb = e.sb;
+        out->x = e.x;
+        out->y = e.y;
+        out->z = e.z;
+        if (e.seq.load(std::memory_order_acquire) == s1) return true;
+    }
+    return false;
+}
+bool draw_markers_on() {
+    static const bool on = nxrt::config_get_bool("nvn", "draw_markers", false);
+    return on && device().buffer_markers();
+}
+void ring_mark(RingDraw& d) {
+    if (!draw_markers_on()) return;
+    const uint32_t mark = g_mark_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    MarkEntry& e = g_mark_hist[mark & (kMarkHistory - 1)];
+    e.seq.fetch_add(1, std::memory_order_acq_rel);   // odd: being written
+    e.mark = mark;
+    e.kind = static_cast<uint8_t>(d.kind);
+    e.indexed = d.flag;
+    e.frame = d.frame;
+    e.sa = d.sa;
+    e.sb = d.sb;
+    e.x = d.x;
+    e.y = d.y;
+    e.z = d.z;
+    e.seq.fetch_add(1, std::memory_order_acq_rel);   // even: stable
+    device().write_marker(F->cb, mark);
+}
+
 void draw_ring_note(uint32_t count, uint32_t instances, bool indexed) {
     if (!draw_ring_cap()) return;
     RingDraw& d = draw_ring_alloc();
@@ -6217,6 +6320,7 @@ void draw_ring_note(uint32_t count, uint32_t instances, bool indexed) {
     d.cfmt = (S.ncolor > 0) ? static_cast<uint32_t>(P.color_fmt[0]) : 0u;
     d.dfmt = S.depth_tex ? static_cast<uint32_t>(P.depth_fmt) : 0u;
     d.flag = indexed;
+    ring_mark(d);
     draw_ring_commit();
 }
 void draw_ring_note_dispatch(const ShaderInfo& cs, uint32_t gx, uint32_t gy, uint32_t gz, bool indirect) {
@@ -6229,6 +6333,7 @@ void draw_ring_note_dispatch(const ShaderInfo& cs, uint32_t gx, uint32_t gy, uin
     d.y = gy;
     d.z = gz;
     d.flag = indirect;
+    ring_mark(d);
     draw_ring_commit();
 }
 void draw_ring_note_blit(Texture* src, Texture* dst, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, bool copy_only) {
@@ -6239,12 +6344,45 @@ void draw_ring_note_blit(Texture* src, Texture* dst, uint32_t sw, uint32_t sh, u
     std::snprintf(d.a, sizeof d.a, "t%u(%ux%u f%u)", src ? src->id : 0u, sw, sh, src ? static_cast<unsigned>(tex_vk_format(src)) : 0u);
     std::snprintf(d.b, sizeof d.b, "t%u(%ux%u f%u)", dst ? dst->id : 0u, dw, dh, dst ? static_cast<unsigned>(tex_vk_format(dst)) : 0u);
     d.flag = copy_only;
+    ring_mark(d);
     draw_ring_commit();
 }
 std::string draw_ring_report() {
     const size_t cap = draw_ring_cap();
     if (!cap) return "";
-    std::string out = "\n--- the last draws/dispatches/blits the replay submitted ([nvn] draw_ring, oldest first) ---\n";
+    std::string out;
+    const uint32_t reached = device().buffer_markers() ? device().marker_value() : 0;
+    if (reached) {
+        const uint32_t seq_now = g_mark_seq.load(std::memory_order_relaxed);
+        const uint32_t ahead = seq_now >= reached ? seq_now - reached : 0;
+        char b[512];
+        std::snprintf(b, sizeof b, "GPU progress: the last marker the GPU wrote is %u; the CPU recorded %u draws after it (the hang is in or right after the entry below).\n",
+                      reached, ahead);
+        out += b;
+        MarkSnap e;
+        if (mark_read(reached, &e)) {
+            const char* knock = e.kind == RingDraw::kDraw ? "draw" : e.kind == RingDraw::kDispatch ? "dispatch" : "blit/copy";
+            const char* fsh = (e.sb && !e.sb->hash.empty()) ? e.sb->hash.c_str() : "-";
+            const char* ash = (e.sa && !e.sa->hash.empty()) ? e.sa->hash.c_str() : "-";
+            std::snprintf(b, sizeof b, "  it is the %s of frame %lld: fs %.47s, vs %.47s, %u x %u%s\n", knock, e.frame, fsh, ash, e.x, e.y,
+                          e.indexed ? " (indexed)" : "");
+            out += b;
+        } else {
+            std::snprintf(b, sizeof b, "  (no history entry for it: more than %zu marked draws ago)\n", kMarkHistory);
+            out += b;
+        }
+        // The handful of draws submitted right after it: the GPU stopped in one of these if it got past the marker.
+        for (uint32_t k = 1; k <= 4; ++k) {
+            MarkSnap n;
+            if (!mark_read(reached + k, &n)) continue;
+            const char* knock = n.kind == RingDraw::kDraw ? "draw" : n.kind == RingDraw::kDispatch ? "dispatch" : "blit/copy";
+            const char* fsh = (n.sb && !n.sb->hash.empty()) ? n.sb->hash.c_str() : "-";
+            const char* ash = (n.sa && !n.sa->hash.empty()) ? n.sa->hash.c_str() : "-";
+            std::snprintf(b, sizeof b, "  +%u: %s frame %lld  fs %.47s  vs %.47s  %u x %u\n", k, knock, n.frame, fsh, ash, n.x, n.y);
+            out += b;
+        }
+    }
+    out += "\n--- the last draws/dispatches/blits the replay submitted ([nvn] draw_ring, oldest first) ---\n";
     const uint64_t total = g_ring_total.load(std::memory_order_acquire);
     if (total == 0) return out + "(none recorded)\n";
     const uint64_t n = std::min<uint64_t>(total, cap);

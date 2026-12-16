@@ -10,6 +10,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace nxrt {
 namespace {
@@ -33,6 +34,17 @@ bool g_to_stderr = true;
 bool g_stderr_all = false;
 uint64_t g_counts[kLevelCount] = {};
 unsigned g_since_flush = 0;
+// [log] repeat_limit (default 30; env NXRT_LOG_REPEAT_LIMIT; 0 = off): at most this many Info / Debug / Trace lines from one call
+// site (one format string) in 10 s; the rest are counted and named in one line when the site logs again after the window.
+// Errors, warnings and the start-up settings dump (tag "config") are never held back. Ported from metrist38/fefw-recomp ab56dd1 /
+// efc9a79 (GPL-3.0-or-later).
+int g_repeat_limit = -1;
+struct LogSite {
+    double window_start = 0;        // seconds since log init
+    unsigned lines = 0, dropped = 0;
+    const char* tag = nullptr;
+};
+std::unordered_map<const char*, LogSite> g_sites;   // g_mu held
 int64_t g_t0_ns = 0;        // os::qpc_ns() at log_init: the time base of the line prefixes
 
 thread_local char t_name[64] = {};
@@ -43,6 +55,7 @@ struct Resolved {
     bool to_stderr;
     bool stderr_all;
     bool keep_previous;
+    int repeat_limit = 30;
 };
 
 // Final settings: env > [log] config keys > options. Reads config, so it must be called without g_mu held.
@@ -64,6 +77,8 @@ Resolved resolve(const LogOptions& opt) {
         std::string lv = config_get_str("log", "level");
         r.level = log_parse_level(lv.c_str(), r.level);
     }
+    if (const char* e = std::getenv("NXRT_LOG_REPEAT_LIMIT"); e && *e) r.repeat_limit = std::atoi(e);
+    else r.repeat_limit = static_cast<int>(config_get_int("log", "repeat_limit", 30));
     return r;
 }
 
@@ -89,6 +104,8 @@ void apply(const Resolved& r, bool only_if_uninit) {
     g_level.store(static_cast<int>(r.level), std::memory_order_relaxed);
     g_to_stderr = r.to_stderr;
     g_stderr_all = r.stderr_all;
+    g_repeat_limit = r.repeat_limit;
+    g_sites.clear();
     std::memset(g_counts, 0, sizeof g_counts);
     g_since_flush = 0;
 
@@ -215,30 +232,59 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
     }
 
     std::lock_guard<std::recursive_mutex> g(g_mu);
-    char prefix[256];
-    std::snprintf(prefix, sizeof prefix, "[%10.6f %c t%lu %s] ", seconds_since_init_locked(), kLevelLetters[li],
-                  static_cast<unsigned long>(os::current_thread_id()), t_name[0] ? t_name : "-");
-    std::string line = prefix;
-    line += tag ? tag : "";
-    line += ": ";
-    line += msg;
-
-    g_counts[li]++;
-    if (g_file) {
-        std::fwrite(line.data(), 1, line.size(), g_file);
-        std::fputc('\n', g_file);
-        if (li <= static_cast<int>(LogLevel::Warn) || ++g_since_flush >= kFlushEvery) {
-            std::fflush(g_file);
-            g_since_flush = 0;
+    // [log] repeat_limit: hold back the surplus of one call site (one format string) inside a 10 s window, and name what was left out
+    // on the site's next line. Errors, warnings and the start-up settings dump (tag "config") are never held back.
+    // Ported from metrist38/fefw-recomp ab56dd1 / efc9a79 (GPL-3.0-or-later).
+    std::string note;   // summary of a held-back site, written before this line
+    if (g_repeat_limit > 0 && li > static_cast<int>(LogLevel::Warn) && fmt && !(tag && std::strcmp(tag, "config") == 0)) {
+        LogSite& st = g_sites[fmt];
+        const double now = seconds_since_init_locked();
+        if (!st.lines || now - st.window_start >= 10.0) {
+            if (st.dropped) {
+                char b[240];
+                std::snprintf(b, sizeof b, "log: %u more lines from %s's \"%.60s\" in 10 s were left out ([log] repeat_limit = %d)", st.dropped,
+                              st.tag ? st.tag : "?", fmt, g_repeat_limit);
+                note = b;
+            }
+            st.window_start = now;
+            st.lines = 0;
+            st.dropped = 0;
+            st.tag = tag;
+        }
+        if (++st.lines > static_cast<unsigned>(g_repeat_limit)) {
+            ++st.dropped;
+            return;   // not counted, not written
         }
     }
-    if (g_to_stderr && (g_stderr_all || li <= static_cast<int>(LogLevel::Warn))) {
-        std::fprintf(stderr, "%s\n", line.c_str());
-    }
+    auto emit = [&](const char* tg, const std::string& text, bool count) {
+        char prefix[256];
+        std::snprintf(prefix, sizeof prefix, "[%10.6f %c t%lu %s] ", seconds_since_init_locked(), kLevelLetters[li],
+                      static_cast<unsigned long>(os::current_thread_id()), t_name[0] ? t_name : "-");
+        std::string line = prefix;
+        if (tg) {
+            line += tg;
+            line += ": ";
+        }
+        line += text;
+        if (count) g_counts[li]++;
+        if (g_file) {
+            std::fwrite(line.data(), 1, line.size(), g_file);
+            std::fputc('\n', g_file);
+            if (li <= static_cast<int>(LogLevel::Warn) || ++g_since_flush >= kFlushEvery) {
+                std::fflush(g_file);
+                g_since_flush = 0;
+            }
+        }
+        if (g_to_stderr && (g_stderr_all || li <= static_cast<int>(LogLevel::Warn))) {
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
 #if defined(__ANDROID__)
-    if (li <= static_cast<int>(LogLevel::Warn)) os::debug_write(line.c_str());
+        if (li <= static_cast<int>(LogLevel::Warn)) os::debug_write(line.c_str());
 #endif
-    if (g_sink) g_sink(l, line.c_str(), g_sink_user);
+        if (g_sink) g_sink(l, line.c_str(), g_sink_user);
+    };
+    if (!note.empty()) emit(nullptr, note, false);   // the summary precedes the line it belongs to and is not counted as one
+    emit(tag, msg, true);
 }
 
 void logf(LogLevel l, const char* tag, const char* fmt, ...) {

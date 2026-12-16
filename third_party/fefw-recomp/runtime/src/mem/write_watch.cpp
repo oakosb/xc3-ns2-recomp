@@ -563,10 +563,13 @@ void region_destroy(Region* r) {
     // Writable again first (faults on armed pages wait for the lock and then find the page writable), then out of the table.
     {
     ExclusiveLock lk(r);
+    // A page is ours when it is armed (prot) *or* guarded (guard): a guarded page that lost its armed bit would otherwise keep its
+    // NOACCESS protection in the heap after the region is gone, with no owner left to take the fault -> an unclaimed fault.
+    // Ported from metrist38/fefw-recomp fb8155a (GPL-3.0-or-later).
     for (uint64_t p = 0; p < r->npages && !r->vamm;) {
-        if (!test(r->prot.get(), p)) { ++p; continue; }
+        if (!test(r->prot.get(), p) && !test(r->guard.get(), p)) { ++p; continue; }
         uint64_t q = p;
-        while (q < r->npages && test(r->prot.get(), q)) ++q;
+        while (q < r->npages && (test(r->prot.get(), q) || test(r->guard.get(), q))) ++q;
         set_bits(r->prot.get(), p, q - p, false);
         set_bits(r->guard.get(), p, q - p, false);
         uint32_t was = 0;

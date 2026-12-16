@@ -20,19 +20,23 @@
 //   0x080 Network SystemClockContext x2 (pad 4; slots 0x088, 0x0A8)
 //   0x0C8 automatic correction flag x2 (pad 0; slots 0x0CC, 0x0CD; 1 byte each)
 //   0x0D0 ContinuousAdjustmentTimePoint x2 (pad 4; slots 0x0D8, 0x110; 0x38 each): u64 clock_offset (= start tick in ns),
-//         i64 multiplier (1), i64 divisor_log2 (0), SystemClockContext {offset 0, {time_point 0, uuid}}
+//         i64 diff_scale (0), i64 shift_amount (0), i64 lower, i64 upper (= epoch + internal + test - tick0, ns), uuid source
 // The user clock has no slot of its own (the layout of the console has none): it is the local context.
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/kernel.h"
+#include "nxrt/log.h"
+#include "nxrt/memory.h"
 #include "nxrt/os.h"
 #include "nxrt/tt.h"
 #include "services_internal.h"
@@ -83,9 +87,11 @@ struct SysCtx {
 };
 struct Adjust {
     uint64_t clock_offset;
-    int64_t multiplier;
-    int64_t divisor_log2;
-    SysCtx ctx;
+    int64_t diff_scale;     // 0: no scaling, the range below is a constant correction (upstream b66e698)
+    int64_t shift_amount;   // 0
+    int64_t lower;          // ns added to the raw tick: epoch + internal + test - tick0
+    int64_t upper;          // same as lower: the correction is constant, not clamped
+    uint8_t source[16];
 };
 static_assert(sizeof(SteadyCtx) == 0x18);
 static_assert(sizeof(SysCtx) == 0x20);
@@ -103,17 +109,22 @@ struct State {
     std::string host_name;
     std::vector<uint8_t> host_rule, utc_rule;
     int64_t location_updated = 0;                         // steady seconds when the device location was last set
+    int64_t shm_lead_ns = 0;                              // host minus steady clock when the shared memory contexts were last written
     std::unique_ptr<ServiceSharedMemory> shm;
     ServiceEvent clock_event, tz_event;                   // never signaled
+    std::thread refresher;                                // runs refresh_main from the first hand-out of the shared memory
+    std::condition_variable refresher_cv;
+    bool refresher_stop = false;
 };
 
+// Neither is ever destroyed: the refresher thread (joined by time_reset()) may still run while the process exits.
 std::mutex& mu() {
-    static std::mutex m;
-    return m;
+    static std::mutex* m = new std::mutex();
+    return *m;
 }
 State& raw_state() {
-    static State s;
-    return s;
+    static State* s = new State();
+    return *s;
 }
 
 std::string ascii_lower(std::string s) {
@@ -135,16 +146,19 @@ uint64_t raw_ticks_ns() {
     return (t / hz) * 1000000000ull + (t % hz) * 1000000000ull / hz;
 }
 
-int64_t host_unix_now() {
+int64_t host_unix_ns() {
     // 100 ns ticks since 1601-01-01: the host clock (os::wall_filetime_100ns), or a fixed epoch + virtual time in deterministic test mode.
     const uint64_t t = tt::deterministic() ? tt::wall_filetime() : os::wall_filetime_100ns();
-    return static_cast<int64_t>((t - 116444736000000000ull) / 10000000ull);
+    return static_cast<int64_t>(t - 116444736000000000ull) * 100;
 }
+int64_t host_unix_now() { return host_unix_ns() / 1000000000; }
 
 int64_t steady_total_ns(const State& s) {
     return static_cast<int64_t>(raw_ticks_ns() - s.tick0_ns) + static_cast<int64_t>(kSteadyEpochNs) + s.internal_ns + s.test_ns;
 }
 int64_t steady_secs(const State& s) { return steady_total_ns(s) / 1000000000; }
+// How far the host clock is ahead of the steady clock: constant while both run and nothing sets the host clock.
+int64_t host_lead_ns(const State& s) { return host_unix_ns() - steady_total_ns(s); }
 
 struct Now {
     int64_t host, steady;
@@ -225,30 +239,74 @@ void lifo_write(uint8_t* base, uint32_t off, uint32_t pad, const void* obj, uint
     std::memcpy(base + off, &n, 4);
 }
 
+// The local and network clock contexts from the clocks now. Caller holds mu().
+void write_clock_contexts(State& s, uint8_t* b) {
+    s.shm_lead_ns = host_lead_ns(s);   // read first: a clock change between the two reads then shows at the next check
+    const Now n = now_of(s);
+    const SysCtx lc = sys_ctx(n, s.local_delta);
+    lifo_write(b, kOffLocal, kPadLocal, &lc, sizeof lc);
+    const SysCtx nc = sys_ctx(n, s.network_delta);
+    lifo_write(b, kOffNetwork, kPadNetwork, &nc, sizeof nc);
+}
+
 void write_shm(State& s) {
     uint8_t* b = shm_base(s);
     if (!b) return;
-    const Now n = now_of(s);
 
     SteadyCtx sc{};
     sc.internal_offset = static_cast<uint64_t>(static_cast<int64_t>(kSteadyEpochNs) + s.internal_ns + s.test_ns);
     std::memcpy(sc.source, kSourceId, 16);
     lifo_write(b, kOffSteady, kPadSteady, &sc, sizeof sc);
 
-    const SysCtx lc = sys_ctx(n, s.local_delta);
-    lifo_write(b, kOffLocal, kPadLocal, &lc, sizeof lc);
-    const SysCtx nc = sys_ctx(n, s.network_delta);
-    lifo_write(b, kOffNetwork, kPadNetwork, &nc, sizeof nc);
+    write_clock_contexts(s, b);
 
     const uint8_t ac = s.auto_correction ? 1 : 0;
     lifo_write(b, kOffAutoCorr, kPadAutoCorr, &ac, 1);
 
+    // A constant correction, so the SDK's shared-memory reader (raw tick + clamped adjustment) matches steady_total_ns() instead of
+    // adding the raw host counter. Ported from metrist38/fefw-recomp b66e698 (GPL-3.0-or-later).
+    const int64_t adj_ns = static_cast<int64_t>(kSteadyEpochNs) + s.internal_ns + s.test_ns - static_cast<int64_t>(s.tick0_ns);
     Adjust adj{};
     adj.clock_offset = s.tick0_ns;
-    adj.multiplier = 1;
-    adj.divisor_log2 = 0;
-    std::memcpy(adj.ctx.source, kSourceId, 16);
+    adj.diff_scale = 0;
+    adj.shift_amount = 0;
+    adj.lower = adj_ns;
+    adj.upper = adj_ns;
+    std::memcpy(adj.source, kSourceId, 16);
     lifo_write(b, kOffAdjust, kPadAdjust, &adj, sizeof adj);
+}
+
+// Rewrites the clock contexts when the host clock has moved against the steady clock since they were written (a clock set, an NTP
+// step, or a suspend, where the performance counter stands still but the wall clock does not). Without it the game keeps the date
+// it started with until a restart. Ported from metrist38/fefw-recomp 684660b (GPL-3.0-or-later). Caller holds mu().
+constexpr auto kShmCheckPeriod = std::chrono::seconds(1);
+constexpr int64_t kShmMaxDriftNs = 500000000;
+void refresh_shm(State& s) {
+    if (tt::deterministic()) return;   // both are the virtual clock there, and reading it would move it
+    uint8_t* b = shm_base(s);
+    if (!b || !mem::is_mapped(s.shm->host(), kShmSize)) return;
+    const int64_t moved = host_lead_ns(s) - s.shm_lead_ns;
+    if (moved > -kShmMaxDriftNs && moved < kShmMaxDriftNs) return;
+    write_clock_contexts(s, b);
+    NXLOG_I("time", "the host clock moved %+.3f s against the steady clock: shared memory clock contexts rewritten", static_cast<double>(moved) * 1e-9);
+}
+
+void refresh_main() {
+    State& s = raw_state();
+    std::unique_lock<std::mutex> lk(mu());
+    while (!s.refresher_cv.wait_for(lk, kShmCheckPeriod, [&] { return s.refresher_stop; })) refresh_shm(s);
+}
+
+void stop_refresher() {
+    State& s = raw_state();
+    std::thread t;
+    {
+        std::lock_guard<std::mutex> lk(mu());
+        s.refresher_stop = true;
+        t = std::move(s.refresher);
+    }
+    s.refresher_cv.notify_all();
+    if (t.joinable()) t.join();
 }
 
 // Start-up state: every offset zero, the start tick taken now, the shared memory zeroed and written once.
@@ -562,6 +620,11 @@ std::shared_ptr<ipc::Service> make_static(const char* name, uint32_t perm) {
             std::lock_guard<std::mutex> lk(mu());
             State& st = state_locked();
             rsp.out_copy.push_back(st.shm->new_handle());
+            // Clear the stop flag here, on the start path, before the thread exists: clearing it in stop_refresher() after the join
+            // let a concurrent reset clear it before the thread observed it (join forever), and a start racing a stop left a
+            // joinable thread that had already exited (no refresh for the rest of the process).
+            st.refresher_stop = false;
+            if (!st.refresher.joinable()) st.refresher = std::thread(refresh_main);
             return 0;
         });
         s.add_cmd(50, "SetStandardSteadyClockInternalOffset", [perm](ipc::Request& req, ipc::Response&) -> uint32_t {
@@ -636,6 +699,7 @@ void register_time() {
 }
 
 void time_reset() {
+    stop_refresher();
     std::lock_guard<std::mutex> lk(mu());
     State& s = raw_state();
     if (s.created) init_locked(s);

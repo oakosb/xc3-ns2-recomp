@@ -149,6 +149,12 @@ void log_summary_locked(bool force) {
         NXLOG_I(kTag, "verify: %llu results compared with a fresh preparation, %llu differed", static_cast<unsigned long long>(s.st.verified), static_cast<unsigned long long>(s.st.mismatches));
 }
 
+// The image holds a stand-in of the texture's current content: its job's result is promised to it and must not be evicted for the
+// budget. Ported from metrist38/fefw-recomp 523706b (GPL-3.0-or-later).
+bool promised(const Texture* t, uint32_t job_gen) {
+    return t->prep_prov.load(std::memory_order_acquire) == (job_gen | 0x80000000u) && job_gen == t->prep_gen.load(std::memory_order_acquire);
+}
+
 void leave_waiting_locked(Texture* t) {
     auto& w = S().waiting;
     w.erase(std::remove(w.begin(), w.end(), t), w.end());
@@ -165,11 +171,17 @@ void schedule_locked(Texture* t) {
     uint64_t est = std::min<uint64_t>(t->storage_size, 1ull << 30);
     // [gfx] astc_quality = uncompressed: a job holds the texture as RGBA8, 4 bytes a texel against 16 per ASTC block
     if (t->fmt && t->fmt->astc && !S().caps.astc && astc_quality() == AstcQuality::Uncompressed) est = std::min<uint64_t>(est * t->fmt->block_w * t->fmt->block_h / 4, 1ull << 30);
-    // Over budget: the oldest finished results go first (they belong to textures not used yet); those are prepared on the render thread if needed.
+    // Over budget: the oldest finished results go first (they belong to textures not used yet); those are prepared on the render thread
+    // if needed. A result a texture on screen shows a stand-in for is never evicted: the next upload would find no result and prepare the
+    // texture on the render thread (a 4K first visit evicted 3623 of them and read 1243 back on the render thread, 3.4 s in one frame).
+    // [nvn] tex_prep_keep_promised = false restores the old eviction. Ported from metrist38/fefw-recomp 523706b (GPL-3.0-or-later).
+    static const bool keep_promised = nxrt::config_get_bool("nvn", "tex_prep_keep_promised", true);
     while (s.held_bytes + est > s.budget) {
         auto victim = s.map.end();
         for (auto it = s.map.begin(); it != s.map.end(); ++it)
-            if (it->second.st == Entry::Done && (victim == s.map.end() || it->second.seq < victim->second.seq)) victim = it;
+            if (it->second.st == Entry::Done && (!keep_promised || !promised(it->first, it->second.job_gen)) &&
+                (victim == s.map.end() || it->second.seq < victim->second.seq))
+                victim = it;
         if (victim == s.map.end()) break;
         drop_result(victim->second);
         s.map.erase(victim);
@@ -179,6 +191,7 @@ void schedule_locked(Texture* t) {
         s.st.skipped_budget++;
         e.keep = Ref<Texture>();
         s.map.erase(t);
+        t->prep_sched.store(0, std::memory_order_relaxed);   // not requested after all: a bind before its use may ask again
         return;
     }
     e.keep = Ref<Texture>::share(t);
@@ -380,7 +393,9 @@ void init_once() {
             NXLOG_I(kTag, "background texture preparation is off");
             return;
         }
-        s.budget = static_cast<uint64_t>(std::max<int64_t>(16, config_get_int("nvn", "tex_prep_mb", 512))) << 20;
+        // 1024 (was 512): a 4K first visit evicted 3623 finished results and read 1243 of them back on the render thread.
+        // Ported from metrist38/fefw-recomp 523706b (GPL-3.0-or-later).
+        s.budget = static_cast<uint64_t>(std::max<int64_t>(16, config_get_int("nvn", "tex_prep_mb", 1024))) << 20;
         s.min_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_min_kb", 8))) << 10;
         s.early_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_early_kb", 1024))) << 10;
         s.stage_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_stage_kb", 1024))) << 10;

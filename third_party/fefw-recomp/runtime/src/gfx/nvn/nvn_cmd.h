@@ -16,6 +16,12 @@
 
 #include "nvn_core.h"
 
+#include <atomic>
+#include <thread>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
 namespace nxrt::nvn::be {
 
 enum class Op : uint16_t {
@@ -114,6 +120,32 @@ struct P_PushConstants { uint32_t compute, slot, offset, size; uint64_t address;
 
 // ---- lists --------------------------------------------------------------------------------------------------------------------
 struct RecHeader { uint16_t op; uint16_t flags; uint32_t size; };
+
+
+// The lock of a command buffer, taken where a list is recorded through shared command memory (api_cmdbuf.cpp, api_dlss.cpp) so a
+// concurrent Finalize/split cannot swap it underneath. The per-command recording in api_cmd_work.cpp runs on the recorder's own
+// buffer and does not take it (begin_record is lock-free between BeginRecording/EndRecording, as the NVN spec allows). Upstream takes
+// this lock for every recorded command and measured std::mutex at 3.9 % of the main thread; a spin lock keeps that cost near zero
+// either way. Ported from metrist38/fefw-recomp 1105d68 (GPL-3.0-or-later).
+class CmdLock {
+public:
+    void lock() {
+        for (int spins = 0; held_.exchange(true, std::memory_order_acquire); ++spins) {
+            if (spins < 64) {
+#if defined(_M_X64) || defined(__x86_64__)
+                _mm_pause();
+#endif
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    }
+    bool try_lock() { return !held_.exchange(true, std::memory_order_acquire); }
+    void unlock() { held_.store(false, std::memory_order_release); }
+
+private:
+    std::atomic<bool> held_{false};
+};
 
 struct CommandBuffer;
 // Console command / control memory model (api_cmdbuf.cpp): charges one record of the buffer being recorded, before it is
@@ -286,7 +318,7 @@ struct CommandBuffer : Obj {
     std::vector<uint64_t> handles;                   // handles of the lists recorded here (released at Finalize)
     Device* device = nullptr;
     std::string label;
-    std::mutex lock;
+    CmdLock lock;
     int64_t rec_start_ns = 0;                        // steady_clock timestamp at BeginRecording (nvn.gprof telemetry)
 };
 

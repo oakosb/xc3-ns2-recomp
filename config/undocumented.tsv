@@ -23,6 +23,7 @@ fs	trace_files
 fs	trace_limit	
 fs	trace_reads	
 fs	trace_stack_file	
+gfx	exit_on_device_lost	
 gfx	render_scale	
 hid	all_lifos	
 hid	readback	
@@ -30,6 +31,7 @@ ipc	trace
 kernel	ipc_log	
 kernel	pwk_log	
 latency	gpu_frames_ahead	
+log	repeat_limit	
 media	movie_clock	
 media	movie_trace	
 media	player_trace	
@@ -47,6 +49,7 @@ nvn	depth_format_d32
 nvn	depth_func_equal	
 nvn	depth_off_fs	
 nvn	depth_sampler_nearest	
+nvn	draw_markers	
 nvn	draw_occ	
 nvn	draw_ring	
 nvn	ds_depth_shaders	
@@ -76,6 +79,7 @@ nvn	hot_state_file
 nvn	init_outputs	
 nvn	intel_pass_occ_wa	
 nvn	lean_draws	
+nvn	lean_push_delta	
 nvn	log_textures	
 nvn	mirror_arm_ms	
 nvn	mirror_hot_used	
@@ -95,6 +99,7 @@ nvn	prewarm_stagger
 nvn	push_uniforms	
 nvn	quad_split	
 nvn	replay_stats	
+nvn	reserved_sampler	
 nvn	resolve_memo	
 nvn	rt_check	
 nvn	rt_sampler_clamp	
@@ -120,6 +125,7 @@ nvn	standin_full_px
 nvn	stencil_off	
 nvn	stencil_under_ro	
 nvn	submit_batch	
+nvn	tex_prep_keep_promised	
 nvn	tex_prep_stage_kb	
 nvn	tex_stream	
 nvn	tex_upload_budget_mb	

@@ -338,6 +338,7 @@ VkImageView tex_present_view_linear(Texture* t, bool* decoded);
 VkImageView dummy_view(VkImageViewType type, bool depth_compare);
 VkImageView dummy_view(VkImageViewType type, bool depth_compare, int component);
 VkSampler dummy_sampler();
+VkSampler reserved_sampler();   // linear: sampler id 0 of a texel-fetch handle, sampled with filtering
 // Sampler for the NVN sampler state (cached forever). Never null.
 VkSampler sampler_for(const SamplerInfo& s);
 // Buffer <-> image copies with the NVN conventions (used by the replay for CopyBufferToTexture etc.).
@@ -352,6 +353,9 @@ bool snapshot_write(int index, const std::string& png_path, std::string* stats);
 void trace_dump_prepared(Texture* t, const std::string& dir);
 int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as the GPU holds it; snapshot_write writes the bytes
 void tex_destroy(TexGpu* g);      // render thread
+// Render thread: the finalized texture t gives up its image, and when no live texture still holds it, so do the finalized ones that
+// borrowed it. Ported from metrist38/fefw-recomp 83538ad (GPL-3.0-or-later).
+void tex_release(Texture* t);
 void tex_shutdown();              // frees samplers and dummy resources (device idle)
 // Image formats chosen: bool descriptor for tests and logs
 struct TexStats { uint64_t images = 0, uploads = 0, upload_bytes = 0, transcodes = 0, failed = 0; };

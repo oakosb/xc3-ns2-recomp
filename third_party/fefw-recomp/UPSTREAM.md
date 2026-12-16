@@ -30,11 +30,17 @@ Blob-by-blob against `metrist38/fefw-recomp@master`, `runtime/src` only:
 | date | identical | different | only here | only there | total here |
 |---|---|---|---|---|---|
 | **2026-11-30** | **238** | **158** | **29** | **43** | **425** |
+| **2026-12-16** | **215** | **181** | **68** | **46** | **464** |
 
 238 of 425 files byte-identical is far too many to be coincidence — that is the common ancestor showing
 through. The 158 that differ are where both lines have done their own work. **Re-measure this before any
 sync attempt**: if the identical count is falling, the lines are drifting apart and porting gets more
 expensive; if it is stable or rising, the opposite.
+
+The 2026-12-16 row was measured against upstream `d1c7ce4` (`v0.7.0-beta.1`, 2026-12-13). Identical fell by 23
+and only-here grew from 29 to 67 in two weeks — the two lines are drifting, as the paragraph above warns. The
+full port triage from that measurement lives in `docs/upstream-port-audit-2026-12-16.md` at the repository root:
+twelve ranked items, the ruled-out list, and the experiment queue that settles each open question.
 
 The measurement is cheap — `git ls-tree -r HEAD -- third_party/fefw-recomp/runtime/src` on this side, the
 GitHub trees API on theirs, compare blob SHAs. No clone needed.

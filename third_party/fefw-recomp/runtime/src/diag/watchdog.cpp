@@ -4,6 +4,7 @@
 // every registered thread's host stack and guest registers to the log and a report file. It also honours a
 // "dump_threads" request file next to the exe.
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
@@ -331,6 +332,8 @@ struct Control {
     std::thread th;
     // Parameters, written by watchdog_start before the thread is created.
     double threshold_s = 0;
+    double boot_s = 0;          // no freeze report before a frame was presented within this many seconds of start
+    double clear_s = 10.0;      // sustained recovery that clears a fire's report
     uint32_t poll_ms = 250;
     std::string report_path;   // "" = no file
     std::string request_path;  // <exe dir>/dump_threads
@@ -346,9 +349,11 @@ Control& control() {
 
 void run_loop(Control* c) {
     log_set_thread_name("watchdog");
+    const Clock::time_point started = Clock::now(); // [diag] watchdog_boot_seconds counts from here
+    Clock::time_point recovered_at{};               // when frames resumed after a fire (zero: not recovering)
+    bool cleared = false, recovering = false;
     Clock::time_point last_change = Clock::now();  // idle time counts from the start, then from the last tick
     uint64_t last_seen = g_frames.load(std::memory_order_relaxed);
-    uint64_t last_progress = g_progress.load(std::memory_order_relaxed);
     bool fired = false;
     for (;;) {
         {
@@ -357,12 +362,30 @@ void run_loop(Control* c) {
         }
         const Clock::time_point now = Clock::now();
         const uint64_t frames = g_frames.load(std::memory_order_relaxed);
-        const uint64_t progress = g_progress.load(std::memory_order_relaxed);
-        if (frames != last_seen || progress != last_progress) {
+        // Only a presented frame is liveness: a texture-preparation heartbeat (diag_progress) may keep coming from a worker while
+        // the render thread is genuinely frozen, and it must neither hide the freeze nor clear the report of an earlier one.
+        if (frames != last_seen) {
             last_seen = frames;
-            last_progress = progress;
             last_change = now;
-            fired = false;  // a tick (or a progress heartbeat) re-arms the watchdog
+            // A fire's report is evidence only while the stall lasts: after a sustained recovery it is a stale file that the next
+            // reader takes for the current run's crash (3 reports of a recovered hitch were attached to unrelated reports). Cleared
+            // once, after clear_s of continuous frames. Ported from metrist38/fefw-recomp ebd8bcb (GPL-3.0-or-later).
+            if ((fired || recovering) && !cleared && c->clear_s > 0) {
+                recovering = true;
+                if (recovered_at == Clock::time_point{}) recovered_at = now;
+                if (std::chrono::duration<double>(now - recovered_at).count() >= c->clear_s) {
+                    cleared = true;
+                    recovering = false;
+                    if (!c->report_path.empty() && os::file_exists(c->report_path)) {
+                        os::file_delete(c->report_path);
+                        NXLOG_I("watchdog", "the freeze report was cleared after %.0f s of sustained frame progress", c->clear_s);
+                    }
+                }
+            } else {
+                recovering = false;
+                recovered_at = Clock::time_point{};
+            }
+            fired = false;  // a frame re-arms the watchdog
         }
         // <exe dir>/dump_threads (whichever process sees it first) or <exe dir>/dump_threads.<pid> (this process only)
         const std::string own_request = c->request_path + "." + std::to_string(os::process_id());
@@ -383,8 +406,15 @@ void run_loop(Control* c) {
         const double idle_s = std::chrono::duration<double>(now - last_change).count();
         // A window closed on purpose stops the frames: measured on a laptop, closing the game wrote a FREEZE report 10 s
         // later that read exactly like a hang, and it is what a player would attach to a bug report.
-        if (!fired && !g_exiting.load(std::memory_order_relaxed) && idle_s >= c->threshold_s) {
+        // [diag] watchdog_boot_seconds: the first seconds of a run are spent loading, compiling pipelines and opening the shader cache,
+        // and a window that has not presented a frame yet cannot be frozen. A real freeze after the first frame is still reported.
+        // Ported from metrist38/fefw-recomp 5c95d8b (GPL-3.0-or-later), which also extends the threshold for first-run upscaler init.
+        const bool booting = frames == 0 && std::chrono::duration<double>(now - started).count() < c->boot_s;
+        if (!fired && !booting && !g_exiting.load(std::memory_order_relaxed) && idle_s >= c->threshold_s) {
             fired = true;
+            cleared = false;
+            recovering = false;
+            recovered_at = Clock::time_point{};
             std::string header;
             appendf(header, "FREEZE: no frame tick for %.1f s (frame count %llu)", idle_s,
                     static_cast<unsigned long long>(frames));
@@ -416,6 +446,8 @@ void watchdog_start(const WatchdogOptions& opt) {
     if (!(secs > 0)) return;      // disabled (also for a NaN value)
     const std::string exe = exe_path();
     c.threshold_s = secs;
+    c.boot_s = std::max<double>(0.0, config_get_double("diag", "watchdog_boot_seconds", 60.0));
+    c.clear_s = std::max<double>(0.0, config_get_double("diag", "watchdog_clear_s", 10.0));
     c.poll_ms = opt.poll_ms ? opt.poll_ms : 1;
 #if defined(__ANDROID__)
     // The app's executable is libmain.so in the read-only APK lib directory. Put the freeze report and the "dump_threads"

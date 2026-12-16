@@ -34,11 +34,13 @@ void trace_sites_install();   // src/diag/trace_sites.cpp
 namespace {
 std::mutex g_lock;
 bool g_up = false;
+bool g_init_started = false;   // init has run at least once: shutdown must tear down what it started, even if it failed
 }  // namespace
 
 bool init(const InitOptions& opt) {
     std::lock_guard<std::mutex> lk(g_lock);
     if (g_up) return true;
+    g_init_started = true;
     const char* ini = opt.ini_path ? opt.ini_path : std::getenv("NXRT_INI");
     config_load_file(ini && *ini ? ini : "nxrt.ini");
     LogOptions lo;
@@ -140,8 +142,11 @@ std::string summary() {
 
 void shutdown() {
     std::lock_guard<std::mutex> lk(g_lock);
-    if (!g_up) return;
-    NXLOG_I("runtime", "end-of-run summary:\n%s", summary().c_str());
+    // init starts the watchdog, memory guard, starvation guard and samplers before g_up is set; a failure partway through must still
+    // stop them, or the process exits with live threads on a path that already failed. Ported from metrist38/fefw-recomp bf6f3c0
+    // (GPL-3.0-or-later).
+    if (!g_init_started) return;
+    if (g_up) NXLOG_I("runtime", "end-of-run summary:\n%s", summary().c_str());
     timestep::shutdown();
     tt::shutdown();
     prof_sampler_stop();
@@ -152,6 +157,7 @@ void shutdown() {
     memguard_stop();
     log_flush();
     g_up = false;
+    g_init_started = false;
 }
 
 bool initialised() {

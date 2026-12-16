@@ -110,6 +110,12 @@ uint64_t diag_frame_count();
 uint32_t watchdog_fire_count();
 // Extra sections of the freeze/crash/device-lost dump: each function returns text (must never block). Registered once at start-up.
 void diag_add_report(std::string (*fn)());
+// ---- GPU failure diagnostics (src/diag/gpu_diag.cpp) -----------------------------------------------------------------------
+// The first unexpected Vulkan result and the first device loss, with where and when each happened. A device loss, a freeze or a
+// memory-limit stop can then name the allocation failure that started it instead of only the symptom. Ported from
+// metrist38/fefw-recomp 6801ad0 (GPL-3.0-or-later), POSIX-friendly.
+void diag_note_vk_failure(int result, const char* where);
+std::string diag_vk_failure_report();
 std::string diag_extra_reports();
 void diag_set_exiting();               // the process is on its way out: a stopped frame tick is not a freeze
 std::string diag_thread_dump();        // the dump text the watchdog produces, on demand (also used by the SIGUSR-style "dump_threads" file)

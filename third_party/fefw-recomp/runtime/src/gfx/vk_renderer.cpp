@@ -13,6 +13,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
+#include "nxrt/diag.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
@@ -192,6 +193,7 @@ struct Renderer::Impl {
     uint32_t cur_slot = 0, cur_image = 0;
     uint64_t frame_number = 0;
     bool in_frame = false;
+    bool first_present_logged = false;   // a vkQueuePresentKHR has succeeded at least once
     FrameInfo info;
 
     std::function<void(const FrameInfo&)> overlay;
@@ -980,20 +982,34 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
                 pi.pNext = &pid;
             }
             const VkResult pr = vkQueuePresentKHR(s.dev->queue(), &pi);
-            s.st.presents++;
-            if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
-                s.dirty = true;
-                s.st.out_of_date++;
-            } else if (pr == VK_SUBOPTIMAL_KHR) {
+            // A present that failed is not a frame on the display: counting every call as a present lets a black window report a full
+            // frame rate while nothing reached the screen. presents counts SUCCESS and SUBOPTIMAL; presents_failed keeps the rest.
+            // Ported from metrist38/fefw-recomp 16da634 (GPL-3.0-or-later).
+            if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
+                s.st.presents++;
+                if (pr == VK_SUBOPTIMAL_KHR) {
 #if defined(__ANDROID__)
-                s.st.out_of_date++;   // see begin_frame: normal on Android with IDENTITY preTransform; do not recreate every frame
+                    s.st.out_of_date++;   // see begin_frame: normal on Android with IDENTITY preTransform; do not recreate every frame
 #else
-                s.dirty = true;
-                s.st.out_of_date++;
+                    s.dirty = true;
+                    s.st.out_of_date++;
 #endif
-            } else if (pr != VK_SUCCESS) {
-                s.dev->note_device_lost(pr, "Renderer::end_frame(vkQueuePresentKHR)");
-                NXLOG_E(kTag, "vkQueuePresentKHR failed (%d)", static_cast<int>(pr));
+                }
+                if (!s.first_present_logged) {
+                    s.first_present_logged = true;
+                    NXLOG_I(kTag, "first frame presented: %ux%u, format %d, present mode %s", s.extent.width, s.extent.height, static_cast<int>(s.format),
+                            present_mode_name(s.active));
+                }
+            } else {
+                s.st.presents_failed++;
+                if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
+                    s.dirty = true;
+                    s.st.out_of_date++;
+                } else {
+                    diag_note_vk_failure(static_cast<int>(pr), "vkQueuePresentKHR");
+                    s.dev->note_device_lost(pr, "Renderer::end_frame(vkQueuePresentKHR)");
+                    NXLOG_E(kTag, "vkQueuePresentKHR failed (%d)", static_cast<int>(pr));
+                }
             }
         }
     }

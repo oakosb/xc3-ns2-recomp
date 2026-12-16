@@ -318,7 +318,7 @@ void nvnCommandBufferEvaluateDlss(NVNcommandBuffer* cmd, const NVNdlssNetwork* n
                         e->out_w, e->out_h, tw, th, static_cast<int>(told_sizes.size()));
         }
     }
-    std::lock_guard<std::mutex> lk(cb->lock);
+    std::lock_guard<CmdLock> lk(cb->lock);
     if (!cb->recording || !cb->rec) return;
     cb->rec->hold(e.get());
     P_EvaluateDlss pl;

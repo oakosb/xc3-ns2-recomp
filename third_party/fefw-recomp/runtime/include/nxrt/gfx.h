@@ -136,6 +136,7 @@ struct DeviceFeatures {
     bool image_2d_view_of_3d = false;     // VK_EXT_image_2d_view_of_3d (2D sampled views of 3D images)
     bool provoking_vertex_last = false;   // VK_EXT_provoking_vertex (NVN provoking vertex is the LAST one; Vulkan defaults to FIRST)
     bool debug_labels = false;            // VK_EXT_debug_utils is enabled on the instance (command buffer labels)
+    bool buffer_markers = false;          // VK_AMD_buffer_marker: a 4-byte GPU-written progress marker per draw (gpu markers)
     bool occlusion_query = false, occlusion_query_precise = false, pipeline_statistics_query = false;
     bool sparse_binding = false, sparse_residency_image2d = false, sparse_residency_image3d = false, sparse_residency_aliased = false;
     // VK_EXT_pipeline_robustness for uniform buffers only: 0 none, 1 robustBufferAccess, 2 robustBufferAccess2 (reads past the bound
@@ -217,6 +218,12 @@ public:
     std::string query_device_fault() const;
     void cmd_checkpoint(VkCommandBuffer cb, const char* tag) const;
     std::string query_checkpoints() const;
+    // GPU progress markers (VK_AMD_buffer_marker, also offered by Intel's ANV and by RADV): one 4-byte write from the GPU into a
+    // host-visible buffer before each draw. After a hang the value names the last draw the GPU actually reached, where the CPU-side
+    // draw ring can only say what was submitted. No-op when the extension is absent. A no-op after device loss as well.
+    bool buffer_markers() const { return features_.buffer_markers; }
+    void write_marker(VkCommandBuffer cb, uint32_t value);
+    uint32_t marker_value() const;
 
     void set_name(VkObjectType type, uint64_t handle, const char* name);     // VK_EXT_debug_utils, no-op without it
 
@@ -283,7 +290,8 @@ struct FrameInfo {
 
 struct RendererStats {
     uint64_t frames = 0;                  // frames submitted
-    uint64_t presents = 0;                // vkQueuePresentKHR calls (0 when headless)
+    uint64_t presents = 0;                // vkQueuePresentKHR calls that succeeded or returned SUBOPTIMAL (0 when headless)
+    uint64_t presents_failed = 0;         // vkQueuePresentKHR calls that returned another error (device loss ends the process instead)
     uint64_t skipped = 0;                 // begin_frame returned false
     uint64_t swapchain_creates = 0;       // swapchains created (first one included)
     uint64_t out_of_date = 0;             // OUT_OF_DATE / SUBOPTIMAL results seen

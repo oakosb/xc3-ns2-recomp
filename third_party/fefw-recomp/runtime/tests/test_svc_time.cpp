@@ -237,16 +237,18 @@ NXTEST(svc_time_shared_memory_layout) {
     // Automatic correction flag: counter at 0xC8, one byte per slot at 0xCC / 0xCD, fresh state = 0.
     CHECK_EQ(*live_slot(base, 0xC8, 0, 1), 0u);
 
-    // ContinuousAdjustmentTimePoint, pad 4 at 0xD0, 0x38 per slot: {u64 clock_offset, i64 multiplier, i64 divisor_log2,
-    // SystemClockContext {i64 offset, {i64 time_point, uuid}}}: multiplier 1, divisor 0, context steady time point 0, source uuid.
+    // ContinuousAdjustmentTimePoint, pad 4 at 0xD0, 0x38 per slot: {u64 clock_offset, i64 diff_scale, i64 shift_amount,
+    // i64 lower, i64 upper, uuid source}. Since b66e698 the correction is constant: diff_scale 0, shift_amount 0, and
+    // lower == upper == epoch + internal + test - tick0, so the SDK's reader matches steady_total_ns().
     const uint8_t* adj = live_slot(base, 0xD0, 4, 0x38);
-    int64_t mult = 0, div = -1, ctx_tp = -1;
-    std::memcpy(&mult, adj + 8, 8);
-    std::memcpy(&div, adj + 16, 8);
-    std::memcpy(&ctx_tp, adj + 32, 8);
-    CHECK_EQ(mult, 1);
-    CHECK_EQ(div, 0);
-    CHECK_EQ(ctx_tp, 0);
+    int64_t diff_scale = -1, shift = -1, lower = 0, upper = 0;
+    std::memcpy(&diff_scale, adj + 8, 8);
+    std::memcpy(&shift, adj + 16, 8);
+    std::memcpy(&lower, adj + 24, 8);
+    std::memcpy(&upper, adj + 32, 8);
+    CHECK_EQ(diff_scale, 0);
+    CHECK_EQ(shift, 0);
+    CHECK_EQ(lower, upper);
     CHECK(std::memcmp(adj + 40, kSourceId, 16) == 0);
 }
 

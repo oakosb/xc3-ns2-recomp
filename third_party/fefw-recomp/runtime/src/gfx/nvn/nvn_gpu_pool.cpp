@@ -20,6 +20,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
+#include "nxrt/diag.h"
 #include "nxrt/log.h"
 #include "nxrt/gauge.h"
 #include "nxrt/memory.h"
@@ -129,6 +130,45 @@ uint64_t import_stride() {
 }
 uint64_t import_overlap() { return import_stride() / 4; }
 
+// Which memory type a VK_EXT_external_memory_host import gets. The driver lists the types it accepts for the pointer; taking
+// the lowest set bit (what this used to do) can land on a DEVICE_UNCACHED type (AMD) or on one without HOST_CACHED, which sends
+// every GPU read of the pool to uncached memory. Score them instead: host-visible + coherent + cached is best, protected types
+// are avoided, AMD's device-coherent/uncached pair is penalised, and a device-local type gets a small bonus.
+// Ported from metrist38/fefw-recomp 0ac03d1 (`nvn_vendor_policy.h`, GPL-3.0-or-later).
+uint32_t pick_host_import_memory_type(uint32_t type_bits) {
+    static const VkPhysicalDeviceMemoryProperties mp = [] {
+        VkPhysicalDeviceMemoryProperties m{};
+        vkGetPhysicalDeviceMemoryProperties(device().physical(), &m);
+        return m;
+    }();
+    uint32_t best = ~0u;
+    int best_score = -1;
+    for (uint32_t i = 0; i < mp.memoryTypeCount && i < VK_MAX_MEMORY_TYPES; ++i) {
+        if (!(type_bits & (1u << i))) continue;
+        const VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+        const bool visible = (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+        const bool coherent = (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+        const bool cached = (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+        const bool dev_local = (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+        const bool prot = (f & VK_MEMORY_PROPERTY_PROTECTED_BIT) != 0;
+        const bool uncached_amd = (f & (VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD)) != 0;
+        int score = 0;
+        if (!prot) {
+            if (visible && coherent && cached) score = 40;
+            else if (visible && coherent) score = 30;
+            else if (coherent) score = 20;
+            else score = 10;
+            if (!uncached_amd) score += 4;
+            if (dev_local) score += 2;
+        }
+        if (score > best_score) {
+            best_score = score;
+            best = i;
+        }
+    }
+    return best;
+}
+
 // Imports pool bytes [off, off + size) of g into c. False (c.failed) when it cannot.
 bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const char* what, size_t index, size_t count) {
     c.tried = true;
@@ -169,8 +209,22 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
         c.failed = true;
         return false;
     }
-    uint32_t ty = 0;
-    while (!(hp.memoryTypeBits & (1u << ty))) ++ty;
+    const uint32_t ty = pick_host_import_memory_type(hp.memoryTypeBits);
+    if (ty == ~0u) {
+        NXLOG_E(kTag, "importing pool %p %s %zu of %zu: no usable memory type among 0x%x", static_cast<void*>(g->base), what, index, count,
+                static_cast<unsigned>(hp.memoryTypeBits));
+        c.failed = true;
+        return false;
+    }
+    static std::once_flag host_type_note;
+    std::call_once(host_type_note, [&] {
+        VkPhysicalDeviceMemoryProperties m{};
+        vkGetPhysicalDeviceMemoryProperties(dev.physical(), &m);
+        const VkMemoryPropertyFlags f = m.memoryTypes[ty].propertyFlags;
+        NXLOG_I(kTag, "pool imports use memory type %u (0x%x%s%s%s)", ty, static_cast<unsigned>(f),
+                (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? " host-cached" : "", (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? " coherent" : "",
+                (f & (VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD)) ? " AMD-uncached" : "");
+    });
     VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     imp.pHostPointer = import_ptr;
@@ -194,6 +248,7 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
         } else {
             NXLOG_E(kTag, "importing pool %p %s %zu of %zu (offset 0x%llx, 0x%llx bytes) failed (%d)", static_cast<void*>(g->base), what, index, count,
                     static_cast<unsigned long long>(off), static_cast<unsigned long long>(size), static_cast<int>(r));
+            diag_note_vk_failure(static_cast<int>(r), "pool import (vkAllocateMemory)");
         }
         c.mem = VK_NULL_HANDLE;
         c.failed = true;
@@ -2897,4 +2952,3 @@ uint64_t mirror_device_vram() { return be::gpu::device_vram_cached(); }
 
 VramLiveInfo vram_live_info() { return be::gpu::vram_live_info_impl(); }
 }  // namespace nxrt::nvn
-
