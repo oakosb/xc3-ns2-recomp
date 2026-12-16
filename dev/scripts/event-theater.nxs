@@ -1,23 +1,15 @@
-# title -> EVENT THEATER -> first event -> loading
-# The two title notices (Extra Content splash, update notice) both accept B, and B is
-# inert on the title menu, so B is spammed to clear them whatever their timing is.
-# Title menu: NEW GAME, NEW GAME+, CONTINUE, LOAD GAME, EVENT THEATER, OPTIONS; the
-# cursor starts on CONTINUE, so two DOWNs reach EVENT THEATER.
+#starts the prologue in event theater
 @frame 1000
 press A for 8
-@frame 1025
-press A for 8
-@frame 1100
-press A for 8
-@frame 1150
+@frame 1010
 press DOWN for 8
-@frame 1175
+@frame 1020
 press DOWN for 8
+@frame 1030
+press A for 8
 @frame 1200
 press A for 8
-@frame 1250
-press A for 8
-@frame 1300
+@frame 1225
 press A for 8
 @frame 3000
 @pass

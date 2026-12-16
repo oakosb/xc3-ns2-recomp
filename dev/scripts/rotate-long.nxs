@@ -1,0 +1,24 @@
+# Long steady rotation for A/B measurement: skips popups, enters the game, then rotates the
+# character and camera for ~3600 frames (about 70 s at 50 fps) so a mean frame time is not
+# dominated by a menu or a load. Same entry as rotate.nxs; the extra length is the point.
+@frame 1000
+press A for 8
+@frame 1025
+press A for 8
+@frame 1100
+press A for 8
+@frame 1150
+press DOWN for 8
+@frame 1175
+press A for 8
+
+# measured window starts here: character walk + camera orbit, held for 3600 frames
+@frame 1350
+stick L -1.0 0.0
+stick R -1.0 0.0
+wait 3600
+stick L 0 0
+stick R 0 0
+
+@frame 5200
+@pass
