@@ -475,6 +475,36 @@ it is not obvious.
 
 ### Wave A — small, concrete, no new design (do first)
 
+**Status 2026-12-17: done.** Every item landed in one pass, and two of them turned out differently than the audit
+expected:
+
+* **A1** `key_labels` is now 16 rows with a `static_assert` against the published block. The overrun was real (rows
+  12–15 wrote 64 bytes past the array) but latent — nothing calls the function yet.
+* **A2** `render_scale_min_width` defaults to 330.
+* **A3** — **resolved as a negative measurement, not a port.** The audit's premise was that our setup never runs the
+  stencil-sampler retype; measuring it showed the retype has nothing to do: the prologue, the field rotation, the
+  menus, the cutscenes and the Wine run logged **zero** `ds_debug:` lines, so XC3 does not bind a stencil-plane float
+  sampler on any route we have. The docs now give the XC3 command instead of the XC2 one, and say so; the real fix
+  (retype at draw time like `uint_tex_patch`) moves to Wave B if a later area ever reports one.
+* **A4** the `lock_render_size` row now names `play.cpp` and says what the key actually does (a preset hint, no runtime
+  ladder lock). The ladder lock itself is still unstarted.
+* **A5** DLSS hands an out-of-range size back to the built-in upscaler.
+* **A6** `video_decoder_threads = 0` means half the cores again, and `video_decoder = off` no longer falls through to
+  the CPU-frame decoder; the `movies = skip` row now says it only applies to titles that use the library's own player.
+* **A7** the `svc_am` case asserts the Switch 2 1080p handheld answer the runtime deliberately gives; with A3's docs and
+  this, the stale-test failures are gone: `svc_am` and `gfx_nvn_prewarm` pass, leaving the 9 failures that also fail on a
+  baseline build (3 documented Intel headless-capture, `crash`, `watchdog`, `os`, `gfx_nvn_dlss`, `gfx_nvn_spirv_patch`,
+  `gfx_nvn_texdata`).
+* **A8** the 22 dead `[xc2]` rows are out of the table (and `CONFIG.md` regenerated — 384 rows), the two live ones are
+  documented as legacy, the launcher writes `[xc3] ultrawide` again and no longer offers the dead `[xc2] fps` select,
+  its setup gate watches the exe this project installs, the dead XC2 `tools/build/*.ps1` island is deleted, the ini
+  template no longer ships `[xc2] fps = 60`, and `MODIFICATIONS.md` / the vendored README name this project.
+
+Two defects found while doing it, both pre-existing: the `dlss.frame_gen_dll` row of the key table had been split
+across two lines with a stray control byte (inherited from the base tree — the same corruption is in their
+`config/keys.tsv`), and the launcher's manifest cache key watched `xc2_boot.exe` / `xc2_rt.dll`, none of which this
+project installs.
+
 | # | Item | Why | Cost | Source |
 |---|---|---|---|---|
 | A1 | `play.cpp` writes `key_labels[12 + a]` (rows 12–15) into `key_labels[12][16]`, and reads it back | A 64-byte overrun onto `last_pad_kind`, `last_rumble_ns`, `vib` and the `pad_cfg_*` atomics. Latent only because nothing calls it yet. Their fix is `[16][16]` + a `static_assert` | S | §2.5 **[verified]** |

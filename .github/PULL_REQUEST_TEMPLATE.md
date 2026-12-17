@@ -16,7 +16,7 @@
 - [ ] If files under `third_party/fefw-recomp/` changed, recorded the changes in `third_party/fefw-recomp/MODIFICATIONS.md` (GPL-3.0).
 - [ ] If config keys changed, updated `config/keys.tsv` and regenerated `CONFIG.md` (`python tools/ci/config_table.py --emit` + `--check`).
 - [ ] `python tools/ci/check_invariants.py` and `python tools/ci/check_links.py` pass.
-- [ ] If shader patches changed, ran `tools\build\patch-shaders.ps1 -Check` (exit 0).
+- [ ] If the lifter patches or the shader cache tools changed, re-ran the affected `tools/tests` case (or `build.sh tests` for the runtime).
 
 ### If this PR adds an optional gameplay enhancement or experimental feature
 

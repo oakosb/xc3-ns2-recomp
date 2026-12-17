@@ -630,10 +630,12 @@ NXTEST(am_resolution_follows_mode_and_override) {
     REQUIRE(proxy.valid());
     nxsvc::Session common = proxy.sub(proxy.call(0));
     REQUIRE(common.valid());
-    // Handheld: 1280 x 720, and the performance mode reads Handheld (0).
+    // Handheld on a Switch 2 title: 1920 x 1080, because the NS2 panel is 1080p and the game sizes its reconstruction target from this
+    // answer (1280x720 here made XC3 ask for a 3840x2160 target against a 1920x1080 output and render black). Performance mode still
+    // reads Handheld (0). A Switch 1 title in the same runtime keeps 1280x720.
     amctl::set_docked(false);
-    CHECK_EQ(common.call(60).get<int32_t>(0), 1280);
-    CHECK_EQ(common.call(60).get<int32_t>(4), 720);
+    CHECK_EQ(common.call(60).get<int32_t>(0), 1920);
+    CHECK_EQ(common.call(60).get<int32_t>(4), 1080);
     CHECK_EQ(common.call(6).get<uint32_t>(0), 0u);
     amctl::set_docked(true);
     // [am] resolution = WxH overrides the default.

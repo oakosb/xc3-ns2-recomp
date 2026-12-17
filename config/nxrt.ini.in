@@ -43,8 +43,6 @@ lock_render_size = 1
 ; HDR belongs to controls.ini ([hdr] mode), which is what the F1 page edits. A [hdr] mode here overrides that page
 ; on every launch, so the mode the player picked never stuck (issue #57). Set it only to pin one regardless of F1.
 
-[xc2]
-fps = 60
 
 [system]
 language = auto

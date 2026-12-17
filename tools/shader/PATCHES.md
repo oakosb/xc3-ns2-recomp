@@ -16,14 +16,21 @@ the 8-bit value land in the float register with its bits unchanged; Vulkan canno
 float sampler is `VUID-vkCmdDrawIndexed-format-07753` (AMD tolerates it, NVIDIA does not - that is the black screen).
 
 ```
-pwsh -File tools/run/report.ps1          # or: $env:NXRT_NVN_DS_DEBUG = 1; .\tools\run\play-301.cmd
-python tools/shader/patch_ds_samplers.py --cache xc2\build\boot\shader_cache\spirv --log work\logs\play-301-<stamp>.log
+./run.sh native                          # any run; the runtime logs ds_debug: lines from the start
+python tools/shader/patch_ds_samplers.py --cache build/shader_cache/spirv --log build/run-native/xc3_boot.log
+# the mingw build under Wine logs to build/run-mingw/xc3_boot.log (same cache, SPIR-V is host-agnostic)
 ```
 
 The runtime names the shaders (`ds_debug:` lines with the set and binding), the tool declares the sampler `uint` and
-bitcasts the fetched value back to float, so the bits are identical and the descriptor is legal.
+bitcasts the fetched value back to float, so the bits are identical and the descriptor is legal. The reporting is on
+unconditionally (`[nvn] ds_debug` is gone); it is one line per (shader, binding) and the set is bounded by the title's
+own shaders.
 
-Measured on the retail 3.0.1 cache: five shaders, one sample instruction each.
+**XC3 status: not reproduced on any route measured so far.** The prologue, the field rotation, the menus, the cutscenes
+and the Wine run logged **zero** `ds_debug:` lines (2026-12-17), so there is nothing for setup to retype yet. The tool
+stays because the runtime still reports it if a later area binds one; the real fix, if it ever shows up, is the runtime
+retyping the sampler at draw time the way `[nvn] uint_tex_patch` already does for integer colour textures (Wave B of
+`docs/morpheus-audit-2026-12-17.md`), not a manual step.
 
 ## Hand-made (a clean build does NOT get these)
 

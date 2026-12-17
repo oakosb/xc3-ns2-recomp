@@ -24,7 +24,7 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 $census = Join-Path $out ($Tag + '.txt')
 $log = Join-Path $out ('run-' + $Tag + '.log')
 $exePath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $root $Exe }
-if (-not (Test-Path $exePath)) { throw "no census build at $exePath (run tools\build\build-census.ps1 first)" }
+if (-not (Test-Path $exePath)) { throw "no census build at $exePath (build it first: build.sh mingw)" }
 $bd = Split-Path -Parent $exePath
 
 # one xc2_boot at a time, and 10 s after a kill before the next (VirtualAlloc fails with 487 otherwise)
