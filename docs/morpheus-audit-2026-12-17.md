@@ -593,7 +593,16 @@ reason; CI runners have no pads, so it passes there.
 * **The pipeline preparation crashes inside Intel's shader compiler.** The Windows runs that crashed after a key file existed faulted at `igc64.dll+0x14d3d10` (a read at a garbage address), called from `igvk64.dll` in a prewarm `vkCreateGraphicsPipelines`; the first, keyless run succeeded, which is the shape of the bug. IGCIT #551 is the same class (null read compiling geometry shaders; Mesa/AMD/NVIDIA are fine). `[nvn] compile_serial` did not help (it still faulted with one thread in the compiler), but **stripping the debug instructions from the modules does**: every cached module carries OpName and 6,758 carry OpMemberName, and the stripped modules compile. That is now `[nvn] spirv_strip_debug` (`auto` = on for Intel on Windows); with it, a full X Menu run and an SDR baseline run complete with the correct picture. This is worth keeping for the port regardless of HDR: on an Intel Windows machine the default was crash-on-second-launch.
 * **The scene path seen so far is not a rendering bug of ours**: the dark world frames were incomplete pictures while the (cold) driver pipeline cache was still compiling; with a warm cache the same shots show the game normally.
 * **The matcher does match the real shaders** (correction to an earlier note here): an offline probe that runs `spirv_hdr_tonemap_scene` over the whole 28,785-module SPIR-V cache matches eight modules, among them `00c06f6077aeb1be` - the NS2 tone map, whose coordinate chain is exactly `Fma(Exp2(Log2(FClamp(x * exposure, 0, 1)) * k), scale, bias)` per channel into one 3D sample. The earlier "never matches" reading came from a diagnostic build; the diagnostic's failure line was also unreliable (a plain global written by several compiler threads), which is why that build was thrown away rather than trusted.
-* **B3 is fixed on Linux (2026-12-17, later the same day): the blocker was ours, not the driver's.** The scene matcher
+* **B3 is closed on Linux (2026-12-17, later the same day): two of our own bugs, not the driver.** The first was the clamp
+  rewrite (below). The second: our port of the bundle had lost `if (scene) g_kept.store(true)` from `hdr_tonemap_variant`, so
+  `hdr_highlights_kept()` was permanently false - the window and the upscaler's output were never promoted to float16 and
+  `keep_highlights` never acted, which is why the HDR output only stretched the 8-bit picture ("sRGB view + highlight
+  expansion"). With both fixed, a headless forced-HDR run promotes the window and the upscaler output, presents "float16
+  with the game's highlights", and the PQ capture statistics become the correct ones: the X Menu drops from 16.1% of pixels
+  above paper white / 8.3% above 2x / 3.9% above 4x (a scaled picture) to 7.15% / 0.05% / 0.00% (genuine emissive
+  accents), with the HUD at paper white in the false-colour map. `--gfx headless` with a forced HDR mode is an HDR10
+  swapchain, so this needs no HDR display: the runtime's own capture decodes PQ and prints the nits.
+* **The old reading (kept for the record): the blocker looked like the driver.** The scene matcher
   looks for GLSL.std.450 `FClamp`, but loading a module rewrites `FMin/FMax/FClamp` to `NMin/NMax/NClamp`
   (`nvn_shaders.cpp`, `fix_glsl_nan_minmax` - Maxwell returns the non-NaN operand). So the matcher matched the translated
   cache (the offline probe's 8 modules) and **never** matched at run time: with `[hdr] mode = native` the scene was treated

@@ -41,6 +41,10 @@ bool hdr_tonemap_variant(const std::vector<uint32_t>& words, const std::string& 
     bool ok = words.size() <= 16384 && spirv_hdr_tonemap(words, out);
     if (!ok) ok = lut = spirv_hdr_tonemap_lut(words, hdr_state().peak_ratio, out);
     if (!ok && keep_highlights_on()) ok = scene = spirv_hdr_tonemap_scene(words, out);
+    // The scene patch keeps the game's own highlights, so the render targets that carry them past the tone map (the upscaler's
+    // output, the window) have to become float16 (hdr_highlights_kept). Without this store nothing ever promotes them and the
+    // HDR output only ever stretches the game's 8-bit picture.
+    if (scene) g_kept.store(true);
     std::lock_guard<std::mutex> lk(mu);
     if (ok) {
         std::lock_guard<std::mutex> pk(g_patched_mu);
