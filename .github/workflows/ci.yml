@@ -93,8 +93,8 @@ jobs:
       - name: Install build tools and system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build curl git unzip pkg-config \
-            libsdl3-dev libvulkan-dev mesa-vulkan-drivers libvpx-dev libvorbis-dev libogg-dev libdav1d-dev \
+          sudo apt-get install -y cmake ninja-build curl git unzip pkg-config clang llvm lld \
+            libvulkan-dev mesa-vulkan-drivers libvpx-dev libvorbis-dev libogg-dev libdav1d-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
             libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev
       - name: Fetch pinned dependency sources
@@ -127,7 +127,9 @@ jobs:
       # Builds the runtime and both test executables. CTEST_ARGS=-N makes build.sh list the tests instead of running them,
       # so this job is a compile gate: it fails on a broken build, not on a driver the runner does not have.
       - name: Build runtime and test executables
-        run: CTEST_ARGS=-N ./build.sh tests --skip-lift --jobs 4
+        # NXRT_SYSTEM_SDL3=0 builds the pinned SDL source from the fetched cache, so the job does not depend on the runner
+        # image's SDL3 version.
+        run: NXRT_SYSTEM_SDL3=0 CTEST_ARGS=-N ./build.sh tests --skip-lift --jobs 4
 
   runtime-tests:
     name: Runtime CTest (informational until a runner baseline exists)
@@ -141,8 +143,8 @@ jobs:
       - name: Install build tools and system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build curl git unzip pkg-config \
-            libsdl3-dev libvulkan-dev mesa-vulkan-drivers libvpx-dev libvorbis-dev libogg-dev libdav1d-dev \
+          sudo apt-get install -y cmake ninja-build curl git unzip pkg-config clang llvm lld \
+            libvulkan-dev mesa-vulkan-drivers libvpx-dev libvorbis-dev libogg-dev libdav1d-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
             libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev
       - name: Fetch pinned dependency sources
@@ -174,5 +176,5 @@ jobs:
           fetch zstd-src             https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
       - name: Build and gate the suite
         run: |
-          CTEST_ARGS=-N ./build.sh tests --skip-lift --jobs 4
+          NXRT_SYSTEM_SDL3=0 CTEST_ARGS=-N ./build.sh tests --skip-lift --jobs 4
           python3 tools/ci/ctest_gate.py --build-dir build/native --jobs 4

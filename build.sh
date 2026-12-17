@@ -16,6 +16,7 @@
 #   --skip-lift    do not compile the lifted game code (link with the objects that are already there)
 #   --config-only  configure and exit
 #   CTEST_ARGS     extra flags for the ctest run in `tests` (env), e.g. -N to build without running
+#   NXRT_SYSTEM_SDL3 (env)    Linux: 0 builds the pinned SDL source instead of the system SDL3, 1 forces system
 #
 # The lifted code (build/lift) is NOT produced here: it is lifted from the game's own ExeFS by nxrecomp
 # (third_party/nxrecomp) and is not part of the repository. This script compiles build/lift/<module>/*.cpp with the flags
@@ -154,6 +155,15 @@ CMAKE_ARGS=(
     -DFETCHCONTENT_SOURCE_DIR_IMGUI="$DEPS_CACHE/imgui-src"
     -DFETCHCONTENT_SOURCE_DIR_ZSTD="$DEPS_CACHE/zstd-src"
 )
+# SDL3: native builds use the system library (pkg-config sdl3) by default. NXRT_SYSTEM_SDL3=0 builds the pinned SDL source
+# from the dependency cache instead - what to do on a machine (or CI image) whose SDL3 is older than the runtime wants.
+if [ "$FLAVOUR" != "mingw" ] && [ -n "${NXRT_SYSTEM_SDL3:-}" ]; then
+    if [ "${NXRT_SYSTEM_SDL3}" = "0" ]; then
+        CMAKE_ARGS+=(-DNXRT_SYSTEM_SDL3=OFF -DFETCHCONTENT_SOURCE_DIR_SDL3="$DEPS_CACHE/sdl3-src")
+    else
+        CMAKE_ARGS+=(-DNXRT_SYSTEM_SDL3=ON)   # also puts a cache that was switched to the pinned source back
+    fi
+fi
 if [ "$FLAVOUR" = "mingw" ]; then
     CMAKE_ARGS+=(-DCMAKE_TOOLCHAIN_FILE="$RUNTIME/cmake/mingw-w64-x86_64.toolchain.cmake" -DNXRT_MINGW_BIN="$MINGW_BIN")
     CMAKE_ARGS+=(-DFETCHCONTENT_SOURCE_DIR_SDL3="$DEPS_CACHE/sdl3-src")
