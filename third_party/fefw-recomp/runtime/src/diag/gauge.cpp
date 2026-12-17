@@ -150,6 +150,9 @@ std::string format_event(const HitchEvent& ev, size_t others) {
     part(rep, "lock waits", kHpRenderLockWait);
     part(pre, "limiter", kHpRenderLimiter);
     part(pre, "acquire", kHpRenderAcquire);
+    part(pre, "frame tick", kHpRenderPresentFrame);
+    part(pre, "movie", kHpRenderPresentMovie);
+    part(pre, "prepare", kHpRenderPresentPrep);
     part(pre, "end/queue present", kHpRenderPresentEnd);
     const double other = ev.ms - ms(kHpRenderIdle) - ms(kHpRenderReplay) - ms(kHpRenderPresent);
     snprintf(b, sizeof b, "; render thread ms: idle %.1f, replay %.1f%s%s%s, present %.1f%s%s%s, other %.1f", ms(kHpRenderIdle), ms(kHpRenderReplay),

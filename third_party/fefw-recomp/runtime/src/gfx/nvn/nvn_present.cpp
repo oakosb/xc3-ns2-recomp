@@ -133,10 +133,10 @@ void present_on_render_thread(Window* w, int index, bool again) {
     if (!t) return;
     if (!again) counters().presents.fetch_add(1, std::memory_order_relaxed);
     // the freeze watchdog counts presented frames (and the test runner its frames); a frame shown again while the game waits on the player counts too
-    { NXFT("present.frame_tick"); diag_frame_tick(); }
+    { NXFT("present.frame_tick"); nxrt::HitchTimer ht(nxrt::kHpRenderPresentFrame); diag_frame_tick(); }
     // A movie's pictures go to the player here as well as in its own calls: a player that waits on the output event is then woken by
     // the frame loop instead of depending on a signal only its previous call could have sent (the Switch 1 port's movie_tick).
-    { NXFT("present.movie_tick"); media::movie_tick(); }
+    { NXFT("present.movie_tick"); nxrt::HitchTimer ht(nxrt::kHpRenderPresentMovie); media::movie_tick(); }
     if (!again) { NXFT("present.cheats"); nxrt::cheats::tick(); }
     if (!rend || !pp) return;
     { NXFT("present.tex"); if (!tex_gpu(t)) return; }
@@ -167,6 +167,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     gfx::FrameInfo fi;
     { NXFT("present.acquire"); nxrt::HitchTimer ht(nxrt::kHpRenderAcquire); if (!rend->begin_frame(&fi)) return; }
     ft::frame();
+    const uint64_t prep_t0 = nxrt::hitch_ticks();
     Frame f;
     f.cb = fi.cmd;
     f.serial = current_serial();
@@ -266,6 +267,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     gfx::Renderer::SubmitPrefix pre;
     const bool merged = take_batch_for_present(&cmds, &pre);
     extras::framegen_present_begin(fi.cmd, fi.extent, VkExtent2D{e.width, e.height}, crop, keep_aspect(), again);
+    nxrt::hitch_phase_add(nxrt::kHpRenderPresentPrep, nxrt::hitch_ticks() - prep_t0);
     {
         int dmode = 0;
         Ref<Texture> dtex = take_scene_depth(&dmode);

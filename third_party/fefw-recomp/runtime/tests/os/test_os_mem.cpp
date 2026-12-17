@@ -284,12 +284,20 @@ NXTEST(write_watch_arm_write_poll) {
     CHECK(write_watch_poll(base, 0x8000, pages, 8, &count));
     CHECK_EQ(count, size_t(1));
     CHECK_EQ(pages[0], base + 0x7000);
-    // The caller's buffer being too small says so (the count is what was written).
+    // A caller's buffer that is too small gets what fits and a "more to come": the poll follows Win32 GetWriteWatch's reset form
+    // (return up to `cap` pages, clear the write protection only on those, and let the caller continue from the last page). It used
+    // to return false on overflow, which made the caller drop the pages it had already cleared - a >16 MiB write burst (reloading
+    // the Event Theater thumbnails) lost everything past the first buffer. See uffd_poll in os/posix/os_write_watch.cpp.
     CHECK(write_watch_arm(base, 0x8000, true));
     *reinterpret_cast<volatile uint32_t*>(base + 0) = 5;
     *reinterpret_cast<volatile uint32_t*>(base + 0x1000) = 6;
-    CHECK(!write_watch_poll(base, 0x8000, pages, 1, &count));
-    CHECK_EQ(count, size_t(2));
+    CHECK(write_watch_poll(base, 0x8000, pages, 1, &count));
+    CHECK_EQ(count, size_t(1));
+    CHECK_EQ(pages[0], base + 0);
+    // The continuation the caller would make from the last page: the second dirty page is still reported.
+    CHECK(write_watch_poll(base + 0x1000, 0x7000, pages, 1, &count));
+    CHECK_EQ(count, size_t(1));
+    CHECK_EQ(pages[0], base + 0x1000);
     // A range that cannot be watched (not committed) is refused.
     const uint64_t reserved = vm_reserve(0, 0x10000);
     CHECK(!write_watch_arm(reserved, 0x1000, true));

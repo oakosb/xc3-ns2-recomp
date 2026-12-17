@@ -113,7 +113,9 @@ struct Worker {
 
 }  // namespace
 
-// Starts the watchdog with a 1 s threshold, a 50 ms poll and no ticks: it fires once and stays quiet.
+// Starts the watchdog with a 1 s threshold, a 50 ms poll, one tick and then no more: it fires once and stays quiet.
+// The tick matters: the first seconds of a run are the boot window ([diag] watchdog_boot_seconds, 5c95d8b), in which a run that
+// has not presented a frame yet is not frozen - a window that never presents is the boot threshold's job, not this one's.
 NXTEST(fires_once_on_freeze) {
     const std::string rep = temp_file("fires");
     std::remove(rep.c_str());
@@ -132,6 +134,7 @@ NXTEST(fires_once_on_freeze) {
     opt.user = &cap;
     nxrt::watchdog_start(opt);
     CHECK(nxrt::watchdog_running());
+    nxrt::diag_frame_tick();   // leaves the boot window so the freeze path is what is under test here
     CHECK(wait_for([&] { return cap.calls.load() >= 1; }, 6000));
     std::this_thread::sleep_for(seconds(2));
     CHECK_EQ(cap.calls.load(), 1);
@@ -179,7 +182,10 @@ NXTEST(ticking_prevents_firing) {
     CHECK(!nxrt::watchdog_running());
 }
 
-NXTEST(progress_heartbeats_prevent_firing_without_counting_frames) {
+// The two rules that meet here: before the first frame a preparation that keeps moving (diag_progress) is not a freeze, so the boot
+// window covers it; after the first frame only a presented frame is liveness, so a worker heartbeat must not hide a frozen render
+// thread (metrist38 ebd8bcb), and the heartbeat itself is not a frame.
+NXTEST(progress_heartbeats_do_not_hide_a_freeze_after_the_first_frame) {
     const uint32_t base = nxrt::watchdog_fire_count();
     FireCapture cap;
     nxrt::WatchdogOptions opt;
@@ -188,6 +194,7 @@ NXTEST(progress_heartbeats_prevent_firing_without_counting_frames) {
     opt.report_path = "";
     opt.on_fire = capture_fire;
     opt.user = &cap;
+    nxrt::diag_frame_tick();                      // leave the boot window: this case is about the rule after the first frame
     const uint64_t f0 = nxrt::diag_frame_count();
     nxrt::watchdog_start(opt);
     const auto end = steady_clock::now() + seconds(3);
@@ -195,9 +202,9 @@ NXTEST(progress_heartbeats_prevent_firing_without_counting_frames) {
         nxrt::diag_progress();                    // long work that moves (a texture transcode), not a presented frame
         std::this_thread::sleep_for(milliseconds(100));
     }
-    CHECK_EQ(nxrt::watchdog_fire_count() - base, 0u);
-    CHECK_EQ(cap.calls.load(), 0);
-    CHECK_EQ(nxrt::diag_frame_count(), f0);
+    CHECK_EQ(nxrt::watchdog_fire_count() - base, 1u);
+    CHECK_EQ(cap.calls.load(), 1);
+    CHECK_EQ(nxrt::diag_frame_count(), f0);        // a heartbeat is not a frame
     nxrt::watchdog_stop();
 }
 

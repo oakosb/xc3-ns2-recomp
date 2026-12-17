@@ -6,6 +6,10 @@
 # failure, and a runner where it passes silently keeps the exemption alive.
 #
 # Keep this file short. Anything here is a check that no longer protects the tree.
+#
+# State as of 2026-12-17: 139 of 145 groups pass on the maintainer's machine. The six left are the three below plus the
+# three scene_* groups; `crash`, `watchdog` and `os` were fixed (see docs/morpheus-audit-2026-12-17.md, Wave D) and are
+# back in the run.
 
 # The headless capture rig these three use does not present on every driver (documented in docs/BUILD_AND_RUN.md:
 # they fail on the maintainer's Intel Iris Xe / Mesa and are not a picture regression).
@@ -14,12 +18,8 @@ exclude: ^gfx_nvn_scene_(clear|state|texture)$
 # Real-GPU groups: DLSS needs an NVIDIA GPU with Streamline loaded; GitHub's runners have no GPU at all.
 exclude: ^gfx_nvn_dlss$
 
-# Host-kernel behaviour: ptrace-based crash capture, the write-watch backend (/proc pagemap vs UFFD), and the watchdog
-# timer. They exercise the OS, not this project's logic, and they are timing sensitive under a shared runner.
-exclude: ^(crash|watchdog|os)$
-
-# Pre-existing failures with no known cause yet (the audit's D2 triages them). They fail identically on a baseline build
-# and on every machine tried so far, so they are not runner-specific - but they are also not understood, so they stay
+# Pre-existing failures with no established cause yet (the audit's D2 triages them). They fail identically on a baseline
+# build and on every machine tried so far, so they are not runner-specific - but they are also not understood, so they stay
 # visible here rather than being excluded. Remove a line when the cause is fixed.
 known: gfx_nvn_spirv_patch
 known: gfx_nvn_texdata

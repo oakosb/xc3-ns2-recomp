@@ -587,6 +587,33 @@ reason; CI runners have no pads, so it passes there.
 
 ### Wave D — found while doing the three fixes, not in the original audit
 
+**Status 2026-12-17: D2 done, D1 instrumented.**
+
+**D2 — the failing ctest groups.** Nine groups failed on every run; each was read to its failing check on a baseline build
+and on this one, so none of them is a consequence of the Waves A–C work.
+
+| group | failing check | what it is | action |
+|---|---|---|---|
+| `crash` | the in-process report case aborted | the report sections registered with `diag_add_report` were called with the GPU backend already torn down: `draw_ring_report()` went through `device()` and dereferenced null (`#0 device() #1 draw_ring_report() #2 diag_extra_reports()`). A freeze *before the back end exists* or *after it is gone* would have crashed the reporter instead of writing the report | **fixed**: the section returns nothing when the back end is not active |
+| `os` | `write_watch_poll` with a one-page buffer answered true/1 where the test wanted false/2 | the poll was deliberately changed to Win32 `GetWriteWatch`'s reset form (return what fits, clear only those, caller continues) because the old form made the caller drop pages it had already cleared — a >16 MiB write burst (Event Theater thumbnails) lost everything past the first buffer | **test updated** to the shipped contract, including the continuation |
+| `watchdog` | (a) the freeze never fired, (b) after that was fixed the heartbeat case failed | two deliberate rules: the boot window keeps the watchdog quiet until the first frame (5c95d8b), and only a presented frame is liveness — a worker heartbeat must not hide a frozen render thread (metrist38 ebd8bcb). The test ticked nothing and expected a fire, then expected `diag_progress()` to suppress one | **fixed in the runtime and the tests**: a pre-first-frame preparation that keeps moving now extends the boot window (a cold-cache preparation can run for minutes), `diag_progress()` is documented as not-liveness, and the test asserts the real rule |
+| `gfx_nvn_dlss` | `history_reset_is_honoured`: `dev[0] > 0.2` | the TAAU path reached through the DLSS thunks on a headless device does not move the picture as far as the test expects after a history reset at 32x32 | **open**: needs a decision — the tiny size may be outside what the reference expects, or the reset is not honoured. Kept visible |
+| `gfx_nvn_spirv_patch` | `spirv_init_outputs` produces 2 private initialisers, the test wants 1 | the geometry-shader form keeps output values across `EmitVertex`; the 2026-12-14 change that skips geometry in translator patch 0006 also adds an initialiser, so the second one may be harmless duplication | **open**: needs a look at whether the extra variable is benign before the expectation changes |
+| `gfx_nvn_texdata` | `failures_return_false_without_crashing`: `prepare_texture` no longer reports the constructed failure | the failure-detection path this synthetic case exercises | **open**: needs a decision |
+| `gfx_nvn_scene_clear` / `_state` / `_texture` | the headless capture rig does not present on this Intel/Mesa driver (documented in BUILD_AND_RUN) | environment | excluded in CI |
+
+**D1 — the `present back pressure` stalls.** The one occurrence (18 000-frame rotate route, window visible, 2026-12-17
+01:18) showed 1083 / 812 / 570 ms spent *inside* `present` on the render thread with `idle 0.0`, while the guest blocked
+on `presents_pending`. The hitch line's breakdown named `acquire` 0.1 ms and `end/queue present` 0.2 ms, so the time was
+in a part of the present path that had no timer: the frame bookkeeping, `movie_tick` (a film's picture handling, which
+can wait on the decoder), or the transition/record/HUD pass. It does not reproduce now: every run since has only boot
+(pipeline preparation) and load-in (textures, pool mirror) hitches, so there is nothing to bisect yet.
+
+**Instrumented**: `present` now records `frame tick`, `movie` and `prepare` (transition, HUD handling, the present pass
+record and the frame's batch take) as their own phases, and the hitch line prints them inside `present`. The next
+occurrence names the culprit instead of leaving ~1.1 s unattributed. Hypothesis, to be checked against that line: a
+`vkQueuePresentKHR`/compositor stall in FIFO (the display or compositor throttling) or a movie-decoder wait.
+
 | # | Item | Notes |
 |---|---|---|
 | D1 | The `present back pressure` stalls: 0.6–1.1 s spent inside `present` on the render thread with `idle 0.0`, while the guest blocks on `presents_pending`. Seen on the **baseline** binary while the display was active; not reproduced when the screen was idle | Pre-existing, not a regression from these fixes. Worth one session: is it `vkAcquireNextImageKHR`, swapchain recreation, or the frame limiter? The instrumentation already names the parts (acquire 0.1 ms, end/queue present 0.2 ms, the rest unaccounted) |

@@ -6439,6 +6439,9 @@ void draw_ring_note_blit(Texture* src, Texture* dst, uint32_t sw, uint32_t sh, u
     draw_ring_commit();
 }
 std::string draw_ring_report() {
+    // A freeze or crash report can be built before the back end exists (a hang during boot) or after it was torn down (a test
+    // binary, a shutdown that faulted): device() would dereference null then. The section simply has nothing to say.
+    if (!active()) return "";
     const size_t cap = draw_ring_cap();
     if (!cap) return "";
     std::string out;

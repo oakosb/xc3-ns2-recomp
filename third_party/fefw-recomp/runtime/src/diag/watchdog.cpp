@@ -354,6 +354,8 @@ void run_loop(Control* c) {
     bool cleared = false, recovering = false;
     Clock::time_point last_change = Clock::now();  // idle time counts from the start, then from the last tick
     uint64_t last_seen = g_frames.load(std::memory_order_relaxed);
+    uint64_t last_progress = g_progress.load(std::memory_order_relaxed);
+    Clock::time_point progress_at{};               // when diag_progress last advanced (pre-first-frame work only)
     bool fired = false;
     for (;;) {
         {
@@ -362,6 +364,13 @@ void run_loop(Control* c) {
         }
         const Clock::time_point now = Clock::now();
         const uint64_t frames = g_frames.load(std::memory_order_relaxed);
+        // A preparation that keeps moving before the first frame (a cold-cache transcode or the shader preparation, which can run for
+        // minutes) is not a freeze: it extends the boot window. After the first frame a heartbeat is ignored again - the rule below.
+        const uint64_t progress = g_progress.load(std::memory_order_relaxed);
+        if (progress != last_progress) {
+            last_progress = progress;
+            progress_at = now;
+        }
         // Only a presented frame is liveness: a texture-preparation heartbeat (diag_progress) may keep coming from a worker while
         // the render thread is genuinely frozen, and it must neither hide the freeze nor clear the report of an earlier one.
         if (frames != last_seen) {
@@ -409,7 +418,9 @@ void run_loop(Control* c) {
         // [diag] watchdog_boot_seconds: the first seconds of a run are spent loading, compiling pipelines and opening the shader cache,
         // and a window that has not presented a frame yet cannot be frozen. A real freeze after the first frame is still reported.
         // Ported from metrist38/fefw-recomp 5c95d8b (GPL-3.0-or-later), which also extends the threshold for first-run upscaler init.
-        const bool booting = frames == 0 && std::chrono::duration<double>(now - started).count() < c->boot_s;
+        const bool preparing = frames == 0 && progress_at != Clock::time_point{} &&
+                               std::chrono::duration<double>(now - progress_at).count() < c->threshold_s;
+        const bool booting = frames == 0 && (std::chrono::duration<double>(now - started).count() < c->boot_s || preparing);
         if (!fired && !booting && !g_exiting.load(std::memory_order_relaxed) && idle_s >= c->threshold_s) {
             fired = true;
             cleared = false;

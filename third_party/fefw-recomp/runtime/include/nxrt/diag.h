@@ -102,7 +102,9 @@ struct WatchdogOptions {
 void watchdog_start(const WatchdogOptions& opt = {});
 void watchdog_stop();
 bool watchdog_running();
-void diag_progress();                  // a heartbeat that is not a frame: long work that is moving (texture transcodes on a cold cache) keeps the watchdog quiet
+void diag_progress();                  // a heartbeat that is not a frame (texture transcodes on a cold cache). It counts work that is
+                                       // moving: before the first frame it extends the boot window, after it only a presented frame is
+                                       // liveness - a worker heartbeat must not hide a frozen render thread (metrist38 ebd8bcb)
 void diag_frame_tick();                // call once per presented frame (or any heartbeat)
 void diag_frame_tick_nolisten();       // the same without calling the frame listener (the test tooling's own boundary)
 void diag_set_frame_listener(void (*fn)());   // called by diag_frame_tick after counting (test tooling's frame source "tick"); null removes it
