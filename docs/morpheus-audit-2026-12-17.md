@@ -535,7 +535,7 @@ project installs.
   pitch-linear as the imported file's layout suggested — the game tiles the storage and cuts the picture on the CPU.
 * **B1 — implemented and measured.** `DeferPolicy` reaches `graphics_pipeline`; the replay allows a skip only when every target
   of the pass was drawn into in one of the last two presented frames, or is the window, and stamps `Texture::drawn_present` at
-  pass end only when the pass recorded a draw (so a pass whose draws were all skipped unblocks itself synchronously next frame).
+  pass end only when the pass recorded a draw (so a pass whose draws were all skipped stops looking recent after that frame, and the next draw into it is built synchronously).
   With an empty pipeline key file — the case where most keys build during play — deferred draws go 1402 → 1329 and one whole
   pipeline is built at the draw (a one-shot target), with the same hitch profile and wall time (110.7 → 109.1 s). The narrowing
   cannot be shown to have fixed a visible artefact yet: it removes the class of loss rather than a repro.
@@ -592,7 +592,7 @@ reason; CI runners have no pads, so it passes there.
 learned in this session, in this order.
 
 * **Intel Iris Xe cannot do HDR output.** `HDR diag: surface offers HDR10 no, scRGB no` - the instance does have `VK_EXT_swapchain_colorspace` enabled, but Intel's Windows Vulkan driver lists only four SDR surface formats for the window even with Windows HDR on for the monitor. Intel's own forum says `VK_EXT_swapchain_colorspace` is not supported on Iris Xe parts, so this is the driver, not our probe. HDR10 output is untestable on this machine; what can be exercised is the HDR *scene* path shown as SDR.
-* **The pipeline preparation crashes inside Intel's shader compiler.** The Windows runs that crashed after a key file existed faulted at `igc64.dll+0x14d3d10` (a read at a garbage address), called from `igvk64.dll` in a prewarm `vkCreateGraphicsPipelines`; the first, keyless run succeeded, which is the shape of the bug. IGCIT #551 is the same class (null read compiling geometry shaders; Mesa/AMD/NVIDIA are fine). `[nvn] compile_serial` did not help (it still faulted with one thread in the compiler), but **stripping the debug instructions from the modules does**: every cached module carries OpName and 6,758 carry OpMemberName, and the stripped modules compile. That is now `[nvn] spirv_strip_debug` (`auto` = on for Intel on Windows); with it, a full X Menu run and an SDR baseline run complete with the correct picture. This is worth keeping for the port regardless of HDR: on an Intel Windows machine the default was crash-on-second-launch.
+* **The pipeline preparation crashes inside Intel's shader compiler.** The Windows runs that crashed after a key file existed faulted at `igc64.dll+0x14d3d10` (a read at a garbage address), called from `igvk64.dll` in a prewarm `vkCreateGraphicsPipelines`; the first, keyless run succeeded, which is the shape of the bug. IGCIT #551 is the same class (null read compiling geometry shaders; Mesa/AMD/NVIDIA are fine). **The trigger, found afterwards: a valid geometry shader whose functions have more than one `OpReturn`** - a reduced reproducer crashes the driver, and `spirv-opt --merge-return` makes it compile while stripping the debug instructions, `compile_serial` and dead-code passes do not. `[nvn] spirv_strip_debug` was added on the wrong guess and is off by default now (it is a plain reduction of what the driver reads, nothing more). The port still needs a real answer for that shader class on Intel Windows; it is not a blocker on Linux, where Mesa compiles it.
 * **The scene path seen so far is not a rendering bug of ours**: the dark world frames were incomplete pictures while the (cold) driver pipeline cache was still compiling; with a warm cache the same shots show the game normally.
 * **The matcher does match the real shaders** (correction to an earlier note here): an offline probe that runs `spirv_hdr_tonemap_scene` over the whole 28,785-module SPIR-V cache matches eight modules, among them `00c06f6077aeb1be` - the NS2 tone map, whose coordinate chain is exactly `Fma(Exp2(Log2(FClamp(x * exposure, 0, 1)) * k), scale, bias)` per channel into one 3D sample. The earlier "never matches" reading came from a diagnostic build; the diagnostic's failure line was also unreliable (a plain global written by several compiler threads), which is why that build was thrown away rather than trusted.
 * **B3 is closed on Linux (2026-12-17, later the same day): two of our own bugs, not the driver.** The first was the clamp
@@ -612,44 +612,4 @@ learned in this session, in this order.
   crash was a second, separate problem that hid this one. With the matcher accepting both forms, the patch engages in play
   (`hdr: tone-map shader 00c06f6077aeb1be: HDR variant made (scene highlights ...)` plus seven more) and the forced-HDR
   picture is correct. Pinned by a ctest case that matches the NS2 tone map before and after the rewrite.
-* **What still stops the old reading (kept for the record) is the Intel driver, not the patch.** With `[hdr] mode = native` the scene path makes new pipelines (promoted float16 targets, the HUD-clamp output pass), and on this machine the process dies in `igc64.dll` again (0xC0000374 / an access violation at a garbage address; the same fault as the first crash but later, once the HDR pipeline set is compiled). It is flaky rather than deterministic - the same binary sometimes runs to the end - and it still happens with `[nvn] compile_serial = 1` and with `[nvn] keep_highlights = 0`, so it is the pipeline set, not the tone-map patch. One screenshot from an HDR run that got far enough shows the scene rendering with the HDR path on before the crash, so the path itself works; there is no way to conclude it on an Iris Xe, and the machine has no other GPU. B3 needs a non-Intel Windows GPU (or a Linux compositor that offers HDR) for its final check.
-### Wave D — found while doing the three fixes, not in the original audit
-
-**Status 2026-12-17: D2 done, D1 instrumented.**
-
-**D2 — the failing ctest groups.** Nine groups failed on every run; each was read to its failing check on a baseline build
-and on this one, so none of them is a consequence of the Waves A–C work.
-
-| group | failing check | what it is | action |
-|---|---|---|---|
-| `crash` | the in-process report case aborted | the report sections registered with `diag_add_report` were called with the GPU backend already torn down: `draw_ring_report()` went through `device()` and dereferenced null (`#0 device() #1 draw_ring_report() #2 diag_extra_reports()`). A freeze *before the back end exists* or *after it is gone* would have crashed the reporter instead of writing the report | **fixed**: the section returns nothing when the back end is not active |
-| `os` | `write_watch_poll` with a one-page buffer answered true/1 where the test wanted false/2 | the poll was deliberately changed to Win32 `GetWriteWatch`'s reset form (return what fits, clear only those, caller continues) because the old form made the caller drop pages it had already cleared — a >16 MiB write burst (Event Theater thumbnails) lost everything past the first buffer | **test updated** to the shipped contract, including the continuation |
-| `watchdog` | (a) the freeze never fired, (b) after that was fixed the heartbeat case failed | two deliberate rules: the boot window keeps the watchdog quiet until the first frame (5c95d8b), and only a presented frame is liveness — a worker heartbeat must not hide a frozen render thread (metrist38 ebd8bcb). The test ticked nothing and expected a fire, then expected `diag_progress()` to suppress one | **fixed in the runtime and the tests**: a pre-first-frame preparation that keeps moving now extends the boot window (a cold-cache preparation can run for minutes), `diag_progress()` is documented as not-liveness, and the test asserts the real rule |
-| `gfx_nvn_dlss` | `history_reset_is_honoured`: `dev[0] > 0.2` | the TAAU path reached through the DLSS thunks on a headless device does not move the picture as far as the test expects after a history reset at 32x32 | **open**: needs a decision — the tiny size may be outside what the reference expects, or the reset is not honoured. Kept visible |
-| `gfx_nvn_spirv_patch` | `spirv_init_outputs` produced 2 stores to the retained variable, the test wanted 1 | decoding the module: the XFB preparation zeroes the captured outputs at entry (`OpConstantNull %18`, a2a4b7d) and the retention pass then writes the same all-zero vector as a composite (`%20`, a369095); both land on the private variable, so the pair is redundant, not contradictory - `%18` and `%20` are the same bits | **test updated**: it pins the pair and asserts the last store is the null one; no runtime change (the duplicate is the hardened XFB init, not worth touching) |
-| `gfx_nvn_texdata` | `failures_return_false_without_crashing`: `prepare_texture` no longer failed for BCn with `caps.bc = false` | the premise `there is no CPU decoder` is stale: the tree gained a software BCn decoder (bcdec, added for the PowerVR port), so the data comes out RGBA8 (`transcoded`, 4 B per texel) | **test updated** to expect the decode; the failure-detection cases around it (bad layouts, multisample, uninitialised object) still pass |
-| `gfx_nvn_scene_clear` / `_state` / `_texture` | the headless capture rig does not present on this Intel/Mesa driver (documented in BUILD_AND_RUN) | environment | excluded in CI |
-
-**D1 — the `present back pressure` stalls.** The one occurrence (18 000-frame rotate route, window visible, 2026-12-17
-01:18) showed 1083 / 812 / 570 ms spent *inside* `present` on the render thread with `idle 0.0`, while the guest blocked
-on `presents_pending`. The hitch line's breakdown named `acquire` 0.1 ms and `end/queue present` 0.2 ms, so the time was
-in a part of the present path that had no timer: the frame bookkeeping, `movie_tick` (a film's picture handling, which
-can wait on the decoder), or the transition/record/HUD pass. It does not reproduce now: every run since has only boot
-(pipeline preparation) and load-in (textures, pool mirror) hitches, so there is nothing to bisect yet.
-
-**Instrumented**: `present` now records `frame tick`, `movie` and `prepare` (transition, HUD handling, the present pass
-record and the frame's batch take) as their own phases, and the hitch line prints them inside `present`. The next
-occurrence names the culprit instead of leaving ~1.1 s unattributed. Hypothesis, to be checked against that line: a
-`vkQueuePresentKHR`/compositor stall in FIFO (the display or compositor throttling) or a movie-decoder wait.
-
-| # | Item | Notes |
-|---|---|---|
-| D1 | The `present back pressure` stalls: 0.6–1.1 s spent inside `present` on the render thread with `idle 0.0`, while the guest blocks on `presents_pending`. Seen on the **baseline** binary while the display was active; not reproduced when the screen was idle | Pre-existing, not a regression from these fixes. Worth one session: is it `vkAcquireNextImageKHR`, swapchain recreation, or the frame limiter? The instrumentation already names the parts (acquire 0.1 ms, end/queue present 0.2 ms, the rest unaccounted) |
-| D2 | Triage the 10 failing ctest groups (3 are the documented Intel headless-capture failures; `crash`, `watchdog`, `os`, `gfx_nvn_dlss`, `gfx_nvn_spirv_patch`, `gfx_nvn_texdata`, `svc_am` are not) | Proven pre-existing by running the same groups on a baseline build. Some are stale tests (A7), some environment (`watchdog`/`os` timing, no NVIDIA for `dlss`), some may be real (`spirv_patch`, `texdata`) |
-| D3 | The audit's send-side queue | Deferred by decision. One candidate left (02 mods app id); the rest need their Windows toolchain or their hardware to be defensible |
-
-### Recommended order
-
-Wave A in one sitting (A1–A4 are minutes each), then C1 (the guard is the single highest-value item in the whole
-audit for a project like this), then B1's experiment, then D1. Wave B's M ports only after their gate passes; if a
-gate fails, that is an answer too and it goes in the ruled-out list.
+* **The Intel driver was the second, separate problem (kept for the record).** With `[hdr] mode = native` the scene path makes new pipelines (promoted float16 targets, the HUD-clamp output pass), and on Windows the process died inside `igc64.dll` again, flakily; that is the same compiler fault as above, not the tone-map patch, and it does not happen on Linux.

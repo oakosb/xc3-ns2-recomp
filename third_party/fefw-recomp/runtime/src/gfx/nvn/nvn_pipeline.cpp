@@ -1965,19 +1965,31 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, c
                 ++g_gfx_fast_gen;
             }
             if (e.alt && gpl_ab_whole()) return e.alt;
-            // A draw that must not be skipped (one-shot target, stream-out) cannot take the "still building" answer below: build the
-            // whole pipeline here and take the entry over, instead of handing back the null handle that makes the draw wait a frame.
+            // A draw that must not be skipped (one-shot target, stream-out) cannot take the "still building" answer below. If the
+            // whole pipeline is being built in the background, wait for that build and use it (async_need builds it here when nobody
+            // claimed the job yet); never build a second one, which would leave the job's pipeline unowned and leak it.
             if (!e.second && !defer.may_defer) {
-                const VkPipeline p = build_graphics_pipeline(key, layout);
-                if (p) {
-                    ++g_pipeline_count;
-                    g_built_at_draw.fetch_add(1, std::memory_order_relaxed);
-                    e.second = p;
-                    e.alt = VK_NULL_HANDLE;
-                    e.up.reset();
-                    g_gfx_fast_gen++;
+                if (e.up) {
+                    auto pj = g_gfx_pending.find(e.up.get());
+                    if (pj != g_gfx_pending.end()) async_need(pj->second);
+                    if (e.up->state.load(std::memory_order_acquire) != 0) {
+                        g_gfx_pending.erase(e.up.get());
+                        gpl_take_upgrade(e.second, e.alt, e.up);
+                        ++g_gfx_fast_gen;
+                    }
                 }
-                return p;
+                if (!e.second) {   // nothing was queued for it: build it here, as the ordinary path below would
+                    const VkPipeline p = build_graphics_pipeline(key, layout);
+                    if (p) {
+                        ++g_pipeline_count;
+                        g_built_at_draw.fetch_add(1, std::memory_order_relaxed);
+                        e.second = p;
+                        e.up.reset();   // only safe when no job was pending (a pending one is taken over above)
+                        g_gfx_fast_gen++;
+                    }
+                    return p;
+                }
+                return e.second;
             }
             if (!e.up && !e.alt && e.second) {
                 fs.hash = h;

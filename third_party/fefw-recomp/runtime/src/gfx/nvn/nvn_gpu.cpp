@@ -184,7 +184,7 @@ void retire(int64_t budget_ns = 0) {
     // destroying child objects of the lost device remains valid. Without draining here, defer_destroy closures (such as
     // mirror_capture CapArenas, textures, and pools) leak unboundedly after device loss (#81).
     const uint64_t done = lost ? UINT64_MAX : read_completed();
-    drain_rt_readback(done);
+    if (!lost) drain_rt_readback(done);   // after a device loss the copies never ran: do not tile garbage into the guest's memory
     const auto t0 = budget_ns > 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     size_t ran = 0;
     while (!g->deferred.empty() && g->deferred.front().serial <= done) {
@@ -1251,8 +1251,20 @@ std::string gpu_report() {
 
 int presents_since(uint64_t serial);   // below, beside the frame history
 
+// Hands the readable render targets whose submission is already complete to the game's memory. Called wherever completion is observed
+// (including the "the fence has already signalled" fast paths, which used to skip the hand-off entirely).
+void drain_completed_readbacks() {
+    if (!g || g->dev->device_lost()) return;
+    const uint64_t done = read_completed();
+    if (done) drain_rt_readback(done);
+}
+
 bool wait_serial(uint64_t serial, uint64_t timeout_ns) {
-    if (!g || !serial || g->dev->device_lost() || serial_done(serial)) return true;
+    if (!g || !serial || g->dev->device_lost()) return true;
+    if (serial_done(serial)) {
+        drain_completed_readbacks();   // the game may read the pool the moment it gets the "already signalled" answer
+        return true;
+    }
     if (timeout_ns == 0) return false;
     want_flush(serial);
     NXFT("sync.wait");

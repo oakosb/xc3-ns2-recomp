@@ -103,6 +103,7 @@ void defer_destroy(std::function<void()> fn);
 // Hands the readable render targets whose submission has completed (serial <= done) to the game's memory. Called from the fence-wait and
 // retire paths, so a sync wait followed by a CPU read of the pool sees the texels. Safe from any thread.
 void drain_rt_readback(uint64_t done);
+void drain_completed_readbacks();   // read_completed() + drain_rt_readback; for the fence fast paths
 // Drains pending and deferred destructions after idling the GPU (render thread only; never call from import worker).
 void flush_deferred_destroys();
 uint64_t completed_serial();      // cached timeline value; call poll_completed() for a fresh read

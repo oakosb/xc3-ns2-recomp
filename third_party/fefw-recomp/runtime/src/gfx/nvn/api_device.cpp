@@ -466,7 +466,12 @@ NVNsyncWaitResult nvnSyncWait(const NVNsync* sync, uint64_t timeout_ns) {
     const be::Sync* s = be::host_of<be::Sync>(sync);
     if (!s || !s->armed.load(std::memory_order_acquire)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     const uint64_t serial = s->serial.load(std::memory_order_acquire);
-    if (serial == 0 || be::gpu::serial_done(serial)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    if (serial == 0 || be::gpu::serial_done(serial)) {
+        // The GPU is already done: this is exactly when the game reads a readable render target's texels out of the pool, so the
+        // hand-off has to happen before the answer (a later retire() would be too late).
+        be::gpu::drain_completed_readbacks();
+        return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    }
     const auto t0 = GuestNvnProf::clk::now();
     const bool ok = be::gpu::wait_serial(serial, timeout_ns);
     t_gprof.sync_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(GuestNvnProf::clk::now() - t0).count();

@@ -1309,9 +1309,11 @@ void note_rt_cpu_readback(Texture* t, uint32_t level, uint32_t layer) {
     g_rt_cpu_readback.push_back(be::Ref<Texture>::share(t));
 }
 
-// The readable-target copies that are waiting for their submission to finish. They are drained as soon as that is seen (drain_rt_readback,
-// called from the fence-wait and retire paths), not only when a deferred destroy happens to run: a game that waits on the fence and then reads
-// the pool memory has to see the texels, and a deferred callback would land up to a couple of frames later.
+// The readable-target copies (any size above 1x1) that are waiting for their submission to finish. They are drained as soon as that is seen
+// (drain_rt_readback, from the fence-wait paths - including the "already signalled" fast path - and from retire), not only when a deferred
+// destroy happens to run: a game that waits on the fence and then reads the pool memory has to see the texels, and a deferred callback would
+// land up to a couple of frames later. The 1x1 targets keep the original deferred form and the 128-slot ring: the game reads those from a
+// later frame (auto-exposure), and moving them here would need per-slot lifetime tracking for the ring.
 struct PendingRb {
     be::Ref<Texture> ref;
     gfx::Buffer rb;
@@ -9355,6 +9357,10 @@ void replay_shutdown() {
     P = Pass();
     g_pending.clear();
     g_rt_cpu_readback.clear();
+    {
+        std::lock_guard<std::mutex> lk(g_rb_mu);
+        g_rb_pending.clear();   // the device is going away: the buffers go with it, the entries must not outlive it
+    }
     if (g_rt_rb_buf) { device().destroy_buffer(g_rt_rb_buf); g_rt_rb_buf = gfx::Buffer(); }
     g_rt_rb_cursor = 0;
     out_reset();
@@ -9395,6 +9401,9 @@ Ref<Texture> take_scene_depth(int* out_depth_mode) {
 // Exported (nvn_gpu_internal.h): the readable-target copies whose submission has finished go to the game's memory. The
 // pending list and its lock are file-scope in this translation unit (see flush_rt_cpu_readback).
 void drain_rt_readback(uint64_t done) {
+    if (!done) return;
+    static std::mutex copy_mu;   // a guest thread's wait and the render thread's retire can drain at the same time
+    std::lock_guard<std::mutex> copy_lk(copy_mu);
     std::vector<PendingRb> ready;
     {
         std::lock_guard<std::mutex> lk(g_rb_mu);
