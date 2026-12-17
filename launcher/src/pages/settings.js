@@ -71,7 +71,7 @@ const SECTIONS = [
           ['2560x1080', '2560 x 1080 (21:9)'], ['3440x1440', '3440 x 1440 (21:9)'],
           ['3840x1600', '3840 x 1600 (24:10)'], ['5120x1440', 'settings.output.uw5120']],
         hint: 'settings.resolution.hint' },
-      { id: 'ultrawide', type: 'select', label: 'settings.ultrawide.label', sec: 'xc2', key: 'ultrawide', def: 'auto',
+      { id: 'ultrawide', type: 'select', label: 'settings.ultrawide.label', sec: 'xc3', key: 'ultrawide', def: 'auto',
         options: [['auto', 'settings.ultrawide.auto'], ['off', 'settings.ultrawide.off']],
         normalize: (v) => {
           const s = String(v).trim().toLowerCase();
@@ -112,29 +112,9 @@ const SECTIONS = [
   {
     title: 'settings.sec.frameRate', icon: 'gauge', file: 'game',
     fields: [
-      // NOT WIRED FOR XC3 — shown disabled on purpose, see below.
-      //
-      // This writes [xc2] fps, which rewrote XC2's own frame limiter (0 = the console's 30 Hz step, 60 = double the
-      // presents, 120 = quadruple). That rewrite lives in the XC2 boot path; this tree builds xc3ns2 + fefw, so
-      // nothing reads the key and the dropdown changed nothing. Its companions ([xc2] fps_interval, fps_follow,
-      // cutscene_fps) are absent from the tree entirely.
-      //
-      // What actually governs frame rate for the shipped game:
-      //   [xc3] unlocked_fps = 1   (default on) — hooks main+0x10d08 to feed wall-clock dt, 30/60 Hz pacing in cutscenes
-      //   [display] fps_limit      — the host-side cap the real control should write
-      //
-      // Option 2 (keep the frame-rate section useful) means replacing this select with an [display] fps_limit control.
-      // The strings are already written and currently unused: settings.fpsLimit.{label,hint,auto,unit}.
-      { id: 'fps', type: 'select', label: 'settings.fps.label', sec: 'xc2', key: 'fps', def: '60',
-        disabled: true,
-        options: [['0', 'settings.fps.native'], ['60', 'settings.fps.fps60'], ['90', 'settings.fps.fps90'], ['120', 'settings.fps.fps120']],
-        normalize: (v) => {
-          const s = String(v).trim();
-          if (s === '0' || s === '30') return '0';
-          if (s === '90' || s === '120') return s;
-          return '60';
-        },
-        hint: 'settings.fps.notWired' },
+      // The frame rate is not a launcher setting: [display] fps_limit is the host-side cap and the F1 Display page's "Frame limit"
+      // writes it, and what unlocks the game's own 60 Hz step is [xc3] unlocked_fps (default on). The old [xc2] fps select belonged to
+      // the XC2 boot path, which this tree does not build - nothing read it - so it is gone rather than shown disabled.
       { id: 'vsync_cap', type: 'toggle', label: 'settings.vsyncCap.label', sec: 'latency', key: 'vsync_cap', def: '1',
         hint: 'settings.vsyncCap.hint' },
     ],
@@ -259,8 +239,8 @@ export async function render(el, ctx) {
   const dirtyFields = () => all.filter((f) => JSON.stringify(model[f.id]) !== orig[f.id]);
 
   // ----- markup -----
-  // A field with `disabled: true` is drawn but not usable: no file yet, or (for [xc2] fps) wired to
-  // nothing the shipped game reads. Keeping it visible and greyed beats hiding it while it is pending.
+  // A field with `disabled: true` is drawn but not usable: no file yet, or wired to nothing the shipped game reads.
+  // Keeping it visible and greyed beats hiding it while it is pending.
   const dis = (f) => (f.disabled || !exists[f.file] ? 'disabled' : '');
   const CONTROL = {
     select: (f, x) => {

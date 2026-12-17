@@ -60,7 +60,7 @@ pub struct Paths {
     /// engine/, xc2/ and third_party/). Holds the same value as `app`.
     pub repo: PathBuf,
     /// the payload root again, under the name the package layout uses (#92 phase 2). `game_dir` is always the install
-    /// root, which is where xc2_boot.exe, its DLLs, fonts/, upscalers/, shader_cache/, save/ and build/ stay.
+    /// root, which is where xc3_boot.exe, fonts/, upscalers/, shader_cache/, save/ and build/ stay.
     pub app: PathBuf,
     pub exefs: PathBuf,
     pub romfs: PathBuf,
@@ -340,7 +340,7 @@ impl Default for ManifestGate {
 }
 
 type FileStamp = (Option<std::time::SystemTime>, u64);
-type ManifestCacheKey = (PathBuf, PathBuf, FileStamp, FileStamp, FileStamp, FileStamp, FileStamp, FileStamp);
+type ManifestCacheKey = (PathBuf, PathBuf, FileStamp, FileStamp, FileStamp, FileStamp);
 static MANIFEST_GATE_CACHE: Mutex<Option<(ManifestCacheKey, ManifestGate)>> = Mutex::new(None);
 
 pub fn invalidate_manifest_cache() {
@@ -357,9 +357,7 @@ fn manifest_cache_key(repo: &Path, game_dir: &Path) -> ManifestCacheKey {
         game_dir.to_path_buf(),
         quick_stamp(&game_dir.join("build").join("install-manifest.json")),
         quick_stamp(&game_dir.join("setup").join("status.json")),
-        quick_stamp(&game_dir.join("xc2_boot.exe")),
-        quick_stamp(&repo.join("runtime").join("xc2_rt.dll")),
-        quick_stamp(&game_dir.join("xc2_rt.dll")),
+        quick_stamp(&game_dir.join(if cfg!(windows) { "xc3_boot.exe" } else { "xc3_boot" })),
         quick_stamp(&repo.join("tools").join("spirv_harness")),
     )
 }
@@ -1249,7 +1247,7 @@ mod tests {
         assert!(stale.reason.contains("xc2_rt.dll"));
         assert!(parse_manifest_gate_json("not json").is_none());
 
-        // Package install whose status.json says "done" but xc2_boot.exe is missing must fail complete() and mark link+done todo.
+        // Package install whose status.json says "done" but the boot executable is missing must fail complete() and mark link+done todo.
         let root = std::env::temp_dir().join(format!("xc2-gate-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let setup_dir = root.join("setup");
@@ -1269,7 +1267,7 @@ mod tests {
             package: Some(root.join("tools")),
         };
         invalidate_manifest_cache();
-        assert!(!complete(&p), "missing xc2_boot.exe must fail complete()");
+        assert!(!complete(&p), "missing xc3_boot must fail complete()");
         let st = steps(&p, None);
         assert_eq!(st.iter().find(|s| s.id == "link").unwrap().state, "todo");
         assert_eq!(st.iter().find(|s| s.id == "done").unwrap().state, "todo");

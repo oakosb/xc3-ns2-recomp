@@ -89,7 +89,7 @@ pub fn apply(dir: &Path, edits: &[Edit]) -> Result<(), String> {
             ini.set(&e.section, &e.key, &e.value);
             // "Resolution" also has to size the window. [am] resolution is only what the console reports to the game
             // (am.cpp), while the window is created before any settings file is read, from [gfx] window_width/height
-            // (xc2_boot.cpp). Measured 2026-11-18: with [am] alone the window stayed 1280x720.
+            // (xc3_boot.cpp / gfx::platform). Measured 2026-11-18: with [am] alone the window stayed 1280x720.
             if which == "game" && e.section == "am" && e.key == "resolution" {
                 let v = e.value.trim();
                 let (w, h) = match v.split_once(['x', 'X']) {
@@ -102,7 +102,7 @@ pub fn apply(dir: &Path, edits: &[Edit]) -> Result<(), String> {
                         ini.set("gfx", "window_height", &h.to_string());
                     }
                     _ => {
-                        // Empty (auto) or unparsable: 0 means "the display's own size" to the runtime (xc2_boot.cpp),
+                        // Empty (auto) or unparsable: 0 means "the display's own size" to the runtime (gfx::platform),
                         // which is what the picture wants: the game composes at 2160p docked whatever the window is, so a
                         // fixed 1280x720 window here presented that composite at 720p (HANDOVER 220).
                         ini.set("gfx", "window_width", "0");
@@ -220,7 +220,6 @@ pub fn ensure_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
         ini.set("upscale", "render_quality", "native");
         ini.set("upscale", "lock_render_size", "1");
         ini.set("hdr", "mode", "auto");
-        ini.set("xc2", "fps", "60");
     }
     if changed {
         write_atomic(&path, &ini.to_text())?;
@@ -309,7 +308,6 @@ mod tests {
         assert_eq!(ini.get("dlss", "frame_gen").as_deref(), Some("0"));
         assert_eq!(ini.get("upscale", "render_quality").as_deref(), Some("native"));
         assert_eq!(ini.get("upscale", "lock_render_size").as_deref(), Some("1"));
-        assert_eq!(ini.get("xc2", "fps").as_deref(), Some("60"));
         assert_eq!(ini.get("system", "language").as_deref(), Some("auto"));
     }
 }
