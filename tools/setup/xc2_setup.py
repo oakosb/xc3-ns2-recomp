@@ -2325,7 +2325,7 @@ def step_shaders_package(r, repo, install, py, jobs):
     programs = spirv.parent / "programs.bin"
     tsv = install / "build" / "shader-cache" / "files.tsv"
     ard = archive_file(install / "romfs")
-    if not programs.is_file() and ard.is_file() and tsv.is_file():
+    if not programs.is_file() and ard is not None and ard.is_file() and tsv.is_file():
         ext_tool = first_file(repo / "tools" / "shader" / "cache" / "extract_embedded.py",
                               repo / "tools" / "shader-cache" / "extract_embedded.py")
         if ext_tool.is_file():

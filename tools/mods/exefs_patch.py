@@ -484,6 +484,25 @@ def patch_nso_bytes(nso_bytes: bytes, records: list[tuple[int, bytes]], mod_name
                 placed = True
                 break
         if not placed:
+            # A code cave may use the page padding after a segment. The segment is mapped page-rounded on hardware, so the
+            # bytes between its declared size and the end of its page are inside the mapping, and hand-written patches use
+            # them (the Unburger re-translation's IPS). The patch still may not reach the next segment. Taken from
+            # MorpheusCode117/xc3-ns2-recomp (GPL-3.0-or-later).
+            starts = sorted(s[0] for s in segs)
+            for seg in segs:
+                moff, dsize, buf = seg
+                page_end = (moff + dsize + 0xFFF) & ~0xFFF
+                nxt = min((s for s in starts if s > moff), default=page_end)
+                limit = min(nxt, page_end)
+                if moff <= mem_off and end_off <= limit:
+                    if end_off > moff + dsize:
+                        buf.extend(b"\0" * (end_off - moff - dsize))
+                        seg[1] = end_off - moff
+                    rel = mem_off - moff
+                    buf[rel : rel + len(payload)] = payload
+                    placed = True
+                    break
+        if not placed:
             raise ValueError(f"{mod_name}: patch [0x{nso_off:x}..0x{nso_off + len(payload):x}) does not fit any NSO segment")
 
     # Rebuild uncompressed NSO0 (clear LZ4 flags bits 0..2, keep segment hash check flags bits 3..5 + updated digests).

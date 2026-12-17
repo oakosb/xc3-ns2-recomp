@@ -529,6 +529,30 @@ project installs.
 
 ### Wave C — compliance and process (highest value per hour, no code risk)
 
+**Status 2026-12-17: done.**
+
+* **C1** — `tools/ci/check_no_game_data.py` replaces the extension regex: names, folders, sizes and the first bytes of
+  every tracked file (a renamed dump is caught), with `tools/ci/game_data_allow.txt` as the documented escape hatch and
+  9 unit tests pinning the rules. CI runs it on the tree; both release package jobs run it against the assembled payload
+  before it is archived, and `publish` runs it against the tree before a release goes out. The largest legitimate
+  tracked file is the bundled CJK font (16.5 MB), so the repo cap is 24 MB; nothing needed an allowlist entry.
+* **C2** — CI now has `guards`, `python-tests`, `launcher-tests` and a `runtime-build` compile gate, plus `runtime-tests`
+  (informational until a runner baseline exists) driven by `tools/ci/ctest_gate.py`, which allows a documented
+  known-failure list and re-runs an unexpected failure once so a timing-sensitive group cannot redden a PR. `build.sh`
+  gained `CTEST_ARGS` so CI can build without running. **Running the tooling suite for the first time found two rotted
+  tests**, which is the point of the item: `test_setup_link_stamp` exposed a `None` dereference in the legacy XC2 setup's
+  shader step, and `test_party_logic` compiled a `xc2/tests/*.cpp` file from a tree this repository does not have (it
+  is deleted). The suite is green: 128 tests, 3 skipped.
+* **C3** — `tools/tests/test_shader_extract.py` builds a synthetic HCPS/SLCT container and pins that every block keeps its
+  own code and stage and that the padding between blocks is never taken for code, plus the zstd payload round trip.
+* **C4** — a code cave may grow a segment into its page padding (the Unburger re-translation's IPS does) but still may
+  not reach the next segment; 4 tests in `tools/tests/test_exefs_patch_caves.py`, one of which keeps the plain
+  in-segment path unchanged.
+
+Found on the way: `gfx_platform.gamepad_hotplug_virtual_pad` asserts that no gamepad is connected at start, so it fails
+on any machine with a controller plugged in (an 8BitDo Ultimate 2C here). It is in the known-failure list with that
+reason; CI runners have no pads, so it passes there.
+
 | # | Item | Why | Cost | Source |
 |---|---|---|---|---|
 | C1 | Game-data guard over `git ls-files` (magic bytes + size + folder + allowlist), wired into CI, plus a guard in `release.yml` before packaging | Today: a filename regex in one workflow, `check_invariants.py` never runs in CI, and nothing stops a renamed dump from being packaged. A GPL project that must never ship Nintendo data should not rely on a regex | S–M | §4 [agent] |
