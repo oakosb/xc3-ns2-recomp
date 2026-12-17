@@ -160,6 +160,11 @@ public:
     bool evaluate(VkCommandBuffer cb, const TemporalFrame& f) override {
         Sl& s = sl_state();
         if (failed_) return false;
+        // A size that no mode's range holds: NGX answers 0 x 0 and fails every frame with 0xbad00005 while the picture stays frozen.
+        // Leave the frame to the built-in upscaler until the game's render size is back in range (their #47).
+        if (unsupported_ && f.render.width == unsupported_in_.width && f.render.height == unsupported_in_.height &&
+            f.out.width == unsupported_out_.width && f.out.height == unsupported_out_.height)
+            return false;
         // DLSS-G consumes viewport 0 at present; keep SR tags/constants separate.
         const sl::ViewportHandle vp(framegen_dlss() ? 1u : 0u);
         sl::FrameToken* frame = static_cast<sl::FrameToken*>(sl_frame_token());
@@ -179,7 +184,8 @@ public:
             sl::DLSSMode m = sl::DLSSMode::eDLAA;
             Range rg{f.out.width, f.out.height, f.out.width, f.out.height};
             const double r = static_cast<double>(f.out.width) / static_cast<double>(f.render.width);
-            if (!dlaa_ && r >= 1.01) {
+            const bool searched = !dlaa_ && r >= 1.01;
+            if (searched) {
                 static constexpr struct { sl::DLSSMode m; double scale; } kModes[] = {
                     {sl::DLSSMode::eUltraQuality, 1.3}, {sl::DLSSMode::eMaxQuality, 1.5}, {sl::DLSSMode::eBalanced, 1.0 / 0.58},
                     {sl::DLSSMode::eMaxPerformance, 2.0}, {sl::DLSSMode::eUltraPerformance, 3.0}};
@@ -198,6 +204,20 @@ public:
                     }
                 }
             }
+            // Dynamic resolution went below the smallest size every mode accepts (e.g. 1782x1002 at 4K): hand the frame to the built-in
+            // upscaler. Without this the nearest mode is evaluated anyway, NGX rejects it, and the picture stays frozen until a menu
+            // changes the size.
+            if (searched && !in_range(rg, f.render)) {
+                if (!unsupported_)
+                    NXLOG_W(kTag,
+                            "%s: input %ux%u is outside every mode's range for %ux%u (nearest %s: %ux%u .. %ux%u): the built-in upscaler runs "
+                            "until it is back in range",
+                            name(), f.render.width, f.render.height, f.out.width, f.out.height, mode_name(m), rg.min_w, rg.min_h, rg.max_w, rg.max_h);
+                unsupported_ = true;
+                unsupported_in_ = f.render;
+                unsupported_out_ = f.out;
+                return false;
+            }
             if ((m != last_mode_ || !same_out || f.ldr != last_ldr_) && s.set_options(vp, options(m, f.out, f.ldr)) != sl::Result::eOk) return fail("slDLSSSetOptions");
             if (m != last_mode_ || !same_out || f.ldr != last_ldr_)
                 NXLOG_I(kTag, "%s: mode %s, %ux%u -> %ux%u (input range %ux%u .. %ux%u), model preset %s, ldr %d", name(), mode_name(m), f.render.width,
@@ -209,6 +229,7 @@ public:
             last_out_ = f.out;
             range_ = rg;
         }
+        unsupported_ = false;
         sl::Constants c;
         c.cameraViewToClip = mat(f.view_to_clip);
         c.clipToCameraView = mat(f.clip_to_view);
@@ -295,6 +316,9 @@ private:
     }
     gfx::Device* dev_;
     bool dlaa_ = false, failed_ = false, last_ldr_ = false;
+    // the last render/output size pair that no DLSS mode's range held (see evaluate): the frame goes to the built-in upscaler then
+    bool unsupported_ = false;
+    VkExtent2D unsupported_in_ = {}, unsupported_out_ = {};
     sl::DLSSMode last_mode_ = sl::DLSSMode::eCount;
     uint32_t preset_epoch_ = 0;
     VkExtent2D last_out_ = {};

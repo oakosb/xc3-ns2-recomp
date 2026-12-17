@@ -266,7 +266,8 @@ struct G {
     // key_labels_pub lets a per-frame caller skip the lock while the bindings have not changed.
     uint64_t key_labels_epoch = ~0ull;
     std::atomic<uint64_t> key_labels_pub{0};
-    char key_labels[12][16] = {};
+    // 12 buttons (A, B, X, Y, minus, plus, L, R, ZL, ZR and the two ZL/ZR copies) then the four axis prompts (12..15).
+    char key_labels[16][16] = {};
     int last_pad_kind = 0;
     uint64_t settings_epoch = 1;
 
@@ -434,7 +435,8 @@ Game3dSettings hydrate_game3d_from_config() {
         r.out_res = ores;
     }
     {
-        std::string uw = config_get_str("xc2", "ultrawide", "auto");
+        // [xc3] ultrawide is the documented key; [xc2] is the legacy section an older F1 page wrote to, and is still read.
+        std::string uw = config_get_str("xc3", "ultrawide", config_get_str("xc2", "ultrawide", "auto").c_str());
         for (char& c : uw) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         r.ultrawide = (uw == "off" || uw == "0" || uw == "false") ? "off" : "auto";
     }
@@ -485,7 +487,7 @@ void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3
     }
     if (g3d.ultrawide != old_g.ultrawide) {
         std::string err;
-        if (!config_write("xc2", "ultrawide", g3d.ultrawide, &err)) NXLOG_W(kTag, "cannot persist [xc2] ultrawide to nxrt.ini: %s", err.c_str());
+        if (!config_write("xc3", "ultrawide", g3d.ultrawide, &err)) NXLOG_W(kTag, "cannot persist [xc3] ultrawide to nxrt.ini: %s", err.c_str());
         else NXLOG_I(kTag, "ultrawide -> %s saved to nxrt.ini (takes effect on restart)", g3d.ultrawide.c_str());
     }
     // The mode is stored as intent: the runtime derives the scales and the lock from it and [am] resolution at start-up
@@ -1886,6 +1888,7 @@ PromptKeyLabels live_prompt_key_labels() {
             }
         }
     }
+    static_assert(sizeof st.key_labels == sizeof out.label, "the key labels must fill the published block exactly");
     std::memcpy(out.label, st.key_labels, sizeof out.label);
     st.key_labels_pub.store(out.epoch, std::memory_order_release);
     return out;

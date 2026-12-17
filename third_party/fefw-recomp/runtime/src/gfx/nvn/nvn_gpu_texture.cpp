@@ -970,7 +970,10 @@ namespace {
 float attachment_scale(const Texture& t) {
     const float scene = render_scale_now(), out = output_scale_now();
     static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
-    static const int min_w = static_cast<int>(nxrt::config_get_int("gfx", "render_scale_min_width", 0));
+    // 330 by default: XC3's 320x180 ambient-occlusion masks and the smaller bloom textures are not screen-aspect scene targets, and
+    // scaling them (1.5x at a 1080p output in Quality) puts fine lines on rock and distant ground - seen on an RX 9070 XT and on
+    // NVIDIA (their #44). Textures 640 wide and more still scale, which is what the scene and the post chain need.
+    static const int min_w = static_cast<int>(nxrt::config_get_int("gfx", "render_scale_min_width", 330));
     const QualityScales& qs = quality_scales();
     const TextureBuilderInfo& b = t.b;
     // A selected scene size can also be the guest's output size, such as 1080p at 4K Performance.

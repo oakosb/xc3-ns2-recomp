@@ -1941,7 +1941,9 @@ bool install_video_codec_hle() {
         // 4 was the default and is enough for the 1080p films; the retail build's 4K AV1 openings want more, and above 8 a
     // single 3840x2160 frame stops splitting usefully. Half the cores, at least 4, at most 8.
     const int64_t def_threads = std::min<int64_t>(8, std::max<int64_t>(4, static_cast<int64_t>(std::thread::hardware_concurrency()) / 2));
-    g_threads = static_cast<int>(std::clamp<int64_t>(config_get_int("media", "video_decoder_threads", def_threads), 1, 16));
+    // 0 means "half the cores" as documented, not one thread: only explicit values are clamped to 1..16.
+    const int64_t want_threads = config_get_int("media", "video_decoder_threads", def_threads);
+    g_threads = static_cast<int>(std::clamp<int64_t>(want_threads > 0 ? want_threads : def_threads, 1, 16));
     g_hwdec = config_get_bool("media", "hwdec", true);
     g_nvdec = config_get_bool("media", "hwdec_nvdec", false);
     // ffdec_prewarm() is deferred to worker_loop when the first movie decoder is created: running av_hwdevice_ctx_create(VULKAN)
