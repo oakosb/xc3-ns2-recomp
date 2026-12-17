@@ -97,6 +97,28 @@ jobs:
             libvulkan-dev mesa-vulkan-drivers libvpx-dev libvorbis-dev libogg-dev libdav1d-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev \
             libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev
+      - name: Bootstrap & patch nxrecomp
+        # The runtime's headers include <nxrecomp/ctx.h>; that tree is gitignored (upstream rewrote its history, so it comes
+        # from the pinned tarball the release workflow uses).
+        run: |
+          set -euo pipefail
+          mkdir -p third_party/nxrecomp
+          curl -sSL --fail --retry 3 \
+            https://github.com/weile10000/xc2-ns2-recomp/releases/download/v0.1.0/nxrecomp-e7a5a54-xc2.tar.gz \
+            -o /tmp/nxrecomp.tar.gz
+          tar -xzf /tmp/nxrecomp.tar.gz -C third_party/nxrecomp --strip-components=1
+          rm -f /tmp/nxrecomp.tar.gz
+          for p in tools/lifter/patches/*.patch; do
+            if patch -d third_party/nxrecomp -p1 --forward --dry-run < "$p" >/dev/null 2>&1; then
+              echo "Applying $p"
+              patch -d third_party/nxrecomp -p1 --forward < "$p"
+            else
+              echo "Already applied (skipping): $p"
+            fi
+          done
+          mkdir -p third_party/nxrecomp/recomp/games/xc3ns2
+          cp -f xc3/recomp/xc3ns2/config.py third_party/nxrecomp/recomp/games/xc3ns2/config.py
+
       - name: Fetch pinned dependency sources
         run: |
           set -euo pipefail
@@ -147,6 +169,28 @@ jobs:
             libvulkan-dev mesa-vulkan-drivers libvpx-dev libvorbis-dev libogg-dev libdav1d-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev \
             libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev
+      - name: Bootstrap & patch nxrecomp
+        # The runtime's headers include <nxrecomp/ctx.h>; that tree is gitignored (upstream rewrote its history, so it comes
+        # from the pinned tarball the release workflow uses).
+        run: |
+          set -euo pipefail
+          mkdir -p third_party/nxrecomp
+          curl -sSL --fail --retry 3 \
+            https://github.com/weile10000/xc2-ns2-recomp/releases/download/v0.1.0/nxrecomp-e7a5a54-xc2.tar.gz \
+            -o /tmp/nxrecomp.tar.gz
+          tar -xzf /tmp/nxrecomp.tar.gz -C third_party/nxrecomp --strip-components=1
+          rm -f /tmp/nxrecomp.tar.gz
+          for p in tools/lifter/patches/*.patch; do
+            if patch -d third_party/nxrecomp -p1 --forward --dry-run < "$p" >/dev/null 2>&1; then
+              echo "Applying $p"
+              patch -d third_party/nxrecomp -p1 --forward < "$p"
+            else
+              echo "Already applied (skipping): $p"
+            fi
+          done
+          mkdir -p third_party/nxrecomp/recomp/games/xc3ns2
+          cp -f xc3/recomp/xc3ns2/config.py third_party/nxrecomp/recomp/games/xc3ns2/config.py
+
       - name: Fetch pinned dependency sources
         run: |
           set -euo pipefail
