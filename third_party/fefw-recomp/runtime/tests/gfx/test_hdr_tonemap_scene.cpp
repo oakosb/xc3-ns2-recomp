@@ -4,6 +4,7 @@
 // skip when it is not set.
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -79,7 +80,60 @@ bool tone_map(std::vector<uint32_t>& in, const char* name = kToneMap) {
     return load_words(d / name, in);
 }
 
+// The runtime rewrites FMin/FMax/FClamp to NMin/NMax/NClamp on every module it loads (nvn_shaders.cpp, fix_glsl_nan_minmax:
+// Maxwell returns the non-NaN operand). A matcher that only accepts the F forms therefore matches the translated cache and
+// never matches at run time, which is what kept the HDR scene from being patched. This mirrors that rewrite so the test can
+// prove a matcher survives it.
+void rewrite_nan_minmax(std::vector<uint32_t>& w) {
+    uint32_t glsl = 0;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t len = w[i] >> 16, op = w[i] & 0xffffu;
+        if (len == 0 || i + len > w.size()) return;
+        if (op == 11u && len >= 3 && std::memcmp(&w[i + 2], "GLSL.std.450", 13) == 0) glsl = w[i + 1];
+        else if (op == 12u && len >= 5 && glsl && w[i + 3] == glsl) {
+            if (w[i + 4] == 37u) w[i + 4] = 79u;
+            else if (w[i + 4] == 40u) w[i + 4] = 80u;
+            else if (w[i + 4] == 43u) w[i + 4] = 81u;
+        }
+        i += len;
+    }
+}
+
+// Xenoblade Chronicles 3 (Switch 2 Edition) 3.0.0's scene tone map, from NXTEST_XC3_SPIRV (that tree's shader_cache/spirv).
+const char* kNs2ToneMap = "00c06f6077aeb1be.spv";
+
+fs::path spv_dir_xc3() {
+    const char* d = std::getenv("NXTEST_XC3_SPIRV");
+    return d && *d ? fs::path(d) : fs::path();
+}
+
 }  // namespace
+
+// The runtime hands the matcher the rewritten module, so it has to match both forms. Before the fix this case failed for the
+// C++ reason and, in the game, the HDR scene ran with the game's own 8-bit tone map (a black picture when the scene was forced).
+NXTEST(ns2_tone_map_matches_with_the_runtime_minmax_rewrite) {
+    const fs::path d = spv_dir_xc3();
+    std::error_code ec;
+    if (d.empty() || !fs::is_regular_file(d / kNs2ToneMap, ec)) {
+        nxtest::skip("NXTEST_XC3_SPIRV not set or the NS2 tone map is not in it");
+        return;
+    }
+    std::vector<uint32_t> in, out, rewritten;
+    if (!load_words(d / kNs2ToneMap, in)) {
+        nxtest::skip("the NS2 tone map could not be read");
+        return;
+    }
+    CHECK(hdr::spirv_hdr_tonemap_scene(in, out));   // the translated cache's F forms
+    rewritten = in;
+    rewrite_nan_minmax(rewritten);
+    CHECK(rewritten != in);
+    CHECK_EQ(count_op(rewritten, 12, 81), 3);        // the three clamps the matcher follows, now NClamp
+    CHECK_EQ(count_op(rewritten, 12, 43), 0);
+    std::vector<uint32_t> out2;
+    CHECK(hdr::spirv_hdr_tonemap_scene(rewritten, out2));   // what the runtime actually sees
+    CHECK_EQ(out2.size(), out.size());
+    printf("hdr_tonemap_scene: NS2 tone map matches before (%zu words) and after (%zu words) the NaN clamp rewrite\n", in.size(), rewritten.size());
+}
 
 NXTEST(patches_both_tone_maps_into_valid_modules) {
     for (const char* name : kAll) {

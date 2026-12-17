@@ -15,6 +15,7 @@ enum : uint32_t {
     kOpStore = 62, kOpAccessChain = 65, kOpDecorate = 71, kOpCompositeConstruct = 80, kOpImageSampleImplicitLod = 87, kOpFSub = 131,
     kOpFMul = 133, kOpFDiv = 136, kOpCompositeExtract = 81, kOpLabel = 248, kOpReturn = 253,
     kGlslPow = 26, kGlslExp2 = 29, kGlslLog2 = 30, kGlslFMax = 40, kGlslFClamp = 43, kGlslFma = 50,
+    kGlslNClamp = 81,   // the runtime's FClamp/NClamp rewrite, see below
     kExecFragment = 4, kDim3D = 2, kDecLocation = 30, kScOutput = 3, kScPrivate = 6,
 };
 
@@ -96,6 +97,13 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
         const Inst* d = get(resolve(id));
         return d && d->op == kOpExtInst && d->len == len && in[d->pos + 3] == glsl && in[d->pos + 4] == fn ? d : nullptr;
     };
+    // The same, for an instruction the runtime may have rewritten: loading a module rewrites GLSL.std.450 FMin/FMax/FClamp to
+    // NMin/NMax/NClamp (nvn_shaders.cpp, fix_glsl_nan_minmax - Maxwell returns the non-NaN operand, and the N forms say so).
+    // The translated cache holds the F form, the modules this matcher sees at run time hold the N form, so both must match.
+    auto glsl_op_any = [&](uint32_t id, uint32_t fn_f, uint32_t fn_n, uint32_t len) -> const Inst* {
+        const Inst* d = get(resolve(id));
+        return d && d->op == kOpExtInst && d->len == len && in[d->pos + 3] == glsl && (in[d->pos + 4] == fn_f || in[d->pos + 4] == fn_n) ? d : nullptr;
+    };
 
     // two coordinates built from the same three values (each read back through its variable)
     auto same_coord = [&](uint32_t a, uint32_t b) {
@@ -142,7 +150,7 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
         const Inst* lg = glsl_op(in[ml->pos + 3], kGlslLog2, 6);
         const uint32_t e = lg ? in[ml->pos + 4] : in[ml->pos + 3];
         if (!lg) lg = glsl_op(in[ml->pos + 4], kGlslLog2, 6);
-        const Inst* cl = lg ? glsl_op(in[lg->pos + 5], kGlslFClamp, 8) : nullptr;
+        const Inst* cl = lg ? glsl_op_any(in[lg->pos + 5], kGlslFClamp, kGlslNClamp, 8) : nullptr;
         if (!cl || in[cl->pos + 6] != c0 || in[cl->pos + 7] != c1) return false;
         const Inst* x = get(resolve(in[cl->pos + 5]));
         if (!x || x->op != kOpFMul) return false;
