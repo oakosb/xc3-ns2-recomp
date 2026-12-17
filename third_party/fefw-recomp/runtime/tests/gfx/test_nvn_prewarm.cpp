@@ -332,16 +332,19 @@ NXTEST(cache_saved_while_running) {
     app.shutdown();
 }
 
-// should_save_pipeline_cache policy (#49 Intel igvk64 vkGetPipelineCacheData guard).
+// should_save_pipeline_cache policy. Intel used to be excluded here (#49: igvk64 vkGetPipelineCacheData), which made the
+// persisted cache disposable - every launch started cold while prepare.state still said complete - so the exclusion is gone
+// and an explicit off is the escape hatch for a machine that still hits #49.
 NXTEST(pipeline_cache_save_policy) {
-    CHECK(!gpu::should_save_pipeline_cache("auto", 0x8086u));
-    CHECK(!gpu::should_save_pipeline_cache("", 0x8086u));
+    CHECK(gpu::should_save_pipeline_cache("auto", 0x8086u));
+    CHECK(gpu::should_save_pipeline_cache("", 0x8086u));
     CHECK(gpu::should_save_pipeline_cache("auto", 0x1002u));
     CHECK(gpu::should_save_pipeline_cache("auto", 0x10DEu));
     CHECK(gpu::should_save_pipeline_cache("true", 0x8086u));
     CHECK(gpu::should_save_pipeline_cache("1", 0x8086u));
     CHECK(!gpu::should_save_pipeline_cache("false", 0x1002u));
     CHECK(!gpu::should_save_pipeline_cache("0", 0x10DEu));
+    CHECK(!gpu::should_save_pipeline_cache("off", 0x8086u));   // the #49 escape hatch on Intel too
 }
 
 // Runtime GPL cache handle is distinct from the persisted cache handle, and [nvn] pipeline_cache_save = 0 skips disk writes on real Vulkan.

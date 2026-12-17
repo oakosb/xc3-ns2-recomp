@@ -202,12 +202,7 @@ void ensure_cache() {
     const uint32_t vendor_id = device().gpu().vendor_id;
     const bool save_on = should_save_pipeline_cache(norm_save, vendor_id);
     g_cache_save_on.store(save_on, std::memory_order_relaxed);
-    if (!g_cache_path.empty() && !save_on) {
-        if (!is_explicit_save_off(norm_save) && vendor_id == 0x8086u)
-            NXLOG_I(kTag, "pipeline cache disk save off by default on Intel GPU (vendor 0x8086, #49 workaround; set [nvn] pipeline_cache_save = true to override)");
-        else
-            NXLOG_I(kTag, "pipeline cache disk save off ([nvn] pipeline_cache_save = %s)", raw_save.c_str());
-    }
+    if (!g_cache_path.empty() && !save_on) NXLOG_I(kTag, "pipeline cache disk save off ([nvn] pipeline_cache_save = %s)", raw_save.c_str());
     std::vector<char> data;
     if (!g_cache_path.empty()) {
         if (FILE* f = std::fopen(g_cache_path.c_str(), "rb")) {          // one read: the file can be hundreds of MB after a shader preparation
