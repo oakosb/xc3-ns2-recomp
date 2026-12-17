@@ -134,5 +134,9 @@ bool spirv_scale_frag_image_atomic(const std::vector<uint32_t>& in, std::vector<
 // Propagates `flag = pred` at the end of the case body and guards the default block on `if (flag)`.
 // Ported from the sibling project MorpheusCode117/xc3-ns2-recomp (df19901, PR #27, KazimeirzOdnowiciel).
 bool spirv_fix_switch_fallthrough(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+// Drops the debug instructions (OpSource/OpName/OpMemberName/OpString/OpLine/OpNoLine/OpModuleProcessed):
+// they carry no semantics for the driver, and Intel's IGC faults in its SPIR-V compiler on some modules that
+// carry them (IGCIT #551 class: a read at a garbage address during vkCreateShaderModule).
+bool spirv_strip_debug(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 
 }  // namespace nxrt::nvn::be::gpu

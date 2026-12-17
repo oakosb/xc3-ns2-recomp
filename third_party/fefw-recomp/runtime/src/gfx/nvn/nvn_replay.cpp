@@ -2320,7 +2320,15 @@ Texture* feedback_clone(Texture* t, const FormatInfo* override_fmt = nullptr) {
         static uint32_t next_id = 0x7f000000;
         n->id = next_id++;
     }
-    return tex_gpu_scaled(c.get(), tex_scale(t)) ? c.get() : nullptr;
+    if (!tex_gpu_scaled(c.get(), tex_scale(t))) return nullptr;
+    // A colour target promoted to float16 for native HDR (the window under [hdr] keep_highlights) needs a float16 copy too:
+    // feedback_prepare copies with vkCmdCopyImage, which requires both images to have the same format, and an 8-bit copy of a
+    // float16 target is an instant VK_ERROR_DEVICE_LOST (XC3's X Menu samples its own promoted target). Ported from
+    // MorpheusCode117/xc3-ns2-recomp (GPL-3.0-or-later, b8ca749).
+    if (!override_fmt && tex_vk_format(t) == VK_FORMAT_R16G16B16A16_SFLOAT && tex_vk_format(c.get()) != VK_FORMAT_R16G16B16A16_SFLOAT) {
+        if (!F || !tex_promote_float(c.get(), *F, "feedback clone")) return nullptr;
+    }
+    return c.get();
 }
 
 void feedback_prepare(const ProgLayout& pl) {
@@ -2445,6 +2453,9 @@ void feedback_prepare(const ProgLayout& pl) {
         }
         Texture* c = feedback_clone(r.tex);
         if (!c) continue;
+        // vkCmdCopyImage further down needs the two images in one format: a clone that could not follow a promoted float16
+        // target is not usable, and the draw reads the attachment itself instead.
+        if (tex_vk_format(r.tex) != tex_vk_format(c)) continue;
         // [nvn] fb_reuse (default 1): consecutive self-sampling draws (e.g. 96 ground decals sampling G-buffer t286/t288)
         // in the same render-target set without an intervening barrier, clear, copy, dispatch or non-feedback write reuse
         // the snapshot taken before the first draw — matching console texture-cache semantics and avoiding ~96 full-screen
@@ -2557,6 +2568,7 @@ void vol3d_prepare(const ProgLayout& pl) {
             e.copied = UINT64_MAX;
         }
         if (!tex_gpu_scaled(c.get(), tex_scale(r.tex))) continue;
+        if (tex_vk_format(r.tex) != tex_vk_format(c.get())) continue;   // the strict copy below needs one format (a promoted HDR source)
         const uint64_t serial = F ? F->serial : 0;
         if (e.copied != serial || r.tex->cpu_dirty.load()) {
             out_texture_read(r.tex);

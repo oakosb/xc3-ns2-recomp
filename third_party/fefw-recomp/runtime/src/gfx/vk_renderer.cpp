@@ -336,6 +336,11 @@ struct Renderer::Impl {
                     if (f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT && (f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32)) o10 = true;
                     if (f.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT && f.format == VK_FORMAT_R16G16B16A16_SFLOAT) osc = true;
                 }
+                {   // TEMP HDR DIAGNOSTIC
+                    std::string list;
+                    for (auto& f : fmts) { char b[64]; std::snprintf(b, sizeof b, " (%d,%d)", static_cast<int>(f.format), static_cast<int>(f.colorSpace)); list += b; }
+                    NXLOG_I(kTag, "HDR diag: swapchain_colorspace ext %d, %u surface formats:%s", dev->features().swapchain_colorspace ? 1 : 0, n, list.c_str());
+                }
                 extras::query_display_hdr(platform::native_hwnd(), &di);
                 NXLOG_I(kTag, "HDR: surface offers HDR10 %s, scRGB %s; display %s: hdr %s, peak %.0f nits, SDR white %.0f nits (%s)", o10 ? "yes" : "no", osc ? "yes" : "no",
                         di.monitor, di.hdr_enabled ? "on" : "off", di.max_nits, di.sdr_white_nits, di.how);

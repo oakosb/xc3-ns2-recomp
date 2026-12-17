@@ -158,10 +158,14 @@ void main() {
         rgb = vec3(rgb.r < 1.0 ? d.r : rgb.r, rgb.g < 1.0 ? d.g : rgb.g, rgb.b < 1.0 ? d.b : rgb.b);   // highlights above white as they are
     }
     if (adjust && mode >= 2) rgb = pow(picture(pow(max(rgb, vec3(0.0)), vec3(1.0 / 2.2))), vec3(2.2));   // HDR: on a 2.2 power curve
+    vec3 rgb_pre = rgb;
     if (enc && !clip && mode >= 2 && pat == 0) rgb = fit_highlights(rgb, pc.hx.y);   // the game's own highlights, fitted to the display
     // Display-referred 8-bit game output is clamped to [0,1] (= [0, paper white]). When highlight expansion is requested,
     // keep shadows/midtones at 1:1 paper white and lift upper highlights smoothly toward peak_ratio * paper_white.
-    if (pat == 0 && mode >= 2 && (pc.src.w > 1.001 || abs(pc.ui.x - 1.0) > 0.001)) {
+    // On a float16 window with scene highlights (enc && !clip), UI draws into the promoted float16 target are no longer
+    // ROP-clamped to 1.0 (additive/emissive HUD elements can reach 500+ nits); clamp UI-changed pixels back to paper white
+    // (or the underlying scene highlight if brighter) so only true 3D scene highlights exceed paper white.
+    if (pat == 0 && mode >= 2 && ((enc && !clip) || pc.src.w > 1.001 || abs(pc.ui.x - 1.0) > 0.001)) {
         rgb = max(rgb, vec3(0.0));
         float gain = 1.0;
         if (pc.src.w > 1.001) {
@@ -177,7 +181,13 @@ void main() {
         if (enc) { fin = clip ? srgb_eotf(fin) : decode_ext(fin); scn = clip ? srgb_eotf(scn) : decode_ext(scn); }
         vec3 d = abs(pow(fin, vec3(1.0 / 2.2)) - pow(scn, vec3(1.0 / 2.2)));
         float ui = smoothstep(0.008, 0.04, max(d.r, max(d.g, d.b)));
-        rgb *= mix(gain, pc.ui.x, ui);
+        if (enc && !clip) {
+            vec3 scn_fit = fit_highlights(scn, pc.hx.y);
+            vec3 rgb_ui = min(max(rgb_pre, vec3(0.0)), max(scn_fit, vec3(1.0))) * pc.ui.x;
+            rgb = mix(rgb, rgb_ui, ui);
+        } else {
+            rgb *= mix(gain, pc.ui.x, ui);
+        }
     }
     vec3 outc;
     if (mode == 1) {

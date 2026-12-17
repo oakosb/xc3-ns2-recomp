@@ -585,6 +585,14 @@ reason; CI runners have no pads, so it passes there.
 | C3 | An HCPS regression test (synthetic SLCT table) | Guards the drift that cost the 17,583 → 28,785 extraction work | S | §4 [agent] |
 | C4 | Code caves into NSO segment page padding | Their `.text`-growth fix; ours rejects, and our test pins the strictness | S | §4 [agent] |
 
+### The Windows session (2026-12-17, B3 and the PRs)
+
+**B3 is not done: the bundle is ported, the picture is not.** Three things were learned, in this order.
+
+* **Intel Iris Xe cannot do HDR output.** `HDR diag: surface offers HDR10 no, scRGB no` - the instance does have `VK_EXT_swapchain_colorspace` enabled, but Intel's Windows Vulkan driver lists only four SDR surface formats for the window even with Windows HDR on for the monitor. Intel's own forum says `VK_EXT_swapchain_colorspace` is not supported on Iris Xe parts, so this is the driver, not our probe. HDR10 output is untestable on this machine; what can be exercised is the HDR *scene* path shown as SDR.
+* **The pipeline preparation crashes inside Intel's shader compiler.** The Windows runs that crashed after a key file existed faulted at `igc64.dll+0x14d3d10` (a read at a garbage address), called from `igvk64.dll` in a prewarm `vkCreateGraphicsPipelines`; the first, keyless run succeeded, which is the shape of the bug. IGCIT #551 is the same class (null read compiling geometry shaders; Mesa/AMD/NVIDIA are fine). `[nvn] compile_serial` did not help (it still faulted with one thread in the compiler), but **stripping the debug instructions from the modules does**: every cached module carries OpName and 6,758 carry OpMemberName, and the stripped modules compile. That is now `[nvn] spirv_strip_debug` (`auto` = on for Intel on Windows); with it, a full X Menu run and an SDR baseline run complete with the correct picture. This is worth keeping for the port regardless of HDR: on an Intel Windows machine the default was crash-on-second-launch.
+* **The scene path seen so far is not a rendering bug of ours**: the dark world frames were incomplete pictures while the (cold) driver pipeline cache was still compiling; with a warm cache the same shots show the game normally.
+* **What still stops B3:** `hdr_scene_active()` is forced on by `[hdr] mode = native`, but the scene tone-map matcher never matches this build's tone-map shader (the diagnostic rejected every candidate at the 3D-coordinate, Fma or FClamp checks, on 1 or 2 3D samples), so no shader is patched, `hdr_highlights_kept()` stays false, the window is never promoted to float16 and the output pass encodes an 8-bit display-referred window as if it were an HDR scene - which comes out **plain black**. Next step is to identify the real tone-map fragment shader (it is one of the candidates the diagnostic listed) and extend `spirv_hdr_tonemap_scene` to its structure.
 ### Wave D — found while doing the three fixes, not in the original audit
 
 **Status 2026-12-17: D2 done, D1 instrumented.**

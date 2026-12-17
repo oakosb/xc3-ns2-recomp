@@ -132,8 +132,11 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
     uint32_t lut_scale = 0, lut_bias = 0, shaper_exp = 0;
     for (int c = 0; c < 3; ++c) {
         const Inst* f = glsl_op(in[cc->pos + 3 + c], kGlslFma, 8);
+        // XC3 Switch 1 (and XC2) wrap Exp2 in an inner Fma(sel, d, Exp2(...)); XC3 Switch 2 Edition 3.0.0 feeds Exp2 directly into
+        // the LUT Fma. Ported from MorpheusCode117/xc3-ns2-recomp (GPL-3.0-or-later, 2de975f).
         const Inst* inner = f ? glsl_op(in[f->pos + 5], kGlslFma, 8) : nullptr;
-        const Inst* ex = inner ? glsl_op(in[inner->pos + 7], kGlslExp2, 6) : nullptr;
+        const Inst* ex = inner ? glsl_op(in[inner->pos + 7], kGlslExp2, 6)
+                               : (f ? glsl_op(in[f->pos + 5], kGlslExp2, 6) : nullptr);
         const Inst* ml = ex ? get(resolve(in[ex->pos + 5])) : nullptr;
         if (!ml || ml->op != kOpFMul || ml->len != 5) return false;
         const Inst* lg = glsl_op(in[ml->pos + 3], kGlslLog2, 6);

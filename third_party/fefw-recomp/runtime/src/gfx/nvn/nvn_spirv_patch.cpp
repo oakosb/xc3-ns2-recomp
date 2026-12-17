@@ -2085,4 +2085,24 @@ bool spirv_scale_frag_image_atomic(const std::vector<uint32_t>& in, std::vector<
     return true;
 }
 
+// Drops the debug instructions. They are not semantics: no id defined by one is used by code, OpLine/OpNoLine only annotate
+// locations, and the names are strings for tools. Intel's IGC faults inside its SPIR-V compiler on some modules that carry
+// them (IGCIT #551 class), so a normalised module is another chance for the driver.
+bool spirv_strip_debug(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    if (in.size() < 5 || in[0] != 0x07230203u) return false;
+    enum : uint32_t { OpSourceContinued = 2, OpSource = 3, OpSourceExtension = 4, OpName = 5, OpMemberName = 6, OpString = 7, OpLine = 8, OpModuleProcessed = 330, OpNoLine = 317 };
+    out.assign(in.begin(), in.begin() + 5);
+    out.reserve(in.size());
+    bool dropped = false;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16, op = in[i] & 0xffffu;
+        if (len == 0 || i + len > in.size()) return false;
+        const bool debug = op == OpSourceContinued || op == OpSource || op == OpSourceExtension || op == OpName || op == OpMemberName ||
+                           op == OpString || op == OpLine || op == OpNoLine || op == OpModuleProcessed;
+        if (debug) dropped = true;
+        else out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(i), in.begin() + static_cast<std::ptrdiff_t>(i + len));
+        i += len;
+    }
+    return dropped;
+}
 }  // namespace nxrt::nvn::be::gpu

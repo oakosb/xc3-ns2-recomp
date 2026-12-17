@@ -637,6 +637,23 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
         salted.insert(salted.begin() + static_cast<std::ptrdiff_t>(at), ins.begin(), ins.end());
         code = &salted;
     }
+    // [nvn] spirv_strip_debug (auto): drop the debug instructions before the driver sees the module. Intel's IGC compiler
+    // faults inside vkCreateShaderModule on some modules that carry OpName/OpMemberName on Windows (IGCIT #551 class: a read
+    // at a garbage address - it took the prewarm down after a few dozen modules on Iris Xe, driver 32.0.101.7095; the same
+    // modules compile on Mesa, NVIDIA and AMD). auto: on for an Intel device on Windows, off everywhere else.
+    static const bool strip_debug = [] {
+        std::string m = config_get_str("nvn", "spirv_strip_debug", "auto");
+        for (char& c : m) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (m == "1" || m == "on" || m == "true" || m == "yes") return true;
+        if (m == "0" || m == "off" || m == "false" || m == "no") return false;
+#ifdef _WIN32
+        return device().gpu().vendor_id == 0x8086u;   // Intel
+#else
+        return false;
+#endif
+    }();
+    std::vector<uint32_t> without_debug;
+    if (strip_debug && spirv_strip_debug(*code, without_debug)) code = &without_debug;
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     ci.codeSize = code->size() * 4;
     ci.pCode = code->data();
