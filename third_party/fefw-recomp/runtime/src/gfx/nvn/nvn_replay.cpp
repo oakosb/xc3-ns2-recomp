@@ -1101,6 +1101,16 @@ bool end_pass(bool to_pass = false, int why = kEpOther) {
             NXLOG_I("nvn.pass", "end %ux%u ncolor=%u depth=%d stencil=%d draws=%u xfb=%d why=%d", P.extent.width, P.extent.height,
                     P.ncolor, static_cast<int>(P.depth_fmt), P.has_stencil ? 1 : 0, g_pass_draws, g_xfb_began ? 1 : 0, why);
     }
+    // Remember which targets this pass actually drew into. The async pipeline deferral reads it (defer_policy_for_draw): a
+    // target that has not been drawn into for two presented frames is treated as one-shot, so a draw into it is built at the
+    // draw instead of being skipped. Only a pass that recorded a draw stamps anything, which is what makes the rule recover:
+    // a pass whose draws were all skipped leaves no stamp, so the next frame builds synchronously.
+    if (g_pass_draws > 0) {
+        const uint32_t present = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+        for (uint32_t i = 0; i < S.ncolor && i < 8; ++i)
+            if (Texture* t = S.color_tex[i].get()) t->drawn_present = present;
+        if (Texture* t = S.depth_tex.get()) t->drawn_present = present;
+    }
     vkCmdEndRendering(F->cb);
     P.open = false;
     P.targets_clean = false;
@@ -5289,6 +5299,22 @@ const ShaderInfo* passthrough_tcs_for(const ShaderInfo* vs, const ShaderInfo* te
 }
 const ShaderInfo* tcs_now() { return S.stage[kTessCtl] ? S.stage[kTessCtl] : g_gen_tcs; }
 
+// Whether this draw may be skipped while its pipeline builds in the background (DeferPolicy in nvn_pipeline.h). Only when the
+// pass will draw again: every target of the pass was drawn into in one of the last two presented frames, or is the window. A
+// one-shot target - a probe, a LUT, a menu render-to-texture - may never be drawn into again, and a skipped draw there would
+// lose its content for good. Ported from MorpheusCode117/xc3-ns2-recomp (GPL-3.0-or-later, 3363b3e, their PR #37).
+DeferPolicy defer_policy_for_draw() {
+    const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+    auto recent = [now](const Texture* t) {
+        if (!t || t->is_display) return true;   // a window target is drawn every frame
+        return t->drawn_present != 0 && now - t->drawn_present <= 2;
+    };
+    for (uint32_t i = 0; i < S.ncolor && i < 8; ++i)
+        if (!recent(S.color_tex[i].get())) return DeferPolicy{false};
+    if (!recent(S.depth_tex.get())) return DeferPolicy{false};
+    return DeferPolicy{};
+}
+
 bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* topo_out) {
     rs_start();
     const ShaderInfo* vs = S.stage[kVertex];
@@ -5520,7 +5546,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         ++g_rs.keys;
         GraphicsKey key;
         { RsScope rs(kRsKey); build_key(key, topo); }
-        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl); }
+        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, defer_policy_for_draw()); }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;
         g_pipe_xfb = key.xfb != 0;
@@ -8932,7 +8958,11 @@ void replay_begin_submit(Frame& f) {
     {   // [nvn] tex_preupload (default on): textures whose background preparation has finished are uploaded here, outside every pass. An area
         // load (XC2 NS2: 402 textures, 256 MiB in one frame) otherwise ended and restarted the render pass at the first draw of each one
         // (prepare_textures): hundreds of pass breaks inside the G-buffer pass, ~90 ms of GPU time for one frame.
-        static const bool pre_on = config_get_bool("nvn", "tex_preupload", false);   // off: it uploaded textures in bursts during play, before they were needed (more 20-45 ms frames)
+        // On by default: with [nvn] tex_prep_early_kb = 64 the textures the next scene needs are prepared during the film, so
+        // spreading their upload over the start of submissions costs less than the on-demand burst when the scene appears
+        // (XC3: the DLC CG2 return 265 -> 103 ms). It was off while early_kb was 1024, where it uploaded in bursts before the
+        // textures were needed and added 20-45 ms frames. The two defaults move together (MorpheusCode117 8af8ac9/5da8a2a).
+        static const bool pre_on = config_get_bool("nvn", "tex_preupload", true);
         if (pre_on && texprep::enabled()) {
             static std::vector<Ref<Texture>> ready;
             ready.clear();

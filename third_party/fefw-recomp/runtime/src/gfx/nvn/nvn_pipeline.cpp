@@ -1930,7 +1930,7 @@ void async_pipelines_log() {
             static_cast<unsigned long long>(g_compute_prewarm_taken.load()));
 }
 
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, const DeferPolicy& defer) {
     const uint64_t h = key.hash();
     GfxFastSlot& fs = g_gfx_fast[h & (kGfxFastSlots - 1)];
     if (fs.gen == g_gfx_fast_gen && fs.hash == h && fs.key == key) {
@@ -1979,7 +1979,9 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     pipe = gpl_link(key, layout, later ? nullptr : &up, &pending); // linked from shader parts compiled ahead (null: not eligible or a part failed)
     if (later) up = later;
     prewarm_record(key);                         // every key a draw asked for: the next run builds it from boot
-    if (pending && !later) return VK_NULL_HANDLE;   // its parts are compiling in the background: the draw is skipped, the next one asks again
+    // Its parts are compiling in the background: the draw is skipped and asks again next frame - unless skipping would lose it
+    // (a one-shot target), in which case the whole pipeline is built here instead.
+    if (pending && !later && defer.may_defer) return VK_NULL_HANDLE;
     g_gfx_keys.add(1);                           // every path below adds one entry to the bucket
     if (pipe) {
         ++g_pipeline_count;
@@ -1991,11 +1993,11 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
         }
         return pipe;
     }
-    if (pending) {                               // (rare) parts gone missing between the check and the link: skipped until the whole pipeline is in
+    if (pending && defer.may_defer) {             // (rare) parts gone missing between the check and the link: skipped until the whole pipeline is in
         bucket.push_back({key, VK_NULL_HANDLE, VK_NULL_HANDLE, up});
         return VK_NULL_HANDLE;
     }
-    if (!up && async_pipelines_on() && gpl_frames_flowing()) {
+    if (!up && defer.may_defer && async_pipelines_on() && gpl_frames_flowing()) {
         auto j = std::make_shared<AsyncJob>();
         j->up = std::make_shared<PipeUpgrade>();
         const GraphicsKey kc = key;

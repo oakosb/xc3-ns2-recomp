@@ -163,6 +163,10 @@ struct Texture : Obj {
     bool cpu_coherent = false;              // in a CPU_UNCACHED pool: the CPU writes it without FlushMappedRange (watched by page protection)
     uint32_t levels = 1, layers = 1;        // levels clamped to the size; layers = array size / cube faces * count
     uint32_t id = 0;                        // unique, for logs
+    // The last presented-frame counter in which a pass recorded a draw into this target (nvn_replay.cpp stamps it at pass
+    // end). A target no pass has drawn into for two presented frames counts as one-shot for the async pipeline deferral
+    // (DeferPolicy in nvn_pipeline.h): skipping a draw into it would lose that content for good.
+    uint32_t drawn_present = 0;
     // [fs] tag_textures (debug, HANDOVER 87): the file the creating thread last read, and the last frame that sampled it. nvn_replay
     // logs "frame N sampled texture T from FILE" once per texture per frame, so a UI element can be traced to its resource.
     char dbg_file[29] = {};

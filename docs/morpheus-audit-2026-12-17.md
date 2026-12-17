@@ -518,6 +518,29 @@ project installs.
 
 ### Wave B — needs one experiment before it is worth writing code
 
+**Status 2026-12-17: partly done; the gates were run first.**
+
+* **B4 — taken.** The remaining delta was exactly the pair: our `tex_prep_early_kb` was still 1024 and `tex_preupload` off,
+  which their comments tie together (the old combination). Both defaults now move: 64 and on. Two independent A/B pairs on
+  `dev/scripts/rotate-long.nxs` (Iris Xe) give the same direction: the load-in hitch at frame ~1338 goes 176-180 → 122-134 ms
+  and the one at ~870 147-149 → 109-111 ms, with 8 hitches either way and no wall-time change (103.0/103.6 s).
+* **B2 — gate answered: YES, and it is user-visible.** The save screen answered it: a `.tmb` file (172,800 B = 320x180x3) is the
+  save thumbnail, the two slots imported from a Switch 1 save hold a real picture (99.9 % non-zero), and **every save this port
+  has written holds `f3 f3 f3 ...` — a blank thumbnail**. So XC3 does keep a 320x180 CPU-readable render target and reads it
+  straight out of pool memory; our readback ring only serves 1x1 targets, so the picture handed to the game (and to disk) is a
+  fill value. The guest copy is a plain 320x180 RGB image (the imported `.tmb` reads as a normal screenshot), i.e. the target is
+  pitch-linear and no detiling is needed — the generalization is the M-port the audit expected, not a re-implementation. Not
+  implemented yet: it is the next item.
+* **B1 — implemented and measured.** `DeferPolicy` reaches `graphics_pipeline`; the replay allows a skip only when every target
+  of the pass was drawn into in one of the last two presented frames, or is the window, and stamps `Texture::drawn_present` at
+  pass end only when the pass recorded a draw (so a pass whose draws were all skipped unblocks itself synchronously next frame).
+  With an empty pipeline key file — the case where most keys build during play — deferred draws go 1402 → 1329 and one whole
+  pipeline is built at the draw (a one-shot target), with the same hitch profile and wall time (110.7 → 109.1 s). The narrowing
+  cannot be shown to have fixed a visible artefact yet: it removes the class of loss rather than a repro.
+* **B3 — still to scope.** It needs an HDR display to judge (the gain is HDR10 output), so it stays a documented design until a
+  machine with one is available.
+* **B5, B6 — blocked.** Both need AMD hardware.
+
 | # | Item | Gate | Cost | Source |
 |---|---|---|---|---|
 | B1 | `[nvn] pipe_skip` target-recency deferral | Does a draw into a one-shot target actually lose its draws on our build? (Their `DeferPolicy`/`draw_may_defer`/`note_display_size`; our gate is `frames_flowing()`, a 1.5 s window) | M–L | §2.4 [agent] |

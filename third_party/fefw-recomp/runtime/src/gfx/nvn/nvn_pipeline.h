@@ -116,8 +116,18 @@ struct GraphicsKey {
     uint64_t hash() const;
 };
 
-// The pipeline for a key, created on first use (logged; counters). Null on failure (the draw is skipped).
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
+// Whether a draw whose pipeline is still being built may be skipped for now. It is only safe when the pass will draw again:
+// a one-shot target (a probe, a LUT, a menu render-to-texture) may never be drawn into again, so a skipped draw there loses
+// its content for good. The replay allows the skip only when every target of the pass was drawn in one of the last two
+// presented frames, or is the window (nvn_replay.cpp: defer_policy_for_draw). Taken from
+// MorpheusCode117/xc3-ns2-recomp (GPL-3.0-or-later, 3363b3e, their PR #37).
+struct DeferPolicy {
+    bool may_defer = true;
+};
+
+// The pipeline for a key, created on first use (logged; counters). Null on failure, or while its parts compile when the
+// draw may be deferred (the draw is skipped then and asks again next frame).
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, const DeferPolicy& defer = DeferPolicy{});
 // The creation itself: no lookup, no bookkeeping; safe to call from any thread (the prewarm workers). Null on failure.
 VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
 

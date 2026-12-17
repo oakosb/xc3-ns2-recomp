@@ -397,7 +397,11 @@ void init_once() {
         // Ported from metrist38/fefw-recomp 523706b (GPL-3.0-or-later).
         s.budget = static_cast<uint64_t>(std::max<int64_t>(16, config_get_int("nvn", "tex_prep_mb", 1024))) << 20;
         s.min_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_min_kb", 8))) << 10;
-        s.early_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_early_kb", 1024))) << 10;
+        // 64 KB by default: a texture is prepared as soon as its pool entry is registered, so the next scene's uploads are ready
+    // during the film instead of bursting when the scene appears (measured on XC3: Torigoth entry 187-203 -> 66 ms, the DLC CG2
+    // return 265 -> 103 ms). The old 1024 kept preparation for the biggest textures only; with [nvn] tex_preupload on the
+    // finished results are uploaded outside the passes, and the two defaults belong together (MorpheusCode117 8af8ac9/5da8a2a).
+    s.early_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_early_kb", 64))) << 10;
         s.stage_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_stage_kb", 1024))) << 10;
         s.verify = config_get_bool("nvn", "tex_prep_verify", false);
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
