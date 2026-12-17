@@ -205,13 +205,105 @@ bool query_display_hdr(void* hwnd, DisplayHdrInfo* out) {
 
 }  // namespace nxrt::extras
 #else
+// Linux: the monitor's EDID sits in sysfs. It tells us whether the panel advertises HDR (a CTA-861 HDR Static Metadata block) and
+// a content luminance - a conservative floor rather than a peak (the LG UltraGear here says 83 nits for a panel a PC driver
+// reports at 302), so it only becomes max_nits when it is plausibly a peak. Undefined numbers keep their defaults, and whether
+// HDR is *on* stays the compositor's answer: the renderer trusts the surface format list here, because Mutter and KWin only
+// offer HDR10 on an output that is already in HDR mode.
+#include <algorithm>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
 #include "extras/win_display.h"
 
 namespace nxrt::extras {
+namespace {
 
-// No display HDR query on this host: the answer is "not known" (a zeroed record, so no stale value is read).
+bool read_bytes(const std::filesystem::path& p, std::vector<uint8_t>* out) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return false;
+    out->assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return !out->empty();
+}
+
+std::string read_text(const std::filesystem::path& p) {
+    std::ifstream f(p);
+    std::string s;
+    std::getline(f, s);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+    return s;
+}
+
+struct EdidInfo {
+    bool ok = false;
+    bool hdr = false;
+    float content_max_nits = 0;   // CTA-861 HDR Static Metadata "desired content max luminance"
+    char name[32] = {};
+};
+
+// EDID v1: header, descriptor blocks (0xFC is the monitor name) and CTA-861 extension blocks, whose HDR Static Metadata Data
+// Block (extended tag 0x06) carries the luminance the content is mastered for.
+EdidInfo parse_edid(const std::vector<uint8_t>& b) {
+    EdidInfo r;
+    static const uint8_t kHeader[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    if (b.size() < 128 || std::memcmp(b.data(), kHeader, 8) != 0) return r;
+    r.ok = true;
+    for (int off = 54; off <= 108; off += 18) {
+        if (b[off] || b[off + 1]) continue;                       // not a display descriptor
+        if (b[off + 3] != 0xFC) continue;                         // 0xFC: monitor name
+        int n = 0;
+        for (int i = 5; i < 18 && n < 31 && b[off + i] && b[off + i] != '\n'; ++i) r.name[n++] = static_cast<char>(b[off + i]);
+    }
+    const uint32_t ext = b[126];
+    for (uint32_t e = 0; e < ext; ++e) {
+        const size_t base = 128 * (e + 1);
+        if (base + 128 > b.size() || b[base] != 0x02) continue;   // CTA-861 extension
+        const size_t end = std::min<size_t>(base + 127, base + 4 + b[base + 2]);
+        for (size_t pos = base + 4; pos + 1 < end;) {
+            const uint8_t tag = static_cast<uint8_t>(b[pos] >> 5), len = static_cast<uint8_t>(b[pos] & 0x1f);
+            if (pos + 1 + len > end) break;
+            if (tag == 7 && b[pos + 1] == 0x06 && len >= 3) {     // extended tag 6: HDR static metadata
+                const uint8_t v = b[pos + 4];                     // eotf, static_metadata_type, desired max luminance
+                if (v) {
+                    r.hdr = true;
+                    r.content_max_nits = static_cast<float>(v);   // 0 = unknown; else cd/m2 (255 is a code point, not a level)
+                }
+            }
+            pos += 1u + len;
+        }
+    }
+    return r;
+}
+
+}  // namespace
+
 bool query_display_hdr(void*, DisplayHdrInfo* out) {
-    if (out) *out = {};
+    if (!out) return false;
+    *out = DisplayHdrInfo{};
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/sys/class/drm", ec)) {
+        const std::string node = entry.path().filename().string();
+        if (node.compare(0, 4, "card") != 0 || node.find('-') == std::string::npos) continue;   // connector nodes only
+        if (read_text(entry.path() / "status") != "connected") continue;
+        std::vector<uint8_t> edid;
+        if (!read_bytes(entry.path() / "edid", &edid)) continue;
+        const EdidInfo e = parse_edid(edid);
+        if (!e.ok) continue;
+        out->valid = true;              // the monitor answered; the luminance may still be unknown
+        out->hdr_enabled = e.hdr;       // the panel advertises HDR (the compositor decides whether it is on)
+        if (e.name[0]) std::snprintf(out->monitor, sizeof out->monitor, "%s (%s)", e.name, node.c_str());
+        else std::snprintf(out->monitor, sizeof out->monitor, "%s", node.c_str());
+        if (e.content_max_nits >= 200.0f) out->max_nits = e.content_max_nits;
+        out->sdr_white_nits = 203.0f;   // no standard for it on this host; the usual reference beats the 80-nit minimum by a lot
+        std::snprintf(out->how, sizeof out->how, "EDID%s", e.hdr ? ", HDR static metadata" : "");
+        return true;
+    }
+    std::snprintf(out->how, sizeof out->how, "no EDID under /sys/class/drm");
     return false;
 }
 
