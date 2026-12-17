@@ -296,11 +296,13 @@ bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id) {
     const std::string m = trim_lower(mode);
     if (is_explicit_save_on(m)) return true;
     if (is_explicit_save_off(m)) return false;
-    // Intel used to be excluded here (#49: a crash in igvk64.dll during vkGetPipelineCacheData). That made the whole
+    // Intel used to be excluded here (#49: a fault inside igvk64.dll's vkGetPipelineCacheData). That made the whole
     // shader preparation disposable - it recompiled 18k pipelines on every launch while prepare.state still claimed
-    // it was done, which is ~14 minutes of compile per start. Saving is now on for every vendor; the crash is
-    // reproducible only during a preparation (a big cache), so `pipeline_cache_save = false` or `prepare_cache = false`
-    // remain the escape hatch for a machine that still hits #49.
+    // it was done, which is ~14 minutes of compile per start. Saving is on for every vendor now; what actually keeps
+    // #49 away is the rest of this file (the separate non-persisted pipeline-library cache and the shared_mutex around
+    // compile vs vkGetPipelineCacheData), and the fault has not been re-tested on the Windows Intel driver since -
+    // it ran clean on Mesa ANV only. `pipeline_cache_save = false` or `prepare_cache = false` stay the escape hatch
+    // for a machine that still hits #49.
     return true;
 }
 
