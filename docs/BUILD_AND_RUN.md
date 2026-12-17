@@ -27,9 +27,14 @@ mkdir -p third_party/nxrecomp
 tar -xzf /tmp/nxrecomp.tar.gz -C third_party/nxrecomp --strip-components=1
 ```
 
-Then apply the five patches in `tools/lifter/patches/` (the tarball already carries the shared xc2-side
+Then apply the six patches in `tools/lifter/patches/` (the tarball already carries the shared xc2-side
 ones, so `patch -p1 --forward` is used and already-applied hunks are skipped): XC3's register PAC/AUT
-handling, `extra_function_ranges` for SDK JPEG SIMD callbacks, and the `xc3ns2` game profile. The
+handling, `extra_function_ranges` for SDK JPEG SIMD callbacks, the `xc3ns2` game profile, and
+`0006-adr-x30-branch-call` (`adr x30, #8; b helper` lifted as a call that returns to the next instruction —
+that is how hand-written code caves in exefs patches call their helpers, and lifted as a jump the helper's
+`ret` leaves the cave early; taken from MorpheusCode117/xc3-ns2-recomp, GPL-3.0-or-later, their PR #18.
+Compiled code has no such pair, so vanilla lifts are byte-identical, which `tools/tests/test_lift_adr_x30_call.py`
+checks). The
 authoritative `xc3ns2` profile is `xc3/recomp/xc3ns2/config.py` in this repository and is copied over the
 patched copy. `install.sh` does all of this in step 2, verifies the tarball's checksum, and cleans up
 `patch` backups.
