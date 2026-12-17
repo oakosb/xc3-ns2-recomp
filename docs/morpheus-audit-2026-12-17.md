@@ -63,7 +63,7 @@ CPU-frame decoder that gives a black picture, `video_decoder_threads = 0` clamps
 
 | # | Action | Why it matters to them | Conf. |
 |---|---|---|---|
-| 1 | **Stop disabling the pipeline cache on Intel** — `return vendor_id != 0x8086u` (`nvn_pipeline.cpp:243`) | It skips *writing* the cache while their prepare still records `complete: 1`, so Intel users re-prepare ~18k pipelines on every launch for nothing. We removed this on 2026-12-10 (`7ec7ddb`) | **[verified]** — our own `keys.tsv`/`CONFIG.md` still carry the stale Intel sentence too |
+| 1 | ~~**Stop disabling the pipeline cache on Intel**~~ — **withdrawn, do not send as written** | The observation stands (their Intel users get a cold cache every launch) but the *fix* is not a one-line gate removal: #49's fault is inside `igvk64.dll`'s `vkGetPipelineCacheData` on the Windows Intel driver, not a cache-size threshold, and their tree already carries the non-persisted pipeline-library cache and the compile-vs-read `shared_mutex` that the exclusion was introduced alongside. Removing the gate may simply re-open the fault for them. Needs the Windows-side root cause first | **[verified]** observation; **withdrawn** fix |
 | 2 | **`tex_release` owner/borrower accounting** (frame it as hardening) | They have `TexGpu::refs` but no `released`/`owners`/`borrowers`, so a finalized texture re-acquires a live image and nothing releases it — the shape that exhausted VRAM on 8192² shadow-map sets | **[verified]** |
 | 3 | **`verify_cache.py`** | Their extracted-vs-installed differ, with `--stage` harness output, turns their ~89 % cache into a mechanical check; they deleted the file | [agent] |
 | 4 | **TAAU: LDR pipeline + direct write to the reconstruction output, and the 10×10 shared tile cache** | Their TAAU is what every Intel/AMD user runs every frame; ours is one pipeline fewer, halves history bandwidth and measured +3.8 fps on our Iris Xe | [agent] |
@@ -334,17 +334,16 @@ This started as the top finding and the verifier cut it down, correctly. What is
 
 ### 5.1 The three that are clearly worth their time
 
-1. **The Intel pipeline-cache line.** Their `nvn_pipeline.cpp:243` still reads `return vendor_id != 0x8086u` (with the
-   user-facing warning at `:154-155`). Reading the cache still works, but nothing is *written*, and their prepare
-   records `prepare.state` as `complete: 1` (`nvn_gpl.cpp:1303`, `:1309`), so `auto_prepare` then skips ~18k pipelines
-   on every launch. We removed exactly this on 2026-12-10 (`7ec7ddb`, `MODIFICATIONS.md:238`) and wrote the reason into
-   the function, which is quotable as-is: *"That made the whole shader preparation disposable — it recompiled 18k
-   pipelines on every launch while prepare.state still claimed it was done, which is ~14 minutes of compile per start.
-   Saving is now on for every vendor; the crash is reproducible only during a preparation (a big cache), so
-   `pipeline_cache_save = false` or `prepare_cache = false` remain the escape hatch."* Our version is
-   `nvn_pipeline.cpp:299-310` plus `pipeline_cache_save_ok()` (`:483`, `nvn_gpl.cpp:1400`).
-   **Note for us:** our own `keys.tsv:111` / `CONFIG.md:124` still carry the stale Intel sentence, and the log branch at
-   `nvn_pipeline.cpp:206-207` is now unreachable — fix both while sending this.
+1. **The Intel pipeline-cache line — withdrawn.** Their `nvn_pipeline.cpp:243` still returns `vendor_id != 0x8086u`, and
+   the cost is real (nothing is written, while `prepare.state` records `complete: 1`, so every launch starts from an
+   empty cache). But the *reason* for the exclusion is a fault inside `igvk64.dll`'s `vkGetPipelineCacheData` on the
+   Windows Intel driver, and the exclusion was introduced together with the non-persisted pipeline-library cache and
+   the `shared_mutex` around compile vs read — both of which their tree already has. An earlier draft of this audit
+   claimed the fault "needs a preparation-sized cache"; that was inferred and is wrong, and it has been corrected in
+   our own code comment and `keys.tsv` row too. Do not send a bare gate removal: it is a one-line diff that may
+   re-open a Windows-driver fault we cannot test here. Reopen only with a root cause, and then the patch is the
+   guard, not the gate.
+
 2. **`tex_release` owner/borrower accounting.** They are closer than the area report first said — `TexGpu::refs` exists
    (`nvn_gpu_texture.cpp:87`, `:728`, `:2541`) — but there is no `released` flag, no owner count and no borrower list, so
    a texture the game finalized while its pool entry still points at it re-acquires a *live* image and nothing releases it
@@ -465,3 +464,58 @@ statement here is source-level. Items marked [agent] carry one analyst's evidenc
 **Raw reports:** `docs/internal/morpheus-triage-2026-12-17/` (gitignored by `docs/internal/`, as with the 2026-12-16
 upstream audit). Both trees were read-only throughout; the exports used for the comparison are
 `/home/oakos/Games/Xenoblade Chronicles 3/.morph-audit/{ours,morph}` — ours `main` @ `536d8a1`, theirs `main` @ `771da7b`.
+
+---
+
+## 9. Backlog on our side
+
+Everything the audit leaves open for **this** repository, ranked. The three items in §0.3 are done; this is what is
+left. `[verified]` / `[agent]` as in the body; the cost is the work, not the risk, and the risk is called out where
+it is not obvious.
+
+### Wave A — small, concrete, no new design (do first)
+
+| # | Item | Why | Cost | Source |
+|---|---|---|---|---|
+| A1 | `play.cpp` writes `key_labels[12 + a]` (rows 12–15) into `key_labels[12][16]`, and reads it back | A 64-byte overrun onto `last_pad_kind`, `last_rumble_ns`, `vib` and the `pad_cfg_*` atomics. Latent only because nothing calls it yet. Their fix is `[16][16]` + a `static_assert` | S | §2.5 **[verified]** |
+| A2 | `[gfx] render_scale_min_width` default 0 → 330 | The 320×180 AO masks scaled 1.5× put fine lines on rock and distant ground (their #44, AMD and NVIDIA) | S | §2.5 **[verified]** |
+| A3 | Run the stencil-sampler retype from our XC3 setup | The portable setup never runs `patch_ds_samplers.py`; on NVIDIA `format-07753` can lose the device. Their setup runs it after prefill | S | §2.5 [agent] |
+| A4 | `[upscale] lock_render_size`: fix the doc row, then decide on the runtime ladder lock | `keys.tsv`/`CONFIG.md` point at a `xc2/src/xc2_boot.cpp` that does not exist. The lock itself only bites `render_quality = console`/blank today, so the doc fix is free and the M-port waits | S (doc) / M (lock) | §2.6 **[verified]** |
+| A5 | DLSS: hand an out-of-range size back to the built-in upscaler | Their #47 freeze; we log the same warning and draw anyway. 15 lines, but only reachable in the mingw/NVIDIA build | S | §2.5 **[verified]** |
+| A6 | The media-key trio that lies (`movies = skip`, `video_decoder = off`, `video_decoder_threads = 0`) | All three are documented and behave as something else | S | §3 [agent] |
+| A7 | `svc_am` test asserts 720p while the runtime answers 1080p on NS2 | The group fails on every run for a behaviour we chose deliberately; the test needs to move with it | S | found today |
+| A8 | Doc/key hygiene: the `[xc2]` rows in `keys.tsv`/`CONFIG.md` (dead keys whose `read_by` files do not exist), `tools/build/*.ps1` still referencing a `xc2/` tree, `MODIFICATIONS.md` header still saying "Xenoblade Chronicles 2 NS2E recomp project" | Readers and `--strict`-style checks are misled; the audit's own key diff had to work around it | S | §1.2, found today |
+
+### Wave B — needs one experiment before it is worth writing code
+
+| # | Item | Gate | Cost | Source |
+|---|---|---|---|---|
+| B1 | `[nvn] pipe_skip` target-recency deferral | Does a draw into a one-shot target actually lose its draws on our build? (Their `DeferPolicy`/`draw_may_defer`/`note_display_size`; our gate is `frames_flowing()`, a 1.5 s window) | M–L | §2.4 [agent] |
+| B2 | CPU-readable render-target writeback beyond 1×1 | Does XC3 read its save-screen picture straight from pool memory? Their comment claims it; our tree has no such mention | M | §3 [agent] |
+| B3 | `[hdr] mode = native` for XC3 3.0.0 (tone-map shape + patcher registration + `feedback_clone` format guard + HUD clamp + per-frame `hdr`/`auto_exposure`/depth polarity) | A screenshot with the HUD at paper white and no device loss on the X Menu | M | §2.5 [agent] |
+| B4 | `tex_prep_early_kb` 64 with `tex_preupload`, as a pair | Reconcile with the `metrist38` ports already in (§3 of the 2026-12-16 audit) — some of this cluster is already taken | M | §3 [agent] |
+| B5 | `[nvn] vb_realign` (unaligned vertex streams, RDNA) | No AMD hardware here; needs an AMD report or a test rig | M | §3 [agent] |
+| B6 | `[nvn] feedback_loop_hw` AMD vendor gate | Same | S | §3 [agent] |
+
+### Wave C — compliance and process (highest value per hour, no code risk)
+
+| # | Item | Why | Cost | Source |
+|---|---|---|---|---|
+| C1 | Game-data guard over `git ls-files` (magic bytes + size + folder + allowlist), wired into CI, plus a guard in `release.yml` before packaging | Today: a filename regex in one workflow, `check_invariants.py` never runs in CI, and nothing stops a renamed dump from being packaged. A GPL project that must never ship Nintendo data should not rely on a regex | S–M | §4 [agent] |
+| C2 | Run the tests we already have (108 `tools/tests` + 77 launcher `#[test]`s) in CI, and add a CMake/ctest PR gate | They run in no workflow; the runtime only compiles on a `v*` tag | M | §4 [agent] |
+| C3 | An HCPS regression test (synthetic SLCT table) | Guards the drift that cost the 17,583 → 28,785 extraction work | S | §4 [agent] |
+| C4 | Code caves into NSO segment page padding | Their `.text`-growth fix; ours rejects, and our test pins the strictness | S | §4 [agent] |
+
+### Wave D — found while doing the three fixes, not in the original audit
+
+| # | Item | Notes |
+|---|---|---|
+| D1 | The `present back pressure` stalls: 0.6–1.1 s spent inside `present` on the render thread with `idle 0.0`, while the guest blocks on `presents_pending`. Seen on the **baseline** binary while the display was active; not reproduced when the screen was idle | Pre-existing, not a regression from these fixes. Worth one session: is it `vkAcquireNextImageKHR`, swapchain recreation, or the frame limiter? The instrumentation already names the parts (acquire 0.1 ms, end/queue present 0.2 ms, the rest unaccounted) |
+| D2 | Triage the 10 failing ctest groups (3 are the documented Intel headless-capture failures; `crash`, `watchdog`, `os`, `gfx_nvn_dlss`, `gfx_nvn_spirv_patch`, `gfx_nvn_texdata`, `svc_am` are not) | Proven pre-existing by running the same groups on a baseline build. Some are stale tests (A7), some environment (`watchdog`/`os` timing, no NVIDIA for `dlss`), some may be real (`spirv_patch`, `texdata`) |
+| D3 | The audit's send-side queue | Deferred by decision. One candidate left (02 mods app id); the rest need their Windows toolchain or their hardware to be defensible |
+
+### Recommended order
+
+Wave A in one sitting (A1–A4 are minutes each), then C1 (the guard is the single highest-value item in the whole
+audit for a project like this), then B1's experiment, then D1. Wave B's M ports only after their gate passes; if a
+gate fails, that is an answer too and it goes in the ruled-out list.
