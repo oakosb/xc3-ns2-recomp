@@ -802,9 +802,12 @@ NXTEST(geometry_xfb_keeps_values_across_emits) {
     REQUIRE(output != 0 && output != 8u);
 
     size_t emits = 0, private_inits = 0;
+    uint32_t private_last = 0;                       // value of the last store into the retained variable
+    std::vector<uint32_t> null_ids;                  // OpConstantNull result ids: the all-zero value of a type
     for (size_t i = 5; i < out.size(); i += out[i] >> 16) {
         const uint32_t op = out[i] & 0xffffu;
-        if (op == 62u && out[i + 1] == 8u) ++private_inits;
+        if (op == 46u) null_ids.push_back(out[i + 2]);
+        if (op == 62u && out[i + 1] == 8u) { ++private_inits; private_last = out[i + 2]; }
         if (op != 218u) continue;
         ++emits;
         REQUIRE(i >= 12);
@@ -814,7 +817,15 @@ NXTEST(geometry_xfb_keeps_values_across_emits) {
         CHECK_EQ(out[i - 2], output);
         CHECK_EQ(out[i - 1], out[i - 5]);
     }
-    CHECK_EQ(private_inits, 1u);
+    // Two stores to the retained variable, in this order: the XFB preparation zeroes the captured outputs at entry (a2a4b7d,
+    // OpConstantNull) and the retention pass then writes the same all-zero start vector again (a369095, a composite of zero
+    // components). The second store is redundant - it writes the same bits under a different id - not a second value, so the
+    // count pins the pair: a change here means one of the two passes changed what a geometry invocation starts with.
+    CHECK_EQ(private_inits, 2u);
+    CHECK(!null_ids.empty());
+    CHECK_MSG(std::find(null_ids.begin(), null_ids.end(), private_last) != null_ids.end(),
+              "the last store into the retained variable is not the all-zero (OpConstantNull) start value");
+    CHECK_EQ(emits, 2u);
     CHECK_EQ(emits, 2u);
     std::error_code ec;
     if (fs::exists(spirv_val_path(), ec)) {

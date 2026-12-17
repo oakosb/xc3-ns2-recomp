@@ -918,13 +918,18 @@ NXTEST(failures_return_false_without_crashing) {
         CHECK(!prepare_texture(*t, TexCaps(), out));
         CHECK(!out.error.empty());
     }
-    // BCn without BCn support in the GPU (there is no CPU decoder)
+    // BCn without BCn support in the GPU: the software decoder (bcdec, for GPUs without textureCompressionBC - the PowerVR port)
+    // takes it, so the data comes out as RGBA8 instead of failing. This case failed with "there is no CPU decoder" before that
+    // fallback existed.
     {
         Ref<Texture> t = bare_texture(make_info(NVN_TEXTURE_TARGET_2D, 16, 16, 1, 1, NVN_FORMAT_RGBA_DXT1), buf);
         TexCaps none;
         none.bc = false;
-        CHECK(!prepare_texture(*t, none, out));
-        CHECK(!out.error.empty());
+        CHECK(prepare_texture(*t, none, out));
+        CHECK(out.error.empty());
+        CHECK_EQ(out.format, VK_FORMAT_R8G8B8A8_UNORM);   // decoded, not passed through: the GPU cannot sample BCn
+        CHECK_EQ(out.block_bytes, 4u);
+        CHECK(out.transcoded);
     }
     // a bad texture object (never initialised) is refused
     {
