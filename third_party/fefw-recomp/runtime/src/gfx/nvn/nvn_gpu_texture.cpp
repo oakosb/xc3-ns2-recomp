@@ -968,6 +968,10 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
 namespace {
 
 float attachment_scale(const Texture& t) {
+    // A target the game reads on the CPU keeps its NVN size: a scaled image does not hold the texels the game reads, and the
+    // readback (nvn_replay.cpp) only copies a level whose image extent still equals the builder's.
+    static const bool readable_rt = nxrt::config_get_bool("nvn", "cpu_readable_rt", true);
+    if (readable_rt && texture_is_cpu_readable_rt(t)) return 1.0f;
     const float scene = render_scale_now(), out = output_scale_now();
     static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
     // 330 by default: XC3's 320x180 ambient-occlusion masks and the smaller bloom textures are not screen-aspect scene targets, and

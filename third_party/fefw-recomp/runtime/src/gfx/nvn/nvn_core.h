@@ -188,6 +188,20 @@ struct Texture : Obj {
     bool sparse_all = true;
 };
 
+// A colour render target the game made so that the CPU can read it back. The console cannot let the CPU read a compressed target
+// (NVN_TEXTURE_FLAGS_COMPRESSIBLE), so a game that reads GPU results straight out of CPU-mapped pool memory (unified memory, no
+// nvnTextureReadTexels) creates that target without the flag, in a pool the CPU can access. XC3 does it for the 320x180 picture the
+// save screen renders and cuts the 240x180 .tmb out of, and for its 1x1 luminance targets. Such a target keeps the NVN size (no
+// render scale) and is copied back into the game's memory when the submission that drew it ends. [nvn] cpu_readable_rt = false: off.
+// From MorpheusCode117/xc3-ns2-recomp (GPL-3.0-or-later).
+constexpr uint64_t kCpuReadableRtMaxBytes = 4u << 20;
+inline bool texture_is_cpu_readable_rt(const Texture& t) {
+    if (!t.mem || t.overflow || !t.fmt || t.fmt->aspect != kAspectColor || t.fmt->compressed || !t.fmt->bytes) return false;
+    if (t.b.target != NVN_TEXTURE_TARGET_2D || t.layers != 1 || t.b.depth > 1 || t.b.samples > 1) return false;
+    if (t.b.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_SPARSE)) return false;
+    return t.block_linear && t.storage_size && t.storage_size <= kCpuReadableRtMaxBytes;
+}
+
 struct TexturePool : Obj {
     static constexpr Kind kKind = Kind::TexturePool;
     TexturePool() : Obj(kKind) {}

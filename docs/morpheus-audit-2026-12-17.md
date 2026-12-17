@@ -528,9 +528,11 @@ project installs.
   save thumbnail, the two slots imported from a Switch 1 save hold a real picture (99.9 % non-zero), and **every save this port
   has written holds `f3 f3 f3 ...` — a blank thumbnail**. So XC3 does keep a 320x180 CPU-readable render target and reads it
   straight out of pool memory; our readback ring only serves 1x1 targets, so the picture handed to the game (and to disk) is a
-  fill value. The guest copy is a plain 320x180 RGB image (the imported `.tmb` reads as a normal screenshot), i.e. the target is
-  pitch-linear and no detiling is needed — the generalization is the M-port the audit expected, not a re-implementation. Not
-  implemented yet: it is the next item.
+  fill value. **Taken and verified the same day**: `texture_is_cpu_readable_rt` (their predicate) selects the target, it keeps its
+  NVN size, and the end of the submission copies level 0 into a Readback buffer and `tegra::tile_level`s it into the guest storage
+  (`[nvn] cpu_readable_rt`, default on). In game the slot now draws its picture and the `.tmb` written at 03:04 is a clean 320x180
+  field capture, where every save written before the change has the `f3` fill. The target turned out to be **block-linear**, not
+  pitch-linear as the imported file's layout suggested — the game tiles the storage and cuts the picture on the CPU.
 * **B1 — implemented and measured.** `DeferPolicy` reaches `graphics_pipeline`; the replay allows a skip only when every target
   of the pass was drawn into in one of the last two presented frames, or is the window, and stamps `Texture::drawn_present` at
   pass end only when the pass recorded a draw (so a pass whose draws were all skipped unblocks itself synchronously next frame).

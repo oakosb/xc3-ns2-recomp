@@ -38,10 +38,12 @@
 #include "nvn_enums.h"
 #include "nvn_hudless.h"
 #include "nvn_format.h"
+#include "nvn_texture_layout.h"   // compute_texture_layout: the guest pitch of a pitch-linear readback
 #include "nvn_mask_clear.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_tess_gen.h"
 #include "nxrt/lowlat.h"
+#include "nxrt/memory.h"       // mem::is_mapped: the readable target's storage is still there
 #include "extras/hdr_live.h"
 #include "extras/hdr_nvn.h"
 #include "extras/fsr1_spatial.h"
@@ -1281,13 +1283,21 @@ gfx::Buffer g_rt_rb_buf;
 uint32_t g_rt_rb_cursor = 0;
 std::vector<be::Ref<Texture>> g_rt_cpu_readback;
 
+bool cpu_readable_rt_on() {
+    static const bool on = nxrt::config_get_bool("nvn", "cpu_readable_rt", true);
+    return on;
+}
+
 void note_rt_cpu_readback(Texture* t, uint32_t level, uint32_t layer) {
     if (!t || !t->mem || t->overflow || !t->fmt || t->fmt->aspect != kAspectColor || t->fmt->compressed) return;
-    if (!t->fmt->bytes || t->fmt->bytes > kRtRbStride) return;
-    if (level != 0 || layer != 0 || t->b.width != 1 || t->b.height != 1 || t->b.depth > 1 || t->layers != 1) return;
+    if (!t->fmt->bytes || level != 0 || layer != 0 || t->b.depth > 1 || t->layers != 1) return;
     if (tex_vk_format(t) != t->fmt->vk || tex_aspect(t) != VK_IMAGE_ASPECT_COLOR_BIT) return;
+    // the 1x1 ping-pong auto-exposure values (issues #149/#168) always, and any other readable target the game reads out of the pool
+    const bool tiny = t->fmt->bytes <= kRtRbStride && t->b.width == 1 && t->b.height == 1;
+    if (!tiny && !(cpu_readable_rt_on() && texture_is_cpu_readable_rt(*t))) return;
     const VkExtent3D e = tex_image_extent(t, 0);
-    if (e.width != 1 || e.height != 1) return;
+    if (e.width != static_cast<uint32_t>(t->b.width) || e.height != static_cast<uint32_t>(t->b.height))
+        return;   // a scaled image does not hold the game's texels
     for (const auto& r : g_rt_cpu_readback) {
         if (r.get() == t) return;
     }
@@ -1309,28 +1319,65 @@ void flush_rt_cpu_readback() {
     static std::atomic<int> s_logged{0};
     for (const auto& ref : g_rt_cpu_readback) {
         Texture* t = ref.get();
-        if (!t || t->destroyed.load() || !t->mem || !t->fmt || !tex_copy_source_ok(t)) continue;
+        // The game may have finalized the texture object already (it submits the pass, finalizes its objects, waits on the fence and
+        // then reads the storage): what still has to be mapped is the storage, which belongs to its pool. The 1x1 targets keep the
+        // checks they had.
+        const bool tiny = t && t->b.width == 1 && t->b.height == 1 && t->fmt && t->fmt->bytes <= kRtRbStride;
+        if (!t || (tiny && t->destroyed.load()) || !t->mem || !t->fmt || !tex_copy_source_ok(t)) continue;
+        if (!tiny && !nxrt::mem::is_mapped(reinterpret_cast<uint64_t>(t->mem), t->storage_size)) continue;
         const VkImage img = tex_image(t);
         if (!img) continue;
-        const uint32_t bytes = t->fmt->bytes;
-        const uint32_t off = (g_rt_rb_cursor++ & (kRtRbSlots - 1)) * kRtRbStride;
+        if (tiny) {
+            const uint32_t bytes = t->fmt->bytes;
+            const uint32_t off = (g_rt_rb_cursor++ & (kRtRbSlots - 1)) * kRtRbStride;
+            tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy c = {};
+            c.bufferOffset = off;
+            c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            c.imageExtent = {1, 1, 1};
+            vkCmdCopyImageToBuffer(F->cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_rt_rb_buf.buffer, 1, &c);
+            any = true;
+            defer_destroy([ref, off, bytes]() {
+                if (!g_rt_rb_buf || !g_rt_rb_buf.mapped || !ref || ref->destroyed.load() || !ref->mem) return;
+                device().invalidate_buffer(g_rt_rb_buf);
+                const uint8_t* src = static_cast<const uint8_t*>(g_rt_rb_buf.mapped) + off;
+                std::memcpy(ref->mem, src, bytes);
+                if (s_logged.fetch_add(1) < 4) {
+                    NXLOG_I(kTag, "rt_cpu_readback: 1x1 texture %u (%s, %u B) -> pool 0x%llx", ref->id, ref->fmt && ref->fmt->name ? ref->fmt->name : "?",
+                            bytes, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ref->mem)));
+                }
+            });
+            continue;
+        }
+        // A readable target of any size (XC3's 320x180 save-slot picture): level 0 into a Readback buffer of its own, tiled into the
+        // game's storage once the GPU is done with it.
+        const be::TexLayout L = be::compute_texture_layout(t->b);
+        if (!L.valid || !L.block_linear || L.levels < 1) continue;
+        const tegra::LevelLayout& lv0 = L.layout.levels[0];
+        gfx::Buffer rb;
+        if (device().create_buffer(L.layout.linear_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &rb, "nvn readable rt readback") !=
+            VK_SUCCESS)
+            continue;
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy c = {};
-        c.bufferOffset = off;
+        c.bufferOffset = lv0.linear_offset;
         c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        c.imageExtent = {1, 1, 1};
-        vkCmdCopyImageToBuffer(F->cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_rt_rb_buf.buffer, 1, &c);
+        c.imageExtent = {lv0.width, lv0.height, lv0.depth};
+        vkCmdCopyImageToBuffer(F->cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &c);
         any = true;
-        defer_destroy([ref, off, bytes]() {
-            if (!g_rt_rb_buf || !g_rt_rb_buf.mapped || !ref || ref->destroyed.load() || !ref->mem) return;
-            device().invalidate_buffer(g_rt_rb_buf);
-            const uint8_t* src = static_cast<const uint8_t*>(g_rt_rb_buf.mapped) + off;
-            std::memcpy(ref->mem, src, bytes);
-            if (s_logged.fetch_add(1) < 4) {
-                NXLOG_I(kTag, "rt_cpu_readback: 1x1 texture %u (%s, %u B) -> pool 0x%llx",
-                        ref->id, ref->fmt && ref->fmt->name ? ref->fmt->name : "?", bytes,
-                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ref->mem)));
+        defer_destroy([ref, rb, L]() mutable {
+            if (rb && rb.mapped && ref && ref->mem &&
+                nxrt::mem::is_mapped(reinterpret_cast<uint64_t>(ref->mem), ref->storage_size)) {
+                device().invalidate_buffer(rb);
+                const tegra::LevelLayout& lv = L.layout.levels[0];   // only level 0 was copied
+                tegra::tile_level(L.desc, lv, static_cast<const uint8_t*>(rb.mapped) + lv.linear_offset, ref->mem + lv.tiled_offset);
+                static std::atomic<int> s_big{0};
+                if (s_big.fetch_add(1) < 8)
+                    NXLOG_I(kTag, "rt_cpu_readback: texture %u (%s %ux%u) -> pool 0x%llx", ref->id,
+                            ref->fmt && ref->fmt->name ? ref->fmt->name : "?", static_cast<unsigned>(ref->b.width),
+                            static_cast<unsigned>(ref->b.height), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ref->mem)));
             }
+            if (rb) device().destroy_buffer(rb);
         });
     }
     if (any) {
