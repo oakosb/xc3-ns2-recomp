@@ -733,6 +733,7 @@ static int xc3_main_body(int argc, char **argv) {
     nxrt::dispatch_call(ctx, entry);
     NXLOG_I("boot", "the entry function returned (x0 = 0x%llx)", static_cast<unsigned long long>(ctx->x[0]));
     nxrt::kernel::main_thread_release();
+    if (!headless) xc3::prompts::shutdown();   // the watcher patches live textures: stop it before they are torn down
     nxrt::shutdown();
     return static_cast<int>(ctx->x[0] & 0xff);
 }
