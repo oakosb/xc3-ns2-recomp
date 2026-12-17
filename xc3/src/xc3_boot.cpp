@@ -417,8 +417,10 @@ static int xc3_main_body(int argc, char **argv) {
             }
         }
         nxrt::gfx::RendererDesc rd;
-        rd.headless_width = 1280;
-        rd.headless_height = 720;
+        // A headless run can be any size: reproducing a report about a resolution (or a scaling bug) needs the output
+        // size to be settable, and there is no display to take it from.
+        rd.headless_width = static_cast<uint32_t>(std::clamp<int>(nxrt::config_get_int("gfx", "headless_width", 1280), 320, 16384));
+        rd.headless_height = static_cast<uint32_t>(std::clamp<int>(nxrt::config_get_int("gfx", "headless_height", 720), 240, 16384));
         gfx_renderer = nxrt::gfx::Renderer::create(*gfx_device, rd, &err);
         if (!gfx_renderer) die("renderer: %s", err.c_str());
         if (!headless) {

@@ -1,0 +1,17 @@
+# Resolution probe: enter gameplay and take two shots of the same view. Run headless at a chosen output size to see whether the
+# scene fills the picture (the ">1080p does not fill the screen" report) and whether the scene is drawn at all.
+@frame 1000
+press A for 8
+@frame 1025
+press A for 8
+@frame 1100
+press A for 8
+@frame 1150
+press DOWN for 8
+@frame 1175
+press A for 8
+@frame 1500
+@shot 1500_view
+@frame 1650
+@shot 1650_view
+@pass
