@@ -338,6 +338,7 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
         g_textures_overflow_bytes.add(static_cast<int64_t>(L.storage_size));
     }
     t->storage_size = L.storage_size;
+    t->pool_flags = static_cast<uint32_t>(pool->flags);
     t->block_linear = L.block_linear;
     t->block_height_gobs = L.block_linear ? L.layout.levels[0].gob_blocks_y : 0;
     t->is_display = (info.flags & NVN_TEXTURE_FLAGS_DISPLAY) != 0;

@@ -1,0 +1,45 @@
+# B3 gate on Linux: does the native-HDR scene path actually engage, and does the X Menu survive it?
+# Run with the HDR scene forced on but the output on SDR (no HDR-capable compositor on this machine):
+#   NXRT_HDR_MODE=native dev/run.sh dev/scripts/hdr-gate.nxs hdr-gate
+#
+# What to look for in build/run-native/xc3_boot.log:
+#   gfx: HDR: mode 3, scene HDR, wanted output sdr8          <- the scene path is on (output stays SDR, expected here)
+#   hdr: tone-map shader <hash>: HDR variant made (scene highlights, peak ratio ...)   <- the NS2 tone map matched
+#   nvn: texture <id>: ... now float16 for the HDR scene (the window)                  <- the window got promoted
+#   no HDR EXCEPTION / DEVICE_LOST, and the X Menu draws (shots 2050/2200 are the menu).
+@frame 1000
+press A for 8
+@frame 1025
+press A for 8
+@frame 1100
+press A for 8
+@frame 1150
+press DOWN for 8
+@frame 1175
+press A for 8
+
+@frame 1500
+@shot 1500_world
+@frame 1650
+@shot 1650_world
+@frame 1750
+@shot 1750_world
+
+# the X Menu: its background pass samples the window it draws into (the feedback_clone path)
+@frame 1900
+press X for 8
+@frame 2050
+@shot 2050_xmenu
+@frame 2200
+@shot 2200_xmenu
+@frame 2300
+press DOWN for 5
+@frame 2400
+press DOWN for 5
+@frame 2500
+press A for 6
+@frame 2650
+@shot 2650_xsub
+@frame 2800
+@shot 2800_xsub
+@pass

@@ -637,21 +637,13 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
         salted.insert(salted.begin() + static_cast<std::ptrdiff_t>(at), ins.begin(), ins.end());
         code = &salted;
     }
-    // [nvn] spirv_strip_debug (auto): drop the debug instructions before the driver sees the module. Intel's IGC compiler
-    // faults inside vkCreateShaderModule on some modules that carry OpName/OpMemberName on Windows (IGCIT #551 class: a read
-    // at a garbage address - it took the prewarm down after a few dozen modules on Iris Xe, driver 32.0.101.7095; the same
-    // modules compile on Mesa, NVIDIA and AMD). auto: on for an Intel device on Windows, off everywhere else.
-    static const bool strip_debug = [] {
-        std::string m = config_get_str("nvn", "spirv_strip_debug", "auto");
-        for (char& c : m) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (m == "1" || m == "on" || m == "true" || m == "yes") return true;
-        if (m == "0" || m == "off" || m == "false" || m == "no") return false;
-#ifdef _WIN32
-        return device().gpu().vendor_id == 0x8086u;   // Intel
-#else
-        return false;
-#endif
-    }();
+    // [nvn] spirv_strip_debug (default 0): drop the debug instructions before the driver sees the module. It was added while
+    // chasing a crash inside Intel's IGC compiler on Windows (an access violation in vkCreateShaderModule/vkCreateGraphicsPipelines,
+    // IGCIT #551 class) and it did NOT fix it: the trigger was found afterwards to be a valid geometry shader whose functions have
+    // more than one OpReturn, which the driver miscompiles whether or not the module carries names (spirv-opt --merge-return makes
+    // it compile; stripping does not). Kept as a plain reduction of what the driver has to read, off by default, because it was
+    // never shown to change anything a user can observe.
+    static const bool strip_debug = config_get_bool("nvn", "spirv_strip_debug", false);
     std::vector<uint32_t> without_debug;
     if (strip_debug && spirv_strip_debug(*code, without_debug)) code = &without_debug;
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -1973,6 +1965,20 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, c
                 ++g_gfx_fast_gen;
             }
             if (e.alt && gpl_ab_whole()) return e.alt;
+            // A draw that must not be skipped (one-shot target, stream-out) cannot take the "still building" answer below: build the
+            // whole pipeline here and take the entry over, instead of handing back the null handle that makes the draw wait a frame.
+            if (!e.second && !defer.may_defer) {
+                const VkPipeline p = build_graphics_pipeline(key, layout);
+                if (p) {
+                    ++g_pipeline_count;
+                    g_built_at_draw.fetch_add(1, std::memory_order_relaxed);
+                    e.second = p;
+                    e.alt = VK_NULL_HANDLE;
+                    e.up.reset();
+                    g_gfx_fast_gen++;
+                }
+                return p;
+            }
             if (!e.up && !e.alt && e.second) {
                 fs.hash = h;
                 fs.gen = g_gfx_fast_gen;

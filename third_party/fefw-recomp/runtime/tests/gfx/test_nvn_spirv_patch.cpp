@@ -826,7 +826,6 @@ NXTEST(geometry_xfb_keeps_values_across_emits) {
     CHECK_MSG(std::find(null_ids.begin(), null_ids.end(), private_last) != null_ids.end(),
               "the last store into the retained variable is not the all-zero (OpConstantNull) start value");
     CHECK_EQ(emits, 2u);
-    CHECK_EQ(emits, 2u);
     std::error_code ec;
     if (fs::exists(spirv_val_path(), ec)) {
         std::string log;

@@ -7,9 +7,10 @@
 #
 # Keep this file short. Anything here is a check that no longer protects the tree.
 #
-# State as of 2026-12-17: 139 of 145 groups pass on the maintainer's machine. The six left are the three below plus the
-# three scene_* groups; `crash`, `watchdog` and `os` were fixed (see docs/morpheus-audit-2026-12-17.md, Wave D) and are
-# back in the run.
+# State as of 2026-12-17: 141 of 145 groups pass on the maintainer's machine. What is left: the three headless-capture
+# scene_* groups and gfx_nvn_dlss (both excluded below), and gfx_platform, which fails only while a controller is plugged in
+# (listed as known, see below). `crash`, `watchdog`, `os`, `gfx_nvn_spirv_patch` and `gfx_nvn_texdata` were fixed during
+# wave D (docs/morpheus-audit-2026-12-17.md) and run normally.
 
 # The headless capture rig these three use does not present on every driver (documented in docs/BUILD_AND_RUN.md:
 # they fail on the maintainer's Intel Iris Xe / Mesa and are not a picture regression).

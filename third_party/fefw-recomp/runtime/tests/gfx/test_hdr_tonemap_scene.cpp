@@ -89,7 +89,7 @@ void rewrite_nan_minmax(std::vector<uint32_t>& w) {
     for (size_t i = 5; i < w.size();) {
         const uint32_t len = w[i] >> 16, op = w[i] & 0xffffu;
         if (len == 0 || i + len > w.size()) return;
-        if (op == 11u && len >= 3 && std::memcmp(&w[i + 2], "GLSL.std.450", 13) == 0) glsl = w[i + 1];
+        if (op == 11u && len >= 5 && (len - 2) * 4 >= 13 && std::memcmp(&w[i + 2], "GLSL.std.450", 13) == 0) glsl = w[i + 1];
         else if (op == 12u && len >= 5 && glsl && w[i + 3] == glsl) {
             if (w[i + 4] == 37u) w[i + 4] = 79u;
             else if (w[i + 4] == 40u) w[i + 4] = 80u;

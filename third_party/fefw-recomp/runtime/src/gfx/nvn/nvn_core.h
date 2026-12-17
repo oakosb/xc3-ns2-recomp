@@ -156,6 +156,7 @@ struct Texture : Obj {
     const MemoryPool* overflow_pool = nullptr;   // identity of the storage only (never dereferenced)
     int64_t overflow_offset = -1;
     uint64_t storage_size = 0;
+    uint32_t pool_flags = 0;                // NVNmemoryPoolFlags of the pool the storage lives in (the CPU-readable test needs CPU_NO_ACCESS)
     uint32_t block_height_gobs = 0;         // level-0 block height in GOBs (block-linear layouts)
     bool block_linear = true;               // false: pitch-linear (NVN_TEXTURE_FLAGS_LINEAR)
     bool is_display = false;                // window texture
@@ -199,6 +200,9 @@ inline bool texture_is_cpu_readable_rt(const Texture& t) {
     if (!t.mem || t.overflow || !t.fmt || t.fmt->aspect != kAspectColor || t.fmt->compressed || !t.fmt->bytes) return false;
     if (t.b.target != NVN_TEXTURE_TARGET_2D || t.layers != 1 || t.b.depth > 1 || t.b.samples > 1) return false;
     if (t.b.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_SPARSE)) return false;
+    // ... in a pool the CPU can actually access: mem points into the pool's storage for any pool, so without this an ordinary
+    // colour target of a CPU-inaccessible pool would be pinned to 1x and copied back into GPU-only memory every submission.
+    if (t.pool_flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) return false;
     return t.block_linear && t.storage_size && t.storage_size <= kCpuReadableRtMaxBytes;
 }
 

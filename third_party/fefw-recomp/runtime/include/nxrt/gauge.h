@@ -81,7 +81,7 @@ enum HitchPhase : int {
     kHpRenderLimiter,       //   of it: the frame limiter's wait
     kHpRenderAcquire,       //   of it: begin_frame (frame slot fence, swapchain image)
     kHpRenderPresentEnd,    //   of it: end_frame (submit and vkQueuePresent)
-    kHpRenderPresentFrame,  //   of it: the per-frame bookkeeping (diag_frame_tick, cheats)
+    kHpRenderPresentFrame,  //   of it: diag_frame_tick (the cheats tick is not timed)
     kHpRenderPresentMovie,  //   of it: movie_tick - a film's picture handling, which can wait on the decoder
     kHpRenderPresentPrep,   //   of it: the frame's transition, HUD handling and the present pass record
     kHpFaults,              // any thread: the write-watch fault handler

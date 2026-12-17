@@ -38,7 +38,7 @@
 #include "nvn_enums.h"
 #include "nvn_hudless.h"
 #include "nvn_format.h"
-#include "nvn_texture_layout.h"   // compute_texture_layout: the guest pitch of a pitch-linear readback
+#include "nvn_texture_layout.h"   // compute_texture_layout: the level layout the readable-target write-back tiles into guest memory
 #include "nvn_mask_clear.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_tess_gen.h"
@@ -145,6 +145,11 @@ struct Pass {
     uint32_t samples = 1;
     uint32_t layer_count = 1;   // VkRenderingInfo.layerCount for the open pass (layered/3D rendering + multi-layer clears)
     float scale = 1.0f;         // resolution scale of the attachments ([gfx] render_scale): viewports and scissors are multiplied by it
+    // The attachments this pass was opened on, kept alive and *not* read from S at end_pass: the game may already have set new
+    // render targets (S is overwritten by Op::SetRenderTargets before the pass is closed), and the pass's own targets are what the
+    // async deferral's recency stamp (drawn_present) must record.
+    Ref<Texture> mark_color[8];
+    Ref<Texture> mark_depth;
 };
 
 Pass P;
@@ -1103,15 +1108,15 @@ bool end_pass(bool to_pass = false, int why = kEpOther) {
             NXLOG_I("nvn.pass", "end %ux%u ncolor=%u depth=%d stencil=%d draws=%u xfb=%d why=%d", P.extent.width, P.extent.height,
                     P.ncolor, static_cast<int>(P.depth_fmt), P.has_stencil ? 1 : 0, g_pass_draws, g_xfb_began ? 1 : 0, why);
     }
-    // Remember which targets this pass actually drew into. The async pipeline deferral reads it (defer_policy_for_draw): a
-    // target that has not been drawn into for two presented frames is treated as one-shot, so a draw into it is built at the
-    // draw instead of being skipped. Only a pass that recorded a draw stamps anything, which is what makes the rule recover:
-    // a pass whose draws were all skipped leaves no stamp, so the next frame builds synchronously.
+    // Remember which targets this pass actually drew into. The async pipeline deferral reads it (defer_policy_for_draw): a target
+    // not drawn into in the current or the previous presented frame counts as one-shot, and a draw into it is built at the draw
+    // instead of being skipped. Only a pass that recorded a draw stamps anything, so a pass whose draws were all skipped leaves the
+    // old stamp and turns stale by itself; the next draw that needs such a target is then built synchronously.
     if (g_pass_draws > 0) {
         const uint32_t present = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
-        for (uint32_t i = 0; i < S.ncolor && i < 8; ++i)
-            if (Texture* t = S.color_tex[i].get()) t->drawn_present = present;
-        if (Texture* t = S.depth_tex.get()) t->drawn_present = present;
+        for (uint32_t i = 0; i < P.ncolor && i < 8; ++i)
+            if (Texture* t = P.mark_color[i].get()) t->drawn_present = present;
+        if (Texture* t = P.mark_depth.get()) t->drawn_present = present;
     }
     vkCmdEndRendering(F->cb);
     P.open = false;
@@ -1304,6 +1309,18 @@ void note_rt_cpu_readback(Texture* t, uint32_t level, uint32_t layer) {
     g_rt_cpu_readback.push_back(be::Ref<Texture>::share(t));
 }
 
+// The readable-target copies that are waiting for their submission to finish. They are drained as soon as that is seen (drain_rt_readback,
+// called from the fence-wait and retire paths), not only when a deferred destroy happens to run: a game that waits on the fence and then reads
+// the pool memory has to see the texels, and a deferred callback would land up to a couple of frames later.
+struct PendingRb {
+    be::Ref<Texture> ref;
+    gfx::Buffer rb;
+    be::TexLayout L;
+    uint64_t serial = 0;
+};
+std::mutex g_rb_mu;
+std::vector<PendingRb> g_rb_pending;
+
 void flush_rt_cpu_readback() {
     if (g_rt_cpu_readback.empty() || !F) return;
     end_pass();
@@ -1365,20 +1382,10 @@ void flush_rt_cpu_readback() {
         c.imageExtent = {lv0.width, lv0.height, lv0.depth};
         vkCmdCopyImageToBuffer(F->cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &c);
         any = true;
-        defer_destroy([ref, rb, L]() mutable {
-            if (rb && rb.mapped && ref && ref->mem &&
-                nxrt::mem::is_mapped(reinterpret_cast<uint64_t>(ref->mem), ref->storage_size)) {
-                device().invalidate_buffer(rb);
-                const tegra::LevelLayout& lv = L.layout.levels[0];   // only level 0 was copied
-                tegra::tile_level(L.desc, lv, static_cast<const uint8_t*>(rb.mapped) + lv.linear_offset, ref->mem + lv.tiled_offset);
-                static std::atomic<int> s_big{0};
-                if (s_big.fetch_add(1) < 8)
-                    NXLOG_I(kTag, "rt_cpu_readback: texture %u (%s %ux%u) -> pool 0x%llx", ref->id,
-                            ref->fmt && ref->fmt->name ? ref->fmt->name : "?", static_cast<unsigned>(ref->b.width),
-                            static_cast<unsigned>(ref->b.height), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ref->mem)));
-            }
-            if (rb) device().destroy_buffer(rb);
-        });
+        {
+            std::lock_guard<std::mutex> lk(g_rb_mu);
+            g_rb_pending.push_back(PendingRb{ref, rb, L, F->serial});
+        }
     }
     if (any) {
         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1454,6 +1461,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     for (uint32_t i = 0; i < S.ncolor; ++i) {
         colors[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         Texture* t = S.color_tex[i].get();
+        P.mark_color[i] = S.color_tex[i];
         P.color[i] = make_target(t, S.color_view[i], S.color_has_view[i]);
         if (!t || !tex_gpu(t)) continue;
         const bool fresh = tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1489,6 +1497,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         any = true;
     }
     Texture* dt = S.depth_tex.get();
+    P.mark_depth = S.depth_tex;
     P.depth = make_target(dt, S.depth_view, S.depth_has_view);
     bool have_depth = false;
     if (dt && tex_gpu(dt)) {
@@ -5363,10 +5372,13 @@ const ShaderInfo* tcs_now() { return S.stage[kTessCtl] ? S.stage[kTessCtl] : g_g
 // one-shot target - a probe, a LUT, a menu render-to-texture - may never be drawn into again, and a skipped draw there would
 // lose its content for good. Ported from MorpheusCode117/xc3-ns2-recomp (GPL-3.0-or-later, 3363b3e, their PR #37).
 DeferPolicy defer_policy_for_draw() {
+    // A stream-out draw writes vertex data the next frame reads (the game steps its simulation from it): a skipped one drops those
+    // writes for good, whatever its render target looks like. Upstream never defers stream-out for the same reason.
+    if (g_draw_xfb) return DeferPolicy{false};
     const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
     auto recent = [now](const Texture* t) {
         if (!t || t->is_display) return true;   // a window target is drawn every frame
-        return t->drawn_present != 0 && now - t->drawn_present <= 2;
+        return t->drawn_present != 0 && now - t->drawn_present <= 1;   // this or the previous presented frame
     };
     for (uint32_t i = 0; i < S.ncolor && i < 8; ++i)
         if (!recent(S.color_tex[i].get())) return DeferPolicy{false};
@@ -9378,6 +9390,39 @@ ReplayGauges g_replay_gauges;
 Ref<Texture> take_scene_depth(int* out_depth_mode) {
     if (out_depth_mode) *out_depth_mode = g_scene_depth_mode;
     return g_scene_depth;
+}
+
+// Exported (nvn_gpu_internal.h): the readable-target copies whose submission has finished go to the game's memory. The
+// pending list and its lock are file-scope in this translation unit (see flush_rt_cpu_readback).
+void drain_rt_readback(uint64_t done) {
+    std::vector<PendingRb> ready;
+    {
+        std::lock_guard<std::mutex> lk(g_rb_mu);
+        for (auto it = g_rb_pending.begin(); it != g_rb_pending.end();) {
+            if (it->serial <= done) {
+                ready.push_back(std::move(*it));
+                it = g_rb_pending.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (PendingRb& p : ready) {
+        if (p.rb && p.rb.mapped && p.ref && p.ref->mem &&
+            nxrt::mem::is_mapped(reinterpret_cast<uint64_t>(p.ref->mem), p.ref->storage_size)) {
+            device().invalidate_buffer(p.rb);
+            const tegra::LevelLayout& lv = p.L.layout.levels[0];   // only level 0 was copied
+            tegra::tile_level(p.L.desc, lv, static_cast<const uint8_t*>(p.rb.mapped) + lv.linear_offset, p.ref->mem + lv.tiled_offset);
+            static std::atomic<int> s_big{0};
+            if (s_big.fetch_add(1) < 8)
+                NXLOG_I(kTag, "rt_cpu_readback: texture %u (%s %ux%u) -> pool 0x%llx", p.ref->id, p.ref->fmt && p.ref->fmt->name ? p.ref->fmt->name : "?",
+                        static_cast<unsigned>(p.ref->b.width), static_cast<unsigned>(p.ref->b.height),
+                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p.ref->mem)));
+        }
+        gfx::Buffer rb = p.rb;
+        p.rb = gfx::Buffer{};
+        defer_destroy([rb]() mutable { if (rb) device().destroy_buffer(rb); });   // the buffer goes when a submission slot retires
+    }
 }
 
 }  // namespace nxrt::nvn::be::gpu

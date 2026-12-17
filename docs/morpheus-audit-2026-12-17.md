@@ -539,8 +539,9 @@ project installs.
   With an empty pipeline key file — the case where most keys build during play — deferred draws go 1402 → 1329 and one whole
   pipeline is built at the draw (a one-shot target), with the same hitch profile and wall time (110.7 → 109.1 s). The narrowing
   cannot be shown to have fixed a visible artefact yet: it removes the class of loss rather than a repro.
-* **B3 — still to scope.** It needs an HDR display to judge (the gain is HDR10 output), so it stays a documented design until a
-  machine with one is available.
+* **B3 — closed on Linux the same day.** The blocker was two of our own bugs (a clamp rewrite the matcher did not accept, and a
+  missing `g_kept` store), not the driver. Verified headlessly: a forced HDR mode on a headless swapchain gives HDR10, and the
+  runtime's own capture decodes PQ and prints the nits. Details in the Windows-session section below.
 * **B5, B6 — blocked.** Both need AMD hardware.
 
 | # | Item | Gate | Cost | Source |
@@ -587,7 +588,8 @@ reason; CI runners have no pads, so it passes there.
 
 ### The Windows session (2026-12-17, B3 and the PRs)
 
-**B3 is not done: the bundle is ported, the picture is not.** Three things were learned, in this order.
+**B3: the bundle was ported here; the blockers turned out to be ours, and it was closed on Linux afterwards.** Three things were
+learned in this session, in this order.
 
 * **Intel Iris Xe cannot do HDR output.** `HDR diag: surface offers HDR10 no, scRGB no` - the instance does have `VK_EXT_swapchain_colorspace` enabled, but Intel's Windows Vulkan driver lists only four SDR surface formats for the window even with Windows HDR on for the monitor. Intel's own forum says `VK_EXT_swapchain_colorspace` is not supported on Iris Xe parts, so this is the driver, not our probe. HDR10 output is untestable on this machine; what can be exercised is the HDR *scene* path shown as SDR.
 * **The pipeline preparation crashes inside Intel's shader compiler.** The Windows runs that crashed after a key file existed faulted at `igc64.dll+0x14d3d10` (a read at a garbage address), called from `igvk64.dll` in a prewarm `vkCreateGraphicsPipelines`; the first, keyless run succeeded, which is the shape of the bug. IGCIT #551 is the same class (null read compiling geometry shaders; Mesa/AMD/NVIDIA are fine). `[nvn] compile_serial` did not help (it still faulted with one thread in the compiler), but **stripping the debug instructions from the modules does**: every cached module carries OpName and 6,758 carry OpMemberName, and the stripped modules compile. That is now `[nvn] spirv_strip_debug` (`auto` = on for Intel on Windows); with it, a full X Menu run and an SDR baseline run complete with the correct picture. This is worth keeping for the port regardless of HDR: on an Intel Windows machine the default was crash-on-second-launch.

@@ -184,6 +184,7 @@ void retire(int64_t budget_ns = 0) {
     // destroying child objects of the lost device remains valid. Without draining here, defer_destroy closures (such as
     // mirror_capture CapArenas, textures, and pools) leak unboundedly after device loss (#81).
     const uint64_t done = lost ? UINT64_MAX : read_completed();
+    drain_rt_readback(done);
     const auto t0 = budget_ns > 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     size_t ran = 0;
     while (!g->deferred.empty() && g->deferred.front().serial <= done) {
@@ -1273,7 +1274,8 @@ bool wait_serial(uint64_t serial, uint64_t timeout_ns) {
     wi.pValues = &serial;
     const VkResult r = vkWaitSemaphores(g->dev->device(), &wi, timeout_ns);
     if (r == VK_ERROR_DEVICE_LOST) g->dev->note_device_lost(r, "nvn wait_serial(vkWaitSemaphores)");
-    read_completed();
+    const uint64_t done_after_wait = read_completed();
+    if (r == VK_SUCCESS) drain_rt_readback(done_after_wait);   // a CPU read of the pool right after this wait sees the texels
     const auto tw1 = std::chrono::steady_clock::now();
     w_n[kind].fetch_add(1, std::memory_order_relaxed);
     const uint64_t us_w = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(tw1 - tw0).count());
