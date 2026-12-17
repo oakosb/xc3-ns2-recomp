@@ -387,6 +387,22 @@ void erase_job_locked(const std::shared_ptr<Job>& j) {
     if (vec.empty()) g_jobs.erase(it);
 }
 
+// A stream-out key runs no fragment stage: rec_of() writes h[1] = 0 and leaves no_out, sdr_tone_map and uint_samplers cleared, and
+// nvn_replay's build_key drops the fragment shader before it records. A record written before that change still carries the hash of
+// whatever fragment shader was bound and the fields only it decided, so its digest can never match a draw's key (it would be built
+// and then thrown away) and records that differ only by the bound fragment shader never collapse. Bring them into the same shape here.
+void normalize_xfb_record(Rec& r) {
+    static constexpr size_t kXfbAt = offsetof(GraphicsKey, xfb) - kStageBytes;
+    static constexpr size_t kNoOutAt = offsetof(GraphicsKey, no_out) - kStageBytes;
+    static constexpr size_t kSdrAt = offsetof(GraphicsKey, sdr_tone_map) - kStageBytes;
+    static_assert(kXfbAt < kRestBytes && kNoOutAt < kRestBytes && kSdrAt < kRestBytes, "the stream-out fields are recorded");
+    if (!r.rest[kXfbAt]) return;
+    r.h[1] = 0;
+    r.uint_samplers = 0;
+    r.rest[kNoOutAt] = 0;
+    r.rest[kSdrAt] = 0;
+}
+
 void load_file() {
     std::ifstream f(g_path, std::ios::binary);
     if (!f) return;
@@ -404,6 +420,7 @@ void load_file() {
     }
     Rec r;
     while (g_recs.size() < kMaxRecords && f.read(reinterpret_cast<char*>(&r), sizeof r)) {
+        normalize_xfb_record(r);
         if (!g_digests.insert(digest_of(r)).second) continue;
         for (uint64_t h : r.h)
             if (h) g_by_any.emplace(h, g_recs.size());

@@ -431,6 +431,7 @@ bool g_vb_bound_in_cb = false;        // vkCmdBindVertexBuffers2 was called in t
 // [nvn] trace_frame = N (NXRT_NVN_TRACE_FRAME): every draw, clear, copy and dispatch of the frame that is presented as number N is logged
 // at Info ("trace ..." lines): programs, render targets, sampled textures, blend and depth state. For finding out what a frame does.
 bool g_xfb_active = false;
+bool g_draw_xfb = false;             // this draw runs a stream-out variant: its layout and key leave the fragment shader out
 bool g_pipe_xfb = false;             // the bound pipeline is a stream-out variant
 bool g_xfb_began = false;            // vkCmdBeginTransformFeedbackEXT is in effect in the open pass
 bool g_xfb_have_counter = false;     // a counter buffer holds the bytes written so far: the next begin continues after them
@@ -4300,7 +4301,11 @@ bool fs_list_matches(const char* key);   // defined with the dynamic state below
 bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     std::memset(&key, 0, sizeof key);
     key.stage[0] = S.stage[kVertex];
-    key.stage[1] = S.stage[kFragment];
+    // A stream-out draw runs the vertex (and geometry) stage only (resolve_stage_modules returns before the fragment stage), so the
+    // fragment shader is not part of its key: left in, one vertex/geometry pair became a new pipeline under every bound graphics
+    // program, and with [nvn] async_pipelines each of those is a whole build whose draws are skipped while it compiles. Decided once
+    // in begin_draw (g_draw_xfb), which also keeps it out of the layout. Ported from MorpheusCode117/xc3-ns2-recomp (f6c26fd, #17).
+    key.stage[1] = g_draw_xfb ? nullptr : S.stage[kFragment];
     key.stage[2] = S.stage[kGeometry];
     if (topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {      // begin_draw checked: both tessellation stages, patches
         key.tess[0] = tcs_now();
@@ -4370,8 +4375,9 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         }
     }
     key.color_count = P.ncolor;
-    if (!P.ncolor && S.stage[kFragment] && !S.stage[kFragment]->refl.outputs.empty()) key.no_out = 1;   // a depth-only pass: no outputs
-    if (!key.no_out && device().features().dynamic_rendering_unused_attachments) {
+    // The two fragment-derived fields below are skipped for a stream-out draw: nothing the fragment shader declares may reach its key.
+    if (!g_draw_xfb && !P.ncolor && S.stage[kFragment] && !S.stage[kFragment]->refl.outputs.empty()) key.no_out = 1;   // a depth-only pass: no outputs
+    if (!g_draw_xfb && !key.no_out && device().features().dynamic_rendering_unused_attachments) {
         // the fragment shader may write outputs the pass has no attachment for: they are listed as unused (format UNDEFINED)
         if (const ShaderInfo* fs = S.stage[kFragment])
             for (const ShaderIo& o : fs->refl.outputs)
@@ -4403,9 +4409,8 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
                                     uses_src1(static_cast<VkBlendFactor>(key.blend_src_a[i])) || uses_src1(static_cast<VkBlendFactor>(key.blend_dst_a[i]))))
             key.dual_src = 1;
     }
-    key.sdr_tone_map = extras::hdr_shown_as_sdr() && S.stage[kFragment] && extras::hdr_tonemap_patched(S.stage[kFragment]->hash) ? 1 : 0;
-    const ShaderInfo* xfb_stage = S.stage[kGeometry] ? S.stage[kGeometry] : S.stage[kVertex];
-    key.xfb = g_xfb_active && device().features().transform_feedback && xfb_stage && xfb_stride(xfb_stage, static_cast<uint32_t>(topo)) ? 1 : 0;
+    key.sdr_tone_map = !g_draw_xfb && extras::hdr_shown_as_sdr() && S.stage[kFragment] && extras::hdr_tonemap_patched(S.stage[kFragment]->hash) ? 1 : 0;
+    key.xfb = g_draw_xfb ? 1 : 0;      // begin_draw decided it (its layout leaves the fragment shader out with it)
     key.depth_format = P.depth_fmt;
     key.stencil_format = P.has_stencil ? P.depth_fmt : VK_FORMAT_UNDEFINED;
     key.samples = P.samples;
@@ -4451,7 +4456,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         TRACE("    logic: fs %s state %d -> key enable %d op %d (mask0 %x, blend0 %d)", S.stage[kFragment]->hash.c_str(), S.color.logic_op, key.logic_op_enable,
               key.logic_op, key.write_mask[0], key.blend_enable[0]);
     if (S.color.alpha_test != 0 && S.color.alpha_test != NVN_ALPHA_FUNC_ALWAYS) log_once("alpha-test", "alpha test is enabled by the game: not implemented (needs a shader variant)");
-    key.uint_samplers = g_draw_uint_samplers;
+    key.uint_samplers = g_draw_xfb ? 0ull : g_draw_uint_samplers;   // a fragment-shader rewrite: no fragment stage runs under stream-out
     return true;
 }
 
@@ -5316,8 +5321,21 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     } else {
         g_gen_tcs = nullptr;
     }
+    {
+        // A draw under transform feedback whose stage has a stream-out variant runs no fragment stage, so its layout and its key leave
+        // the fragment shader out (build_key). Decided once here, before the layout is chosen: the layout must not carry the fragment
+        // shader's descriptors either, or a pipeline prewarmed for this key would be built with a different VkPipelineLayout than the
+        // draw binds. Changing it dirties both the key and the descriptor sets. Ported from MorpheusCode117/xc3-ns2-recomp (f6c26fd, #17).
+        const ShaderInfo* xfb_stage = S.stage[kGeometry] ? S.stage[kGeometry] : vs;
+        const bool xfb = g_xfb_active && device().features().transform_feedback &&
+                         xfb_stride(xfb_stage, S.stage[kGeometry] ? static_cast<uint32_t>(vk_topology(mode)) : 0xffu) != 0;
+        if (xfb != g_draw_xfb) {
+            g_draw_xfb = xfb;
+            g_dirty |= kPipe | kDesc;
+        }
+    }
     if (g_dirty & (kPipe | kDesc)) {
-        const ShaderInfo* stages[6] = {vs, S.stage[kFragment], S.stage[kGeometry], tcs_now(), S.stage[kTessEval], nullptr};
+        const ShaderInfo* stages[6] = {vs, g_draw_xfb ? nullptr : S.stage[kFragment], S.stage[kGeometry], tcs_now(), S.stage[kTessEval], nullptr};
         // 64-entry direct-mapped render-thread cache (layouts live until pipeline_shutdown): avoids mutex + std::map on shader switches
         struct PlSlot { const ShaderInfo* s[6] = {}; const ProgLayout* pl = nullptr; uint64_t gen = 0; };
         constexpr size_t kPlSlots = 64;
@@ -9197,7 +9215,7 @@ void replay_shutdown() {
     g_spool_snap.clear();
     if (g_xfb_counter) device().destroy_buffer(g_xfb_counter);
     g_xfb_counter = gfx::Buffer();
-    g_xfb_began = g_xfb_active = g_xfb_have_counter = false;
+    g_xfb_began = g_xfb_active = g_xfb_have_counter = g_draw_xfb = false;
     g_xfb_slot_of.clear();
     std::memset(g_xfb_addr_of, 0, sizeof g_xfb_addr_of);
     g_xfb_slot_next = g_xfb_cur = g_xfb_n = 0;
