@@ -6,23 +6,27 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  tree-hygiene:
-    name: Tree hygiene & notices
+  guards:
+    name: Guards (game data, config table, scripts)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
-      - name: No game data, keys, or binaries tracked
-        run: |
-          set -eu
-          bad=$(git ls-files | grep -Ei '\.(nsp|xci|nca|nup|ard|arh|nro|nso|kef|kips|keys|spv)$|(^|/)prod\.keys$|(^|/)romfs/|^build/|^game/' || true)
-          if [ -n "$bad" ]; then
-            echo "These files must never be committed:"
-            echo "$bad"
-            exit 1
-          fi
-          echo "ok: no game data tracked"
+      # The real check, not an extension regex: names, folders, sizes and the first bytes of every tracked file, so a
+      # renamed dump is caught too. tools/ci/check_no_game_data.py - the same script the release workflow runs against
+      # the assembled package payload before it is zipped.
+      - name: No game data, keys or dumps tracked
+        run: python3 tools/ci/check_no_game_data.py
+
+      - name: Config table agrees with the code
+        run: python3 tools/ci/config_table.py --check
 
       - name: GPL & third-party notices present
         run: |
@@ -39,16 +43,136 @@ jobs:
           bash -n install.sh lift.sh build.sh run.sh
           echo "ok: shell scripts valid"
 
-  launcher-frontend:
-    name: Launcher frontend build
+  python-tests:
+    name: Tooling tests (Python)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the tooling's optional modules
+        run: python3 -m pip install --quiet lz4 zstandard capstone
+      # Everything under tools/tests: the guards in this workflow, the mods tools, the lifter-patch test (skipped when the
+      # bootstrapped recompiler tree is absent), the setup/pipeline-key tests and the prompt-atlas cell map.
+      - name: Run tools/tests
+        run: python3 -m unittest discover -s tools/tests -p 'test_*.py' -v
+
+  launcher-tests:
+    name: Launcher (frontend build + Rust tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Build launcher UI
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri -> target
+      - name: Build the launcher UI
         working-directory: launcher
         run: |
           npm ci
           npm run build
+      # Two of the launcher's tests are Windows-semantics ones (a Wine Z: path prefix and an exclusive-open file lock) and
+      # fail on Linux for that reason alone; they are skipped here rather than made platform-conditional in the code.
+      - name: cargo test
+        working-directory: launcher/src-tauri
+        run: cargo test -- --skip game_paths_for_wine --skip install_rolls_back_the_app_swap_when_the_payload_is_in_use
+
+  runtime-build:
+    name: Runtime build (Linux, no lift)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools and system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build curl git unzip pkg-config \
+            libsdl3-dev libvulkan-dev mesa-vulkan-drivers libvpx-dev libvorbis-dev libogg-dev libdav1d-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
+            libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev
+      - name: Fetch pinned dependency sources
+        run: |
+          set -euo pipefail
+          DEPS="$PWD/build/deps-src"
+          mkdir -p "$DEPS"
+          fetch() {
+            local dir="$DEPS/$1" url="$2"
+            if [ -d "$dir" ]; then echo "$1: already present"; return 0; fi
+            local tmp; tmp="$(mktemp -d)"
+            curl -sSL --fail --retry 3 "$url" -o "$tmp/pkg"
+            mkdir -p "$tmp/x"
+            case "$url" in
+              *.zip) unzip -q "$tmp/pkg" -d "$tmp/x" ;;
+              *)     tar -xf "$tmp/pkg" -C "$tmp/x" ;;
+            esac
+            local root="$tmp/x"
+            if [ "$(ls -A "$root" | wc -l)" -eq 1 ] && [ -d "$root"/*/ ]; then root="$(ls -d "$root"/*/)"; fi
+            mv "$root" "$dir"
+            rm -rf "$tmp"
+            echo "$1: fetched"
+          }
+          fetch sdl3-src             https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz
+          fetch vulkan_headers-src   https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
+          fetch volk-src             https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
+          fetch vma-src              https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/archive/refs/tags/v3.4.0.zip
+          fetch imgui-src            https://github.com/ocornut/imgui/archive/refs/tags/v1.92.9b.zip
+          fetch zstd-src             https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+      # Builds the runtime and both test executables. CTEST_ARGS=-N makes build.sh list the tests instead of running them,
+      # so this job is a compile gate: it fails on a broken build, not on a driver the runner does not have.
+      - name: Build runtime and test executables
+        run: CTEST_ARGS=-N ./build.sh tests --skip-lift --jobs 4
+
+  runtime-tests:
+    name: Runtime CTest (informational until a runner baseline exists)
+    runs-on: ubuntu-24.04
+    needs: runtime-build
+    # ctest_gate.py turns this into a real gate once tools/ci/ctest_known_failures.txt lists what this runner actually
+    # fails on. Until then the job reports, so a fresh environment cannot make every PR red for reasons PRs do not cause.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools and system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build curl git unzip pkg-config \
+            libsdl3-dev libvulkan-dev mesa-vulkan-drivers libvpx-dev libvorbis-dev libogg-dev libdav1d-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
+            libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev
+      - name: Fetch pinned dependency sources
+        run: |
+          set -euo pipefail
+          DEPS="$PWD/build/deps-src"
+          mkdir -p "$DEPS"
+          fetch() {
+            local dir="$DEPS/$1" url="$2"
+            if [ -d "$dir" ]; then echo "$1: already present"; return 0; fi
+            local tmp; tmp="$(mktemp -d)"
+            curl -sSL --fail --retry 3 "$url" -o "$tmp/pkg"
+            mkdir -p "$tmp/x"
+            case "$url" in
+              *.zip) unzip -q "$tmp/pkg" -d "$tmp/x" ;;
+              *)     tar -xf "$tmp/pkg" -C "$tmp/x" ;;
+            esac
+            local root="$tmp/x"
+            if [ "$(ls -A "$root" | wc -l)" -eq 1 ] && [ -d "$root"/*/ ]; then root="$(ls -d "$root"/*/)"; fi
+            mv "$root" "$dir"
+            rm -rf "$tmp"
+            echo "$1: fetched"
+          }
+          fetch sdl3-src             https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz
+          fetch vulkan_headers-src   https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
+          fetch volk-src             https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
+          fetch vma-src              https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/archive/refs/tags/v3.4.0.zip
+          fetch imgui-src            https://github.com/ocornut/imgui/archive/refs/tags/v1.92.9b.zip
+          fetch zstd-src             https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+      - name: Build and gate the suite
+        run: |
+          CTEST_ARGS=-N ./build.sh tests --skip-lift --jobs 4
+          python3 tools/ci/ctest_gate.py --build-dir build/native --jobs 4

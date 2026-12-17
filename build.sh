@@ -15,6 +15,7 @@
 #   --runtime-only the runtime libraries only (no lifted code, no boot executable)
 #   --skip-lift    do not compile the lifted game code (link with the objects that are already there)
 #   --config-only  configure and exit
+#   CTEST_ARGS     extra flags for the ctest run in `tests` (env), e.g. -N to build without running
 #
 # The lifted code (build/lift) is NOT produced here: it is lifted from the game's own ExeFS by nxrecomp
 # (third_party/nxrecomp) and is not part of the repository. This script compiles build/lift/<module>/*.cpp with the flags
@@ -189,7 +190,9 @@ done
 [ $rc_all -ne 0 ] && exit 1
 if [ "$RUN_TESTS" = 1 ]; then
     log "ctest ($RT_BUILD)"
-    ctest --test-dir "$RT_BUILD" --output-on-failure -j "$JOBS"
+    # CTEST_ARGS lets CI add flags without a second code path (e.g. -N to build only, or --output-junit).
+    # shellcheck disable=SC2086
+    ctest --test-dir "$RT_BUILD" --output-on-failure -j "$JOBS" ${CTEST_ARGS:-}
     exit $?
 fi
 [ "$RUNTIME_ONLY" = 1 ] && { log "runtime done"; exit 0; }

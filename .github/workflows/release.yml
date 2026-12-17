@@ -637,7 +637,10 @@ jobs:
           tar -xJf /tmp/zig-linux.tar.xz --strip-components=1 -C "$APP/tools/zig"
           rm -f /tmp/zig-linux.tar.xz
 
-          # 6. Repack AppDir into a standalone AppImage with appimagetool
+          # 6. The payload must not carry anything derived from the game (safety net over what actually ships).
+          python3 tools/ci/check_no_game_data.py --profile payload --root "$APP"
+
+          # 7. Repack AppDir into a standalone AppImage with appimagetool
           curl -sSL --fail --retry 3 \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
             -o /tmp/appimagetool
@@ -766,7 +769,11 @@ jobs:
           $zigInner = Get-ChildItem $zigTmp -Directory | Select-Object -First 1
           Move-Item "$($zigInner.FullName)\*" "$app\tools\zig\"
 
-          # 7. Package into zip + collect release assets
+          # 7. The package must not carry anything derived from the game. It is assembled from our own build, so this is
+          # a safety net over what actually ships, not over what was committed.
+          python tools\ci\check_no_game_data.py --profile payload --root $pkg
+
+          # 8. Package into zip + collect release assets
           New-Item -ItemType Directory -Force release-assets | Out-Null
           Compress-Archive -Path "$pkg\*" -DestinationPath "release-assets\xc3-ns2-windows-x64.zip" -CompressionLevel Optimal
 
@@ -787,6 +794,9 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: The tracked tree carries no game data
+        run: python3 tools/ci/check_no_game_data.py
 
       - name: Generate SHA256SUMS.txt
         working-directory: dist
