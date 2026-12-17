@@ -345,9 +345,13 @@ struct Renderer::Impl {
                 NXLOG_I(kTag, "HDR: surface offers HDR10 %s, scRGB %s; display %s: hdr %s, peak %.0f nits, SDR white %.0f nits (%s)", o10 ? "yes" : "no", osc ? "yes" : "no",
                         di.monitor, di.hdr_enabled ? "on" : "off", di.max_nits, di.sdr_white_nits, di.how);
             }
-            if (!headless && mode == extras::HdrMode::Auto && !(di.valid && di.hdr_enabled)) {
-                // the NVIDIA driver lists HDR10 and scRGB surface formats whether or not Windows HDR is on for the monitor, so "auto" needs Windows' own answer
-                if (o10 || osc) NXLOG_I(kTag, "HDR: the surface lists HDR formats but Windows does not report HDR on for this monitor (%s): SDR output (set [hdr] mode = on to force HDR)", di.how);
+            // "auto" wants HDR when the display is in HDR mode. On Windows the driver lists HDR formats whether or not Windows HDR is on
+            // (an NVIDIA habit), so the OS has to answer (query_display_hdr). Everywhere else that query answers "not known"
+            // (win_display.cpp is Windows only) and the compositor's own answer is the surface format list: Mutter and KWin only
+            // offer HDR10 on an output that is in HDR mode, so listing it IS the display being on.
+            const bool display_in_hdr = di.valid ? di.hdr_enabled : (o10 || osc);
+            if (!headless && mode == extras::HdrMode::Auto && !display_in_hdr) {
+                if (o10 || osc) NXLOG_I(kTag, "HDR: the surface lists HDR formats but the display is not reported in HDR mode (%s): SDR output (set [hdr] mode = on to force HDR)", di.how);
                 o10 = osc = false;
             }
             const bool pick10 = es.hdr.format == extras::HdrFormat::Hdr10 ? o10 : es.hdr.format == extras::HdrFormat::ScRgb ? false : o10;
@@ -357,7 +361,7 @@ struct Renderer::Impl {
             if (pick10) wanted = extras::OutputKind::Hdr10;
             else if (pickSc) wanted = extras::OutputKind::ScRgb;
             hs.scene_hdr = wanted != extras::OutputKind::Sdr8 || forced;
-            hs.display_hdr = di.hdr_enabled;
+            hs.display_hdr = display_in_hdr;
             hs.display_peak_nits = di.valid ? di.max_nits : 0.0f;
             hs.display_sdr_white_nits = di.valid ? di.sdr_white_nits : 80.0f;
             extras::hdr_resolve_levels(es.hdr, di.valid && di.hdr_enabled, di.valid ? di.max_nits : 0.0f, di.sdr_white_nits, &hs.paper_white_nits, &hs.peak_nits);
