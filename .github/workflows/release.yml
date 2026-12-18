@@ -315,7 +315,7 @@ jobs:
             libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev \
             libdbus-1-dev libudev-dev libasound2-dev libpulse-dev \
             libpipewire-0.3-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev \
-            clang lld
+            libxtst-dev clang lld
 
       - name: Install Zig 0.14.0 (compiler for runtime + bundled tool)
         run: |
