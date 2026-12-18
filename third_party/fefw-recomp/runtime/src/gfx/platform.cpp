@@ -116,12 +116,11 @@ input::PadKind pad_kind(SDL_Gamepad* pad) {
     switch (SDL_GetGamepadType(pad)) {
         case SDL_GAMEPAD_TYPE_XBOX360:
         case SDL_GAMEPAD_TYPE_XBOXONE:
-        // SDL3 knows the Steam Controller (and Steam Input's virtual pad) as its own type; it prints ABXY like an Xbox pad, and
-        // leaving it "other" is what made a Steam pad show no prompt style and read as an unknown device (issue #6).
-        case SDL_GAMEPAD_TYPE_STEAM:
-        // A pad SDL only knows by its standard layout: the Xbox glyphs are the least wrong thing to show.
-        case SDL_GAMEPAD_TYPE_STANDARD:
             return input::PadKind::Xbox;
+        // NOTE: leaving SDL_GAMEPAD_TYPE_STANDARD/STEAM as "other" on purpose. The kind decides the prompt style when it is
+        // set to auto, and the style decides whether A/B are swapped for a south-confirm layout: mapping the generic type to
+        // Xbox flipped the confirm button on pads that report STANDARD (0.2.4 regression: "the menu did the wrong thing").
+        // A Steam pad gets its glyphs from [play] prompts, not from here.
         case SDL_GAMEPAD_TYPE_PS3:
         case SDL_GAMEPAD_TYPE_PS4:
         case SDL_GAMEPAD_TYPE_PS5:
