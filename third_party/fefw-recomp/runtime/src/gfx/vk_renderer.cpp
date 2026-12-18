@@ -18,6 +18,7 @@
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
 #include "nxrt/platform.h"
+#include "extras/hdr_nvn.h"
 #include "extras/framegen.h"
 #include "extras/hdr_live.h"
 #include "extras/hdr_capture.h"
@@ -165,6 +166,10 @@ struct Renderer::Impl {
     extras::OutputKind wanted = extras::OutputKind::Sdr8;     // what the settings and the surface asked for at creation
     bool offer10 = false, offer_sc = false;                   // the HDR swapchain flavours the surface offered at the decision
     extras::OutputKind built_kind = extras::OutputKind::Sdr8; // what the last swapchain was made for (live [hdr] mode / format)
+    // The guard below forces SDR output for the rest of the run when the HDR scene path runs without a patched tone map, and
+    // counts the HDR frames it has seen while that is still true.
+    bool sdr_fallback = false;
+    uint64_t hdr_unpatched_frames = 0;
     extras::OutputKind kind = extras::OutputKind::Sdr8;       // what the swapchain in use carries
     VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     uint32_t format_serial = 0;
@@ -400,6 +405,7 @@ struct Renderer::Impl {
 
     // The output the settings ask for now: SDR with [hdr] mode = off, else the [hdr] format among what the surface offered (live)
     extras::OutputKind live_kind() const {
+        if (sdr_fallback) return extras::OutputKind::Sdr8;   // the HDR guard fired: this run stays on the SDR path
         if (wanted == extras::OutputKind::Sdr8 || headless) return wanted;
         const extras::Settings es = extras::settings();
         if (es.hdr.mode == extras::HdrMode::Off) return extras::OutputKind::Sdr8;
@@ -740,6 +746,23 @@ bool Renderer::begin_frame(FrameInfo* out) {
         s.last_px_h = ph;
     }
     if (s.wanted != extras::OutputKind::Sdr8 && s.live_kind() != s.built_kind) s.dirty = true;   // [hdr] mode / format changed (live)
+    // The HDR guard: the scene path is on (the game renders into the HDR scene pipeline) but no tone-map shader was ever patched,
+    // which is the state that drew a black world with a live HUD on builds before the matcher fix (issue reports, 2026-12-17). The
+    // patch happens during pipeline preparation, well inside two seconds of frames, so a longer stretch means it is not coming.
+    // Falling back to SDR turns a black picture into the correct SDR one, whatever the driver did.
+    if (!s.sdr_fallback && s.built_kind != extras::OutputKind::Sdr8 && extras::hdr_scene_active() && !extras::hdr_highlights_kept()) {
+        if (++s.hdr_unpatched_frames == 120) {
+            s.sdr_fallback = true;
+            s.dirty = true;
+            NXLOG_W(kTag,
+                    "HDR: the HDR scene path has presented %llu frames without a patched tone-map shader (that picture would be black or "
+                    "washed out): falling back to SDR output for the rest of this run. The tone map could not be matched - please report it "
+                    "with this log and the GPU/driver",
+                    static_cast<unsigned long long>(s.hdr_unpatched_frames));
+        }
+    } else if (s.hdr_unpatched_frames != 0) {
+        s.hdr_unpatched_frames = 0;
+    }
     if (s.dirty && !s.recreate(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph))) {
         s.st.skipped++;
         return false;
