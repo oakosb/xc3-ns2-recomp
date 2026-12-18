@@ -314,7 +314,8 @@ jobs:
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
             libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev \
             libdbus-1-dev libudev-dev libasound2-dev libpulse-dev \
-            libpipewire-0.3-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev
+            libpipewire-0.3-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev \
+            clang lld
 
       - name: Install Zig 0.14.0 (compiler for runtime + bundled tool)
         run: |
@@ -382,6 +383,26 @@ jobs:
           fetch imgui-src            https://github.com/ocornut/imgui/archive/refs/tags/v1.92.9b.zip
           fetch zstd-src             https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
 
+      - name: Build SDL3 with the host compiler (it has libudev)
+        # SDL enumerates HID gamepads through libudev. The runtime is built with Zig for its older-glibc target, but
+        # Zig cannot see libudev.h, so SDL compiled udev out and 0.2.5 shipped with every controller invisible. Build
+        # SDL with clang against the system headers and link that.
+        run: |
+          set -euo pipefail
+          DEPS="$PWD/build/deps-src"
+          cmake -S "$DEPS/sdl3-src" -B "$DEPS/sdl3-host" -G Ninja \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
+            -DSDL_LIBUDEV=ON \
+            -DCMAKE_INSTALL_PREFIX="$DEPS/sdl3-host-install"
+          cmake --build "$DEPS/sdl3-host" -j"$(nproc)"
+          cmake --install "$DEPS/sdl3-host"
+          if ! strings "$DEPS/sdl3-host-install/lib/libSDL3.a" | grep -q "libudev.so"; then
+            echo "the clang-built SDL3 has no libudev: controllers would not work" >&2
+            exit 1
+          fi
+          echo "SDL3 for the package: $(grep -h '^Version:' "$DEPS/sdl3-host-install"/lib/pkgconfig/sdl3.pc), udev on"
+
       - name: Build native Linux runtime libraries & XC3 entry objects
         run: |
           set -euo pipefail
@@ -433,7 +454,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$CODEC_PREFIX" >/dev/null
           cmake --build "$CODEC_SRC/vorbis-build" --target install -j"$(nproc)" >/dev/null
 
-          export PKG_CONFIG_PATH="$CODEC_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          export PKG_CONFIG_PATH="$REPO/build/deps-src/sdl3-host-install/lib/pkgconfig:$CODEC_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           # SDL_LIBUDEV=ON is asked for because SDL enumerates HID gamepads through libudev; built without it SDL sees
           # no pad at all (only /dev/input/js*, which most pads do not have). NOTE: the Zig toolchain cannot see
           # libudev.h today ("Looking for libudev.h - not found"), so SDL still compiles udev out and the staged-SDL
@@ -445,8 +466,7 @@ jobs:
             -DCMAKE_RANLIB="$RANLIB_WRAP" \
             -DCMAKE_BUILD_TYPE=Release \
             -DNXRT_ASTC2BC7=OFF \
-            -DNXRT_SYSTEM_SDL3=OFF \
-            -DSDL_LIBUDEV=ON \
+            -DNXRT_SYSTEM_SDL3=ON \
             -DNXRT_LIBVPX_ROOT="$CODEC_PREFIX" \
             -DNXRT_VORBIS_ROOT="$CODEC_PREFIX" \
             -DNXRECOMP_DIR="$REPO/third_party/nxrecomp" \
@@ -454,7 +474,6 @@ jobs:
             -DNXRT_TEST_GAME=fefw \
             -DFETCHCONTENT_BASE_DIR="$DEPS_CACHE" \
             -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
-            -DFETCHCONTENT_SOURCE_DIR_SDL3="$DEPS_CACHE/sdl3-src" \
             -DFETCHCONTENT_SOURCE_DIR_VULKAN_HEADERS="$DEPS_CACHE/vulkan_headers-src" \
             -DFETCHCONTENT_SOURCE_DIR_VOLK="$DEPS_CACHE/volk-src" \
             -DFETCHCONTENT_SOURCE_DIR_VMA="$DEPS_CACHE/vma-src" \
