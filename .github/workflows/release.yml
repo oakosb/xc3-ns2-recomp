@@ -434,6 +434,10 @@ jobs:
           cmake --build "$CODEC_SRC/vorbis-build" --target install -j"$(nproc)" >/dev/null
 
           export PKG_CONFIG_PATH="$CODEC_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          # SDL_LIBUDEV=ON is asked for because SDL enumerates HID gamepads through libudev; built without it SDL sees
+          # no pad at all (only /dev/input/js*, which most pads do not have). NOTE: the Zig toolchain cannot see
+          # libudev.h today ("Looking for libudev.h - not found"), so SDL still compiles udev out and the staged-SDL
+          # guard below fails the build. That is deliberate: it refuses to publish a package whose pads are invisible.
           cmake -S "$RUNTIME" -B "$RT_BUILD" -G Ninja \
             -DCMAKE_C_COMPILER="$CC_WRAP" \
             -DCMAKE_CXX_COMPILER="$CXX_WRAP" \
@@ -442,12 +446,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DNXRT_ASTC2BC7=OFF \
             -DNXRT_SYSTEM_SDL3=OFF \
-            # SDL enumerates HID pads through libudev; compiled without it, SDL sees no gamepad at all
-            # (only /dev/input/js*, which most pads do not have). Ask for it and verify below.
             -DSDL_LIBUDEV=ON \
-            # Zig's bundled libc headers do not carry libudev.h, so give the compiler the system includes for the
-            # SDL configure checks (SDL_LIBUDEV above), or udev is silently compiled out and pads are invisible.
-            "-DCMAKE_C_FLAGS=-I/usr/include -I/usr/include/x86_64-linux-gnu" \
             -DNXRT_LIBVPX_ROOT="$CODEC_PREFIX" \
             -DNXRT_VORBIS_ROOT="$CODEC_PREFIX" \
             -DNXRECOMP_DIR="$REPO/third_party/nxrecomp" \
