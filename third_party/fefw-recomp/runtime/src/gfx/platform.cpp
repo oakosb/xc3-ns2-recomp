@@ -339,10 +339,11 @@ bool init(const InitOptions& opt) {
     SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "0");
     SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SPEED_SCALE, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-    // The Steam Controller / Steam Deck controller are read through SDL's HIDAPI driver, which is off by default; with Steam Input
-    // on top of it the physical pad is hidden behind a virtual one, and without either SDL opens the device but reports no buttons
-    // (issue #6). [play] steam_input = 0 turns the driver back off for a setup where Steam's own emulation is the one to use.
-    static const bool hidapi_steam = config_get_bool("play", "hidapi_steam", true);
+    // The Steam Controller is read through SDL's HIDAPI driver, which SDL leaves off by default. Turning it on changes how SDL
+    // claims Steam devices, so it is opt-in: 0.2.4 enabled it for everyone and that is the only change in that release that could
+    // affect other pads, which is not a trade worth making for one controller (it broke pads for at least one user). A Steam pad
+    // reports itself in the log ("gamepad N added: ... kind=...") either way; `[play] hidapi_steam = 1` enables the driver.
+    static const bool hidapi_steam = config_get_bool("play", "hidapi_steam", false);
     if (hidapi_steam) SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
 
     SDL_InitFlags flags = SDL_INIT_VIDEO | SDL_INIT_EVENTS;
@@ -353,6 +354,18 @@ bool init(const InitOptions& opt) {
     }
     g_inited = true;
     g_quit = false;
+    if (opt.gamepads) {
+        int njoy = 0;
+        SDL_JoystickID* ids = SDL_GetJoysticks(&njoy);
+        NXLOG_I(kTag, "gamepads on, %d joystick(s), hidapi steam %s", njoy,
+                hidapi_steam ? "on" : "off");
+        for (int i = 0; i < njoy; ++i) {
+            const char* name = SDL_GetJoystickNameForID(ids[i]);
+            NXLOG_I(kTag, "joystick %d: \"%s\" gamepad=%d type=%d", static_cast<int>(ids[i]), name ? name : "?",
+                    SDL_IsGamepad(ids[i]) ? 1 : 0, static_cast<int>(SDL_GetGamepadTypeForID(ids[i])));
+        }
+        SDL_free(ids);
+    }
     const int v = SDL_GetVersion();
     NXLOG_I(kTag, "SDL %d.%d.%d initialised (gamepads %s)", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v),
             SDL_VERSIONNUM_MICRO(v), opt.gamepads ? "on" : "off");
