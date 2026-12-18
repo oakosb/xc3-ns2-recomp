@@ -847,9 +847,13 @@ jobs:
           1080p the scene tops out at: the reconstruction now fills its scaled output region, and the render share is clamped
           to what the upscaler accepts (720p Performance uses 960x540 instead of an invalid 640x360).
 
-          **Controllers.** 0.2.4 turned SDL's Steam HIDAPI driver on for everyone; that broke pads for some players, so it is
-          opt-in again (`[play] hidapi_steam = 1` for a Steam Controller that needs it). The log now lists every joystick SDL
-          sees, which makes a controller report answerable.
+          **Controllers.** 0.2.4 changed three things for every pad and they were not safe defaults, so they are opt-in again:
+          SDL's Steam HIDAPI driver (`[play] hidapi_steam = 1`), the raw joystick-button fallback for pads SDL cannot map
+          (`[play] raw_pad_buttons = 1`, it could press the wrong buttons), and the generic pad kind mapping, which flipped the
+          A/B confirm swap. Default pad behaviour is 0.2.3's again. Linux pads that are listed but give no input usually need
+          hidraw access: `sudo cp dev/udev/60-xc3-ns2-gamepads.rules /etc/udev/rules.d/` then replug (see
+          `docs/LINUX-CONTROLLERS.md`). The log now lists every joystick SDL sees and names the kernel device when it sees none,
+          so a controller report can be answered from `nxrt.log`.
 
           **HDR: a black world with a live HUD is fixed.** With `[hdr] mode = auto` on an HDR display, the scene was drawn as if it
           were HDR while XC3's own 8-bit tone map still ran, which came out black (HUD visible, world gone). Two reasons: the matcher
