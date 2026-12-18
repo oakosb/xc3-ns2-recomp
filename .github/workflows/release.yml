@@ -828,22 +828,24 @@ jobs:
 
           Everything needed to lift, compile and translate shaders ships inside the package. No game files are included.
 
-          ### What is new in 0.2.3
+          ### What is new in 0.2.4
 
-          **Performance** — replay fast paths and a spin-lock command buffer; pipelines build off the render thread; TSC system
-          tick, O(1) RSS, cheaper scheduler polls; colour-feedback barriers stay inside the pass, in-pass occlusion queries,
-          zero-copy Intel feedback reads, TAAU shared-memory tiles.
+          **HDR: a black world with a live HUD is fixed.** With `[hdr] mode = auto` on an HDR display, the scene was drawn as if it
+          were HDR while XC3's own 8-bit tone map still ran, which came out black (HUD visible, world gone). Two reasons: the matcher
+          looked for an instruction the runtime rewrites while loading a module, and it did not know the Switch 2 tone-map shape.
+          Both are fixed, the window keeps the game's own highlights above paper white, and — as a safety net — a run whose tone map
+          still cannot be matched now says so in the log and falls back to SDR output instead of a black picture.
 
-          **Rendering** — particle simulator switch fallthrough, geometry-output reset on every emit, flat attributes from the
-          last vertex, console XFB counters; skybox feedback, divisor>1 instancing, TAAU LDR/mask, 3D render targets, Intel ANV
-          smoke flicker; NVIDIA NaN min/max, console sRGB encode for SDR.
+          **HDR on Linux** — `auto` now takes the compositor's own answer (Mutter and KWin only offer HDR10 on an output that is in
+          HDR mode), and the display is read from its EDID, so the levels are right instead of sitting on the 80-nit minimum.
 
-          **Stability** — device-loss reports and a clean exit, plus a stale-descriptor hang fix on Intel; pipeline-fault capture
-          and shader refusal for the Intel `igc64` compiler; 48 GB memory ceiling, write-watch burst fix, thread-exit unwind;
-          texture-lifetime and layered-copy fixes; Android PowerVR bring-up.
+          **Steam Controller and Steam Input** — SDL's Steam pad type is recognised (it was "other", so prompts and the pad did
+          nothing), SDL's HIDAPI Steam driver is enabled (`[play] hidapi_steam`, on by default), and a pad that reports no gamepad
+          buttons at all — Steam Input's virtual pad is one — falls back to its raw joystick buttons.
 
-          **Setup** — `install.sh` (and the launcher's Set up) bootstrap the pinned `nxrecomp` tarball, since the old upstream
-          clone is gone.
+          **Fixes carried in** — CPU-readable render targets of any size (save-slot pictures were blank), the pipeline deferral no
+          longer skips one-shot or stream-out draws, the diagnostic reporter no longer crashes when the graphics device is gone,
+          write-watch bursts keep every page, and texture preparation moved to the 64 KB threshold the measurements asked for.
 
           ### Scope
 
@@ -856,6 +858,6 @@ jobs:
           # "read dist/runtime: is a directory" (run 47968356209).
           mapfile -t ASSETS < <(find dist -maxdepth 1 -type f ! -name SHA256SUMS.txt | sort)
           gh release create "$TAG" "${ASSETS[@]}" dist/SHA256SUMS.txt \
-            --title "XC3 NS2 $TAG — Performance, Rendering & Stability" \
+            --title "XC3 NS2 $TAG — HDR, Steam Input & Stability" \
             --notes-file release-notes.md \
             $PRERELEASE_FLAG
