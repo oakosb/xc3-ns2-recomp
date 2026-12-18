@@ -51,3 +51,12 @@ hidapi_steam = 1
 
 With the udev rules above and that key set, `nxrt.log` should list the controller as a gamepad and buttons should
 reach the game.
+
+## Notes from real pads
+
+**8BitDo Ultimate 2C (USB dongle, 2dc8:310a).** D-input works: the kernel exposes a joystick node and SDL maps it
+(`gamepad 3 added: "8BitDo Ultimate 2C Wireless Controller" kind=Xbox`). In X-input mode this dongle did not
+enumerate a joystick at all on Linux - it reported the device as `8BitDo IDLE` with only Keyboard and Mouse
+interfaces, which is also what it does when no controller is linked. If a pad seems dead, check
+`/sys/class/input/event*/device/name` first: Keyboard/Mouse entries mean the device is not in gamepad mode, and
+no amount of udev or SDL work will change that.
