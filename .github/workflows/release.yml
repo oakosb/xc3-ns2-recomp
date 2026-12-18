@@ -445,6 +445,9 @@ jobs:
             # SDL enumerates HID pads through libudev; compiled without it, SDL sees no gamepad at all
             # (only /dev/input/js*, which most pads do not have). Ask for it and verify below.
             -DSDL_LIBUDEV=ON \
+            # Zig's bundled libc headers do not carry libudev.h, so give the compiler the system includes for the
+            # SDL configure checks (SDL_LIBUDEV above), or udev is silently compiled out and pads are invisible.
+            "-DCMAKE_C_FLAGS=-I/usr/include -I/usr/include/x86_64-linux-gnu" \
             -DNXRT_LIBVPX_ROOT="$CODEC_PREFIX" \
             -DNXRT_VORBIS_ROOT="$CODEC_PREFIX" \
             -DNXRECOMP_DIR="$REPO/third_party/nxrecomp" \
@@ -496,7 +499,8 @@ jobs:
           if [ -z "$SDL3_LIB" ]; then echo "libSDL3.a not found: SDL3 did not build" >&2; exit 1; fi
           # A SDL built without libudev cannot enumerate HID gamepads: the package shipped that way once and every
           # controller was invisible on Linux. Fail the release instead (0.2.5 shipped it).
-          if ! nm "$SDL3_LIB" 2>/dev/null | grep -qi udev; then
+          # SDL dlopens libudev (no link-time symbol), so the soname string is what proves it is compiled in.
+          if ! strings "$SDL3_LIB" | grep -q "libudev.so"; then
             echo "libSDL3.a was built without libudev: controllers would not work on Linux" >&2
             exit 1
           fi
