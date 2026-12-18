@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "play/pad_map.h"
+#include "nxrt/config.h"
 #include "nxrt/input_source.h"
 #include "nxrt/platform.h"
 
@@ -45,7 +46,9 @@ platform::GamepadRaw raw_state(uint32_t buttons, uint32_t raw_buttons) {
 }  // namespace
 
 // SDL opens the device as a gamepad but reports no gamepad buttons: the raw joystick bits still arrive, in SDL's standard order.
+// The fallback is opt-in ([play] raw_pad_buttons), because guessing the order can press the wrong buttons on other pads.
 NXTEST(raw_joystick_buttons_are_used_when_sdl_maps_none) {
+    nxrt::config_set("play", "raw_pad_buttons", "1");   // map_pad reads this once, on its first call
     const play::PadSettings cfg = label_mode();
     CHECK_EQ(run(raw_state(0, 1u << kSouth), cfg).buttons, hid::btn(hid::kBtnA));    // SOUTH prints A
     CHECK_EQ(run(raw_state(0, 1u << kEast), cfg).buttons, hid::btn(hid::kBtnB));     // EAST prints B
@@ -55,6 +58,7 @@ NXTEST(raw_joystick_buttons_are_used_when_sdl_maps_none) {
 
 // A reported gamepad button wins over the raw bit at that position: the fallback is only for a pad SDL could not map.
 NXTEST(a_mapped_button_wins_over_the_raw_bit) {
+    nxrt::config_set("play", "raw_pad_buttons", "1");
     const play::PadSettings cfg = label_mode();
     CHECK_EQ(run(raw_state(1u << kNorth, 1u << kSouth), cfg).buttons, hid::btn(hid::kBtnY));   // NORTH only
     CHECK_EQ(run(raw_state(1u << kSouth, 0), cfg).buttons, hid::btn(hid::kBtnA));
