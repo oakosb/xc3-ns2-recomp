@@ -1,0 +1,24 @@
+# Gamepad access for XC3 NS2 (and anything else using SDL's HIDAPI on Linux).
+#
+# SDL reads most modern pads through HIDAPI, which opens the gamepad interface's /dev/hidraw node read-write.
+# Without that access the pad is still enumerated by udev, so SDL lists it, but every read comes back empty -
+# the Steam Controller never leaves its keyboard/mouse "lizard" mode, and a PS4/PS5 or 8BitDo pad simply
+# reports no buttons. Distributions ship rules for some of these (Steam's own rules cover part of it), but not
+# all vendors and not all nodes.
+#
+#   sudo cp 60-xc3-ns2-gamepads.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw
+# then unplug and replug the pad.
+#
+# TAG+="uaccess" grants the logged-in user of the active seat access; it is the same mechanism systemd uses
+# for sound and input devices.
+KERNEL=="hidraw*", ATTRS{idVendor}=="28de", TAG+="uaccess"   # Valve: Steam Controller, Steam Deck controls
+KERNEL=="hidraw*", ATTRS{idVendor}=="054c", TAG+="uaccess"   # Sony: DualShock 4, DualSense
+KERNEL=="hidraw*", ATTRS{idVendor}=="045e", TAG+="uaccess"   # Microsoft: Xbox controllers
+KERNEL=="hidraw*", ATTRS{idVendor}=="057e", TAG+="uaccess"   # Nintendo: Switch Pro, Joy-Cons
+KERNEL=="hidraw*", ATTRS{idVendor}=="2dc8", TAG+="uaccess"   # 8BitDo
+KERNEL=="hidraw*", ATTRS{idVendor}=="046d", TAG+="uaccess"   # Logitech
+KERNEL=="hidraw*", ATTRS{idVendor}=="0f0d", TAG+="uaccess"   # Hori
+KERNEL=="hidraw*", ATTRS{idVendor}=="20d6", TAG+="uaccess"   # BDA / PowerA
+# A Steam virtual pad (Steam Input) needs the same access as the physical one.
+KERNEL=="hidraw*", ATTRS{idVendor}=="28de", ATTRS{idProduct}=="11ff", TAG+="uaccess"

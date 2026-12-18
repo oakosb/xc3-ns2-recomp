@@ -4,6 +4,10 @@
 #include "nxrt/platform.h"
 
 #include <SDL3/SDL.h>
+
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <SDL3/SDL_vulkan.h>
 
 #include <atomic>
@@ -359,6 +363,28 @@ bool init(const InitOptions& opt) {
         SDL_JoystickID* ids = SDL_GetJoysticks(&njoy);
         NXLOG_I(kTag, "gamepads on, %d joystick(s), hidapi steam %s", njoy,
                 hidapi_steam ? "on" : "off");
+        if (njoy == 0) {
+            // A pad that SDL cannot see at all is a different problem from a pad it sees but cannot map, and the two look the
+            // same to a player. Say which one it is: look for a gamepad-ish name in the kernel's input devices.
+            int hinted = 0;
+            std::error_code ec;
+            for (const auto& e : std::filesystem::directory_iterator("/sys/class/input", ec)) {
+                const std::string n = e.path().filename().string();
+                if (n.compare(0, 5, "event") != 0) continue;
+                std::ifstream f(e.path() / "device" / "name");
+                std::string name;
+                if (!std::getline(f, name)) continue;
+                if (name.find("Controller") == std::string::npos && name.find("Gamepad") == std::string::npos &&
+                    name.find("Xbox") == std::string::npos && name.find("DualSense") == std::string::npos &&
+                    name.find("DualShock") == std::string::npos && name.find("8BitDo") == std::string::npos)
+                    continue;
+                if (hinted++ < 4)
+                    NXLOG_W(kTag, "no gamepad from SDL, but the kernel has \"%s\" (%s): either it is in a keyboard/mouse mode, or the "
+                                  "SDL3 this build uses was made without libudev and cannot see HID pads",
+                            name.c_str(), n.c_str());
+            }
+            if (!hinted) NXLOG_I(kTag, "no gamepad from SDL and no gamepad-like input device in /sys/class/input");
+        }
         for (int i = 0; i < njoy; ++i) {
             const char* name = SDL_GetJoystickNameForID(ids[i]);
             NXLOG_I(kTag, "joystick %d: \"%s\" gamepad=%d type=%d", static_cast<int>(ids[i]), name ? name : "?",

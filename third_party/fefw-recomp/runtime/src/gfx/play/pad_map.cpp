@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 
+#include "nxrt/config.h"
 #include "nxrt/log.h"
 
 namespace nxrt::play {
@@ -85,12 +86,16 @@ void map_pad(const platform::GamepadRaw& raw, const PadSettings& cfg, hid::NpadI
     // virtual/synthetic pad, a device SDL has no mapping for); only the device's own joystick bits carry the input then
     // (platform.h GamepadRaw::raw_buttons, HANDOVER 86.11). Use those with the standard gamepad button order - the order SDL's
     // own mapping would have produced - and say so once per process, because a non-standard layout could differ.
+    // Off by default: the device's own button order is not SDL's standard order on every pad, so guessing it turned "this pad
+    // does nothing" into "this pad presses the wrong things" (0.2.4 report: buttons worked, the menu did the wrong thing). Only
+    // for a pad whose gamepad mapping is genuinely missing, and only when asked: [play] raw_pad_buttons = 1.
+    static const bool raw_fallback = nxrt::config_get_bool("play", "raw_pad_buttons", false);
     uint32_t buttons = raw.buttons;
-    if (!buttons && raw.raw_buttons) {
+    if (!buttons && raw.raw_buttons && raw_fallback) {
         buttons = raw.raw_buttons;
         static std::atomic<bool> told{false};
         if (!told.exchange(true))
-            NXLOG_I("nvn.pad", "pad: SDL reports no gamepad buttons, using the device's raw joystick buttons (standard order)");
+            NXLOG_I("nvn.pad", "pad: SDL reports no gamepad buttons, using the device's raw joystick buttons (standard order, [play] raw_pad_buttons)");
     }
 
     for (int pos = 0; pos < 4; ++pos) {
