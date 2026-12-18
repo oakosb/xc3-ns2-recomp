@@ -151,7 +151,13 @@ jobs:
       - name: Build runtime and test executables
         # NXRT_SYSTEM_SDL3=0 builds the pinned SDL source from the fetched cache, so the job does not depend on the runner
         # image's SDL3 version.
-        run: NXRT_SYSTEM_SDL3=0 CTEST_ARGS=-N ./build.sh tests --skip-lift --jobs 4
+        run: |
+          NXRT_SYSTEM_SDL3=0 CTEST_ARGS=-N ./build.sh tests --skip-lift --jobs 4
+          SDL3_LIB="$(find build -name libSDL3.a -print -quit)"
+          if [ -z "$SDL3_LIB" ]; then echo "libSDL3.a not found" >&2; exit 1; fi
+          # SDL sees HID pads only through libudev; without it every controller is invisible (what 0.2.5 shipped).
+          if ! nm "$SDL3_LIB" | grep -qi udev; then echo "SDL3 was built without libudev: controllers would not work" >&2; exit 1; fi
+          echo "SDL3 has udev support"
 
   runtime-tests:
     name: Runtime CTest (informational until a runner baseline exists)
