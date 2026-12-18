@@ -914,6 +914,6 @@ jobs:
           # "read dist/runtime: is a directory" (run 47968356209).
           mapfile -t ASSETS < <(find dist -maxdepth 1 -type f ! -name SHA256SUMS.txt | sort)
           gh release create "$TAG" "${ASSETS[@]}" dist/SHA256SUMS.txt \
-            --title "XC3 NS2 $TAG — HDR, Steam Input & Stability" \
+            --title "XC3 NS2 $TAG — Scaling, Controllers & HDR" \
             --notes-file release-notes.md \
             $PRERELEASE_FLAG
