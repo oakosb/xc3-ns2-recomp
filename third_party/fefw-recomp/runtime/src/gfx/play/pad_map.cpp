@@ -3,7 +3,10 @@
 #include "play/pad_map.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+
+#include "nxrt/log.h"
 
 namespace nxrt::play {
 namespace {
@@ -78,8 +81,20 @@ void map_pad(const platform::GamepadRaw& raw, const PadSettings& cfg, hid::NpadI
         bits |= remap == kPadDefault ? builtin : remap;
     };
 
+    // Some pads are opened by SDL's gamepad layer but report no gamepad buttons at all (the Steam Controller under Steam Input, a
+    // virtual/synthetic pad, a device SDL has no mapping for); only the device's own joystick bits carry the input then
+    // (platform.h GamepadRaw::raw_buttons, HANDOVER 86.11). Use those with the standard gamepad button order - the order SDL's
+    // own mapping would have produced - and say so once per process, because a non-standard layout could differ.
+    uint32_t buttons = raw.buttons;
+    if (!buttons && raw.raw_buttons) {
+        buttons = raw.raw_buttons;
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true))
+            NXLOG_I("nvn.pad", "pad: SDL reports no gamepad buttons, using the device's raw joystick buttons (standard order)");
+    }
+
     for (int pos = 0; pos < 4; ++pos) {
-        if (!(raw.buttons & (1u << pos))) continue;
+        if (!(buttons & (1u << pos))) continue;
         const uint8_t label = raw.face_label[pos];
         // An out-of-range label has no meaning; fall back to the position.
         const bool by_label = cfg.label_abxy && label < 4;
@@ -87,7 +102,7 @@ void map_pad(const platform::GamepadRaw& raw, const PadSettings& cfg, hid::NpadI
         press(static_cast<PadSrc>(pos), hid::btn(by_label ? kLabelBtn[label] : kPosBtn[eff_pos]));
     }
     for (const ButtonMap& m : kOtherButtons) {
-        if (raw.buttons & (1u << m.sdl)) press(m.src, hid::btn(m.btn));
+        if (buttons & (1u << m.sdl)) press(m.src, hid::btn(m.btn));
     }
 
     if (raw.axes[kAxisLeftTrigger] / 32767.0 >= cfg.trigger_threshold) press(PadSrc::LeftTrigger, hid::btn(hid::kBtnZL));

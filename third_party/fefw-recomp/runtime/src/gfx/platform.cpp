@@ -112,6 +112,11 @@ input::PadKind pad_kind(SDL_Gamepad* pad) {
     switch (SDL_GetGamepadType(pad)) {
         case SDL_GAMEPAD_TYPE_XBOX360:
         case SDL_GAMEPAD_TYPE_XBOXONE:
+        // SDL3 knows the Steam Controller (and Steam Input's virtual pad) as its own type; it prints ABXY like an Xbox pad, and
+        // leaving it "other" is what made a Steam pad show no prompt style and read as an unknown device (issue #6).
+        case SDL_GAMEPAD_TYPE_STEAM:
+        // A pad SDL only knows by its standard layout: the Xbox glyphs are the least wrong thing to show.
+        case SDL_GAMEPAD_TYPE_STANDARD:
             return input::PadKind::Xbox;
         case SDL_GAMEPAD_TYPE_PS3:
         case SDL_GAMEPAD_TYPE_PS4:
@@ -334,6 +339,11 @@ bool init(const InitOptions& opt) {
     SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "0");
     SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SPEED_SCALE, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    // The Steam Controller / Steam Deck controller are read through SDL's HIDAPI driver, which is off by default; with Steam Input
+    // on top of it the physical pad is hidden behind a virtual one, and without either SDL opens the device but reports no buttons
+    // (issue #6). [play] steam_input = 0 turns the driver back off for a setup where Steam's own emulation is the one to use.
+    static const bool hidapi_steam = config_get_bool("play", "hidapi_steam", true);
+    if (hidapi_steam) SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
 
     SDL_InitFlags flags = SDL_INIT_VIDEO | SDL_INIT_EVENTS;
     if (opt.gamepads) flags |= SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD;
@@ -515,7 +525,7 @@ bool display_size(int number, int* w, int* h) {
 
 bool display_name(int number, char* out, int cap) {
     if (!out || cap <= 0) return false;
-    out[0] = ' ';
+    out[0] = '\0';
     const std::vector<SDL_DisplayID> ids = display_ids();
     if (number < 1 || number > static_cast<int>(ids.size())) return false;
     const SDL_DisplayID id = ids[static_cast<size_t>(number - 1)];
