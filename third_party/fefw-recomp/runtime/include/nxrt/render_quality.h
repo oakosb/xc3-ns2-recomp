@@ -31,6 +31,16 @@ inline int fixed_render_dimension(int output, double share) {
     return static_cast<int>(std::lround(output * share / 4.0)) * 4;
 }
 
+// XC3's reconstruction network stays at 1920x1080 even when the window output changes; its dynamic input range starts
+// at half that size. A share of the window height alone is therefore not enough at 720p: 50% would be 640x360, below
+// the network's 960x540 minimum, and the guest skips reconstruction. Clamp the share against both minimum dimensions.
+inline constexpr int kXc3SceneMinWidth = 960, kXc3SceneMinHeight = 540;
+inline double clamp_xc3_scene_share(int output_w, int output_h, double share) {
+    if (output_w <= 0 || output_h <= 0) return share;
+    return std::max({share, 0.50, static_cast<double>(kXc3SceneMinWidth) / output_w,
+                     static_cast<double>(kXc3SceneMinHeight) / output_h});
+}
+
 // The largest 3D scene XC3 will build. Its own base is 3840x2160 and compute shader 0794 scales the reconstruction
 // into that, so the scene itself tops out at 1920x1080. A pin above it does not fail loudly: the guest keeps its
 // target at 1920x1080 with a half-size secondary buffer, the rebuild stage machine in keep_scene_size restarts every

@@ -840,8 +840,19 @@ const QualityScales& quality_scales() {
         }
         if (fixed) {
             r.scene = 1.0f;
-            r.fixed_scene_w = fixed_render_dimension(r.out_h * 16 / 9, m->share);
-            r.fixed_scene_h = fixed_render_dimension(r.out_h, m->share);
+            int out_w = r.out_h * 16 / 9;
+            if (x != std::string::npos) {
+                const int pw = std::atoi(am.c_str());
+                if (pw >= 640 && pw <= 7680) out_w = pw;
+            }
+            const float aspect = static_cast<float>(out_w) / static_cast<float>(r.out_h);
+            const int scene_base_w = (aspect > 1.85f || aspect < 1.72f) ? std::min(out_w, r.out_h * 16 / 9) : out_w;
+            const double share = clamp_xc3_scene_share(scene_base_w, r.out_h, m->share);
+            r.fixed_scene_w = fixed_render_dimension(scene_base_w, share);
+            r.fixed_scene_h = fixed_render_dimension(r.out_h, share);
+            clamp_xc3_scene(r.fixed_scene_w, r.fixed_scene_h);
+            NXLOG_I(kTag, "fixed scene %dx%d (network input range %dx%d..%dx%d)", r.fixed_scene_w, r.fixed_scene_h,
+                    kXc3SceneMinWidth, kXc3SceneMinHeight, kXc3SceneMaxWidth, kXc3SceneMaxHeight);
         }
         NXLOG_I(kTag, "render quality %s at a %dp output: scene scale %.3f, output scale %.3f ([upscale] render_quality)", r.key, r.out_h,
                 static_cast<double>(r.scene), static_cast<double>(r.out));

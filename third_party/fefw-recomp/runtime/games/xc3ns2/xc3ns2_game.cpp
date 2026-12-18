@@ -521,11 +521,10 @@ void install_render_hooks(uint64_t base, const play::DisplaySettings&, int, int)
     g_uw_aspect = out_asp;
     g_uw_active = (out_asp > 1.85f || out_asp < 1.72f);
     g_output_size = {static_cast<uint32_t>(out_w), static_cast<uint32_t>(out_h)};
-    // XC3's DLSS network (method 0, up to 2x) rejects inputs below 0.5x output (e.g. 640x360 for 1080p) and
-    // above its 1920x1080 output target (so ultrawide keeps the 3D input <= 1920x1080, letting cs 0794 blit
-    // the 1920x1080 reconstruction into {0, 0, out_w, out_h} with the patched ultrawide camera aspect).
-    const double share = std::max(quality->share, 0.50);
+    // XC3's DLSS network (method 0, up to 2x) stays at 1920x1080 and rejects inputs outside 960x540..1920x1080.
+    // Clamp against that fixed network range, not just a share of the window (50% at 720p would be too small).
     const int scene_base_w = g_uw_active ? std::min(out_w, out_h * 16 / 9) : out_w;
+    const double share = clamp_xc3_scene_share(scene_base_w, out_h, quality->share);
     g_render_size = {static_cast<uint32_t>(fixed_render_dimension(scene_base_w, share)),
                      static_cast<uint32_t>(fixed_render_dimension(out_h, share))};
     // Never pin a scene larger than the guest will build (clamp_xc3_scene documents the measurement): the target would
@@ -544,9 +543,10 @@ void install_render_hooks(uint64_t base, const play::DisplaySettings&, int, int)
                 out_w, out_h);
         }
     }
-    if (quality->share < 0.50) {
-        NXLOG_W("xc3ns2", "render_quality=%s (%.0f%%) clamped to 50%% (%ux%u) because XC3's DLSS network requires >= 0.5x input",
-                quality->key, quality->share * 100.0, g_render_size.width, g_render_size.height);
+    if (quality->share < share) {
+        NXLOG_W("xc3ns2", "render_quality=%s (%.0f%%) clamped to %.0f%% (%ux%u) because XC3's DLSS network requires input within %ux%u..%ux%u",
+                quality->key, quality->share * 100.0, share * 100.0, g_render_size.width, g_render_size.height,
+                kXc3SceneMinWidth, kXc3SceneMinHeight, kXc3SceneMaxWidth, kXc3SceneMaxHeight);
     }
     nvn::set_game_viewport_info(dynamic_scene ? static_cast<uint32_t>(out_w) : g_render_size.width,
                                 dynamic_scene ? static_cast<uint32_t>(out_h) : g_render_size.height,

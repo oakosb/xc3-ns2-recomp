@@ -9,9 +9,12 @@
 #include <vector>
 
 #include "api_dlss.h"
+#include "nvn_gpu_internal.h"
 #include "nvn_app.h"
 #include "nvn_cmd.h"
 #include "nvn_impl.h"
+#include "nxrt/render_quality.h"
+#include "os_test_util.h"
 NXTEST_GROUP(gfx_nvn_dlss)
 
 using namespace nvnapp;
@@ -133,7 +136,15 @@ struct Pass {
     alignas(16) uint8_t builder[0xC0] = {};
     alignas(16) uint8_t params[0xC0] = {};
     int frames = 0;
+    int read_w = 0, read_h = 0;   // actual image extent when attachment scaling makes it differ from the guest extent
     void* net() { return object + 0x28; }
+    void set_readback_size(int w, int h) {
+        read_w = w;
+        read_h = h;
+        readback = app.make_buffer(static_cast<size_t>(w) * h * 8);
+    }
+    int copy_w() const { return read_w ? read_w : out->width; }
+    int copy_h() const { return read_h ? read_h : out->height; }
 
     Pass(App& a, int iw, int ih, int ow, int oh, int out_format = NVN_FORMAT_RGBA16F, int tex_w = 0, int tex_h = 0)
         : app(a), in_w(iw), in_h(ih), out_w(ow), out_h(oh) {
@@ -202,8 +213,8 @@ struct Pass {
         d.p_jitter(params, jx, jy);
         d.p_index(params, frames++ & 1);   // the game alternates 0 and 1 every frame (main 0x648DE0)
         d.evaluate(c, net(), params);
-        app.api.nvnCommandBufferSetCopyRowStride(c, static_cast<ptrdiff_t>(out->width) * bpp());
-        NVNcopyRegion r{0, 0, 0, out->width, out->height, 1};
+        app.api.nvnCommandBufferSetCopyRowStride(c, static_cast<ptrdiff_t>(copy_w()) * bpp());
+        NVNcopyRegion r{0, 0, 0, copy_w(), copy_h(), 1};
         app.api.nvnCommandBufferCopyTextureToBuffer(c, out->obj.get(), nullptr, &r, readback.address, NVN_COPY_FLAGS_NONE);
         app.end_and_submit(*cb);
         app.finish();
@@ -211,7 +222,7 @@ struct Pass {
     int bpp() const { return out->format == NVN_FORMAT_RGBA8 ? 4 : 8; }
     // texel (x, y) of the output texture, RGBA
     void at(int x, int y, float px[4]) const {
-        const uint8_t* p = readback.ptr + (static_cast<size_t>(y) * out->width + x) * bpp();
+        const uint8_t* p = readback.ptr + (static_cast<size_t>(y) * copy_w() + x) * bpp();
         for (int i = 0; i < 4; ++i) {
             if (bpp() == 4) px[i] = p[i] / 255.0f;
             else {
@@ -572,6 +583,65 @@ NXTEST(output_region_follows_the_network_size_and_base) {
     ps.d.n_finalize(ps.net());
 }
 
+// Run in a fresh process: render/output scale is latched on first use. The 80x48 output is scaled to 120x72 while
+// the 32x18 inputs stay whole (the width thresholds sit between them), and the network still produces only 64x36.
+NXTEST_CHILD(dlss_scaled_output_region) {
+    nxtest::set_env("NXRT_UPSCALE_RENDER_QUALITY", "native");
+    nxtest::set_env("NXRT_AM_RESOLUTION", "128x1620");   // quality's output scale is 1620 / 1080 = 1.5
+    nxtest::set_env("NXRT_GFX_RENDER_SCALE", "1.5");    // also cover a game that owns quality and leaves NVN scaling manual
+    nxtest::set_env("NXRT_GFX_OUTPUT_SCALE", "1.5");
+    nxtest::set_env("NXRT_GFX_RENDER_SCALE_MIN_WIDTH", "64");
+    nxtest::set_env("NXRT_GFX_OUTPUT_MIN_WIDTH", "64");
+    nxtest::set_env("NXRT_NVN_CPU_READABLE_RT", "0");   // the test harness reads its targets back; real scaled targets are not CPU-readable
+    App app;
+    App::Opts o;
+    o.width = 128;
+    o.height = 72;
+    if (!app.init(o)) return 10;
+    Pass ps(app, 32, 18, 64, 36, NVN_FORMAT_RGBA16F, 80, 48);
+    if (!ps.ok() || !ps.init(0)) return 11;
+    be::Texture* host = be::host_of<be::Texture>(ps.out->obj.get());
+    if (!host || !be::gpu::tex_gpu_attachment(host)) return 12;
+    const float scale = be::gpu::tex_scale(host);
+    if (std::fabs(scale - 1.5f) > 1e-4f) {
+        std::fprintf(stderr, "scaled output: host %p, scale %g (wanted 1.5)\n", static_cast<void*>(host), static_cast<double>(scale));
+        return 12;
+    }
+    const VkExtent3D extent = be::gpu::tex_image_extent(host, 0);
+    if (extent.width != 120 || extent.height != 72) return 13;
+    ps.set_readback_size(120, 72);
+    ps.set_color(std::vector<float>(32 * 18 * 4, 1.0f));
+    auto marker = [&](NVNcommandBuffer* c) { ps.clear(c, *ps.out, 0.25f, 0.25f, 0.25f, 0.25f); };
+    ps.evaluate(0, 0, true, 0, 0, 8, 6, marker);
+    // Guest base 8,6 and network size 64x36 at scale 1.5 -> actual destination 12,9 96x54.
+    size_t in_ok = 0, out_ok = 0;
+    for (int y = 0; y < 72; ++y)
+        for (int x = 0; x < 120; ++x) {
+            float px[4];
+            ps.at(x, y, px);
+            const bool inside = x >= 12 && x < 108 && y >= 9 && y < 63;
+            if (inside) in_ok += std::fabs(px[0] - 1.0f) < 1e-3f;
+            else out_ok += std::fabs(px[0] - 0.25f) < 1e-3f;
+        }
+    std::printf("    scaled 64x36 at 8,6 -> 96x54 at 12,9: %zu of %d written, %zu of %d left alone\n",
+                in_ok, 96 * 54, out_ok, 120 * 72 - 96 * 54);
+    ps.d.n_finalize(ps.net());
+    return in_ok == static_cast<size_t>(96 * 54) && out_ok == static_cast<size_t>(120 * 72 - 96 * 54) ? 0 : 14;
+}
+
+NXTEST(output_region_scales_with_attachment) {
+    CHECK_EQ(nxtest::run_child("dlss_scaled_output_region", {}, 120000), 0);
+}
+
+NXTEST(xc3_scene_share_limits) {
+    // The network stays at 1920x1080: 720p Performance must rise to its 960x540 minimum, while ordinary
+    // 1080p/4K choices and an already-valid native 720p request keep their requested share.
+    CHECK(std::fabs(nxrt::clamp_xc3_scene_share(1280, 720, 0.50) - 0.75) < 1e-9);
+    CHECK(std::fabs(nxrt::clamp_xc3_scene_share(1920, 1080, 1.0 / 3.0) - 0.50) < 1e-9);
+    CHECK(std::fabs(nxrt::clamp_xc3_scene_share(3840, 2160, 0.50) - 0.50) < 1e-9);
+    CHECK(std::fabs(nxrt::clamp_xc3_scene_share(1280, 720, 1.0) - 1.0) < 1e-9);
+}
+
 namespace {
 // The scene (output pixel coordinates): smooth bands plus a hard diagonal edge, between 0.1 and 0.9.
 float scene(float x, float y) {
@@ -690,14 +760,15 @@ NXTEST(history_follows_the_motion_vectors) {
 }
 
 // A reset drops the history: after frames of flat grey, a checkerboard of single texels (whose neighbourhood box still holds the grey, so
-// clipping keeps the history) shows at once with the reset and only faintly without.
+// clipping keeps the history) shows much more strongly with the reset than without. The reset frame intentionally uses the current frame's
+// spatial filter, which smooths single texels, so also check the accumulated history weight in alpha rather than requiring raw contrast.
 NXTEST(history_reset_is_honoured) {
     App app;
     App::Opts o;
     o.width = 64;
     o.height = 64;
     REQUIRE(app.init(o));
-    double dev[2] = {};
+    double dev[2] = {}, alpha[2] = {};
     for (int s = 0; s < 2; ++s) {
         Pass ps(app, 32, 32, 64, 64);
         REQUIRE(ps.ok());
@@ -714,17 +785,21 @@ NXTEST(history_reset_is_honoured) {
                 for (int i = 0; i < 4; ++i) checker[(static_cast<size_t>(y) * 32 + x) * 4 + i] = ((x + y) & 1) ? 0.75f : 0.25f;
         ps.set_color(checker);
         ps.evaluate(0, 0, s == 0);
-        double d = 0;
+        double d = 0, a = 0;
         for (int y = 0; y < 64; ++y)
             for (int x = 0; x < 64; ++x) {
                 float px[4];
                 ps.at(x, y, px);
                 d += std::fabs(px[0] - 0.5f);
+                a += px[3];
             }
         dev[s] = d / (64 * 64);
+        alpha[s] = a / (64 * 64);
         ps.d.n_finalize(ps.net());
     }
-    std::printf("    mean distance from grey after the checkerboard appears: %.4f with the reset, %.4f without\n", dev[0], dev[1]);
-    CHECK(dev[0] > 0.2);
-    CHECK(dev[1] < 0.5 * dev[0]);
+    std::printf("    mean distance from grey: %.4f with reset, %.4f without; history alpha: %.4f / %.4f\n",
+                dev[0], dev[1], alpha[0], alpha[1]);
+    CHECK(alpha[1] > 2.0);               // history really accumulated before the comparison
+    CHECK(alpha[0] < 0.25 * alpha[1]);   // reset drops it to the current frame's weight (0.5 here)
+    CHECK(dev[0] > 4.0 * dev[1]);        // and the current checkerboard is visible immediately
 }

@@ -1145,11 +1145,10 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             const double share = kRenderQuality[std::clamp(g3d.res_preset, 0, kRenderQualityCount - 1)].share;
             char line[160];
             if (share > 0.0) {
-                int in_h = fixed ? fixed_render_dimension(out_h, share) : static_cast<int>(std::lround(out_h * share));
-                int in_w = fixed ? fixed_render_dimension(out_w, share) : static_cast<int>(std::lround(out_w * share));
-                // The 3D scene tops out at 1920x1080 whatever the output is (clamp_xc3_scene), so report the size that
-                // will really render rather than the one the share alone implies - at a 4K output those differ, and
-                // the old line claimed a 4K scene the game will never build.
+                const double scene_share = fixed ? clamp_xc3_scene_share(out_w, out_h, share) : share;
+                int in_h = fixed ? fixed_render_dimension(out_h, scene_share) : static_cast<int>(std::lround(out_h * share));
+                int in_w = fixed ? fixed_render_dimension(out_w, scene_share) : static_cast<int>(std::lround(out_w * share));
+                // Report the size after the network's 960x540..1920x1080 limits, not the size the raw share implies.
                 const int asked_w = in_w, asked_h = in_h;
                 const bool clamped = clamp_xc3_scene(in_w, in_h);
                 if (clamped)

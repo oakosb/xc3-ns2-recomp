@@ -426,8 +426,11 @@ void blit_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o) {
     gpu::tex_transition(out, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     gpu::tex_mark_gpu_written(out);
     const int32_t x0 = std::min(static_cast<int32_t>(std::lround(o.x * o.sc)), o.img_w - 1), y0 = std::min(static_cast<int32_t>(std::lround(o.y * o.sc)), o.img_h - 1);
-    const int32_t x1 = std::min(x0 + static_cast<int32_t>(src.extent.width), o.img_w);
-    const int32_t y1 = std::min(y0 + static_cast<int32_t>(src.extent.height), o.img_h);
+    // The network can be capped below the output view (XC3 caps its reconstruction at 1080p), and the view can be
+    // attachment-scaled above its guest extent (1920x1080 -> 2560x1440). Fill the view's actual region, not a
+    // source-sized rectangle in its top-left; otherwise the 0794 composite presents that underfill as a corner box.
+    const int32_t x1 = std::min(x0 + static_cast<int32_t>(std::lround(o.w * o.sc)), o.img_w);
+    const int32_t y1 = std::min(y0 + static_cast<int32_t>(std::lround(o.h * o.sc)), o.img_h);
     if (src.format == fmt && (x1 - x0) == static_cast<int32_t>(src.extent.width) && (y1 - y0) == static_cast<int32_t>(src.extent.height)) {
         VkImageCopy c = {};
         c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
